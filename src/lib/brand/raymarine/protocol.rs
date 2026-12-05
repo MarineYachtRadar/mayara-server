@@ -129,6 +129,9 @@ pub(crate) mod beacon56 {
     pub(crate) const MFD: u32 = 0x11;
 
     pub(crate) const LEN: usize = 56;
+    /// Length of the same beacon with its last field cut to 2 bytes, as an
+    /// RD418HD behind an E90W sends it (MarineYachtRadar/mayara-server#928).
+    pub(crate) const SHORT_LEN: usize = 54;
 }
 
 // =============================================================================
