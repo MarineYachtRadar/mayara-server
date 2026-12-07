@@ -1555,6 +1555,46 @@ impl SharedControls {
             .and_then(|control| control.wire_value(value))
     }
 
+    /// Keep a setting as a client asked for it. A request reaches a command
+    /// sender in the control's wire units but not yet on its wire scale,
+    /// which `set` takes off again; this puts it on. For a radar that has no
+    /// hardware to report the value back, such as the emulator.
+    pub(crate) fn set_requested(
+        &self,
+        control_id: &ControlId,
+        value: Option<f64>,
+        auto_value: Option<f64>,
+        auto: Option<bool>,
+        enabled: Option<bool>,
+    ) -> Result<(), ControlError> {
+        let control = {
+            let mut locked = self.controls.write().unwrap();
+            let Some(control) = locked.controls.get_mut(control_id) else {
+                return Err(ControlError::NotSupported(*control_id));
+            };
+            let scale = control.item.wire_scale_factor.unwrap_or(1.);
+            // As `set` takes it off: only a positive offset shifts, a negative one is a marker
+            let offset = control.item.wire_offset.unwrap_or(0.).max(0.);
+            let on_wire = |v: f64| v * scale + offset;
+            let value = match value {
+                Some(v) => on_wire(v),
+                // Auto switched on or off: the number stays
+                None => {
+                    let kept = control.value.unwrap_or_default();
+                    let kept = control.item.wire_units.map_or(kept, |u| u.from_si(kept));
+                    on_wire(kept)
+                }
+            };
+            control
+                .set(value, auto_value.map(on_wire), auto, enabled)?
+                .map(|_| control.clone())
+        };
+        if let Some(control) = control {
+            self.send_to_all_clients(&control);
+        }
+        Ok(())
+    }
+
     /// Add `value` to a control's set of valid values if it is not already
     /// present, keeping the list sorted. Used to widen a control beyond the
     /// generic default for a brand that supports the extra value — e.g. the
