@@ -298,6 +298,24 @@ impl Command {
         .to_bytes()?)
     }
 
+    /// The frames for one Power request.
+    ///
+    /// A radar that is transmitting, or on its way there, is not sent the
+    /// power-on frame again: a 4G drops to Standby on it and starts over,
+    /// which costs a client that re-asks for Transmit about 2 s of picture
+    /// each time. The transmit frame alone leaves it transmitting.
+    fn power_frames(reported: Option<Power>, transmit: bool) -> Vec<ControlCommand> {
+        let mut frames = Vec::with_capacity(2);
+        let on_its_way = matches!(reported, Some(Power::Transmit | Power::Preparing));
+        if !(transmit && on_its_way) {
+            frames.push(ControlCommand::PowerOn { on: 0x01 });
+        }
+        frames.push(ControlCommand::Transmit {
+            transmit: transmit as u8,
+        });
+        frames
+    }
+
     /// The datagrams of one report-request tick. The stay-alive is what holds
     /// the radar up for us, so it is left out while the radar should stand
     /// down; the two queries stay so the radar's state keeps arriving.
@@ -352,14 +370,21 @@ impl CommandSender for Command {
 
         match cv.id {
             ControlId::Power => {
-                let value = match Power::from_value(&cv.as_value()?).unwrap_or(Power::Standby) {
-                    Power::Transmit => 1,
-                    _ => 0,
-                };
+                let transmit = matches!(
+                    Power::from_value(&cv.as_value()?).unwrap_or(Power::Standby),
+                    Power::Transmit
+                );
+                // What the radar last reported, not what is being asked
+                let reported = control
+                    .value
+                    .and_then(|v| Power::from_value(&v.into()).ok());
 
-                let power_on = ControlCommand::PowerOn { on: 0x01 }.to_bytes()?;
-                self.send(&power_on).await?;
-                cmd = ControlCommand::Transmit { transmit: value }.to_bytes()?;
+                let mut frames = Self::power_frames(reported, transmit);
+                let last = frames.pop().expect("a Power request is at least one frame");
+                for frame in frames {
+                    self.send(&frame.to_bytes()?).await?;
+                }
+                cmd = last.to_bytes()?;
             }
 
             ControlId::Range => {
@@ -549,6 +574,7 @@ impl CommandSender for Command {
 #[cfg(test)]
 mod tests {
     use super::{Command, ControlCommand, GainCommand, InstallCommand};
+    use crate::radar::Power;
     use deku::DekuContainerWrite;
 
     fn encoded(frames: &[ControlCommand]) -> Vec<Vec<u8>> {
@@ -726,6 +752,42 @@ mod tests {
         assert_eq!(
             manual_level_is_irrelevant.to_bytes().unwrap(),
             [0x11, 0xc1, 0x01, 0x00, 0xce, 0x04]
+        );
+    }
+
+    const POWER_ON: [u8; 3] = [0x00, 0xc1, 0x01];
+    const TRANSMIT: [u8; 3] = [0x01, 0xc1, 0x01];
+    const STANDBY: [u8; 3] = [0x01, 0xc1, 0x00];
+
+    #[test]
+    fn transmit_from_standby_sends_power_on_first() {
+        for reported in [None, Some(Power::Off), Some(Power::Standby)] {
+            assert_eq!(
+                encoded(&Command::power_frames(reported, true)),
+                vec![POWER_ON.to_vec(), TRANSMIT.to_vec()],
+                "{reported:?}"
+            );
+        }
+    }
+
+    /// The power-on frame puts a transmitting 4G in Standby, so a repeated
+    /// request for Transmit must not carry it.
+    #[test]
+    fn transmit_asked_again_does_not_restart_the_radar() {
+        for reported in [Power::Transmit, Power::Preparing] {
+            assert_eq!(
+                encoded(&Command::power_frames(Some(reported), true)),
+                vec![TRANSMIT.to_vec()],
+                "{reported:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn standby_is_asked_as_before() {
+        assert_eq!(
+            encoded(&Command::power_frames(Some(Power::Transmit), false)),
+            vec![POWER_ON.to_vec(), STANDBY.to_vec()]
         );
     }
 
