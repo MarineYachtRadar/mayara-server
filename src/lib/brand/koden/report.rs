@@ -1,4 +1,5 @@
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::time::{Instant, sleep_until};
@@ -7,13 +8,24 @@ use tokio_graceful_shutdown::SubsystemHandle;
 use super::command::Command;
 use super::protocol::*;
 use crate::Cli;
-use crate::network::{SocketType, create_udp_listen};
+use crate::network::{SocketType, create_connected_unicast, create_udp_listen};
 use crate::radar::CommonRadar;
 use crate::radar::SharedRadars;
 use crate::radar::SpokeBearing;
 use crate::radar::settings::ControlId;
 use crate::radar::{Power, RadarError, RadarInfo};
 use crate::util::PrintableSlice;
+
+/// Receive on the connected socket, or never if there is none (a replay).
+async fn recv_unicast(
+    socket: Option<&UdpSocket>,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<(usize, SocketAddr)> {
+    match socket {
+        Some(socket) => socket.recv_buf_from(buf).await,
+        None => std::future::pending().await,
+    }
+}
 
 pub(crate) struct KodenReportReceiver {
     common: CommonRadar,
@@ -70,19 +82,27 @@ impl KodenReportReceiver {
     }
 
     async fn data_loop(&mut self, subsys: &SubsystemHandle) -> Result<(), RadarError> {
-        // Bind a UDP socket for sending commands
+        // One socket on the radar's port, from the address the radar was
+        // found on and connected to the radar, both sends to the radar and
+        // receives what it sends back. The radar answers its last client by
+        // unicast; every interface's listen socket shares that port, and only
+        // a connected socket is sure to get the answers.
+        let mut unicast: Option<Arc<UdpSocket>> = None;
         if let Some(ref mut cmd) = self.command_sender {
-            // From the card the radar was found on, so the radar sees a
-            // source on its own subnet. The radar answers on RADAR_PORT
-            // whatever the source port, where the listen socket below is.
-            let send_socket = UdpSocket::bind((self.common.info.nic_addr, 0))
-                .await
-                .map_err(RadarError::Io)?;
-            cmd.set_socket(send_socket);
+            let socket = create_connected_unicast(
+                &self.common.info.nic_addr,
+                RADAR_PORT,
+                &self.common.info.send_command_addr,
+            )
+            .map_err(RadarError::Io)?;
+            let socket = Arc::new(socket);
+            cmd.set_socket(socket.clone());
+            unicast = Some(socket);
 
             // Send startup request
             cmd.send_startup().await?;
         }
+        let mut unicast_buf = Vec::with_capacity(4096);
 
         // The locator holds the Koden port on every interface, so this socket
         // has to share it.
@@ -123,6 +143,19 @@ impl KodenReportReceiver {
                         }
                         if !stand_down {
                             cmd.send_keepalive().await?;
+                        }
+                    }
+                }
+
+                result = recv_unicast(unicast.as_deref(), &mut unicast_buf) => {
+                    match result {
+                        Ok((_len, from)) => {
+                            self.process_datagram(&unicast_buf, &from);
+                            unicast_buf.clear();
+                        }
+                        Err(e) => {
+                            log::error!("{}: recv error: {}", self.common.key, e);
+                            return Err(RadarError::Io(e));
                         }
                     }
                 }

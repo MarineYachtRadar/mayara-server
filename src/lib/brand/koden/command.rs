@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use std::net::SocketAddrV4;
+use std::sync::Arc;
 use tokio::net::UdpSocket;
 
 use super::protocol::*;
@@ -18,7 +19,7 @@ pub(crate) struct Command {
     /// subnet picks the card. A limited broadcast would leave through the
     /// default route's card instead, which need not be the radar's.
     dest: SocketAddrV4,
-    socket: Option<UdpSocket>,
+    socket: Option<Arc<UdpSocket>>,
 }
 
 impl Command {
@@ -30,7 +31,7 @@ impl Command {
         }
     }
 
-    pub(crate) fn set_socket(&mut self, socket: UdpSocket) {
+    pub(crate) fn set_socket(&mut self, socket: Arc<UdpSocket>) {
         self.socket = Some(socket);
     }
 

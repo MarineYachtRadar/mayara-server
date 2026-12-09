@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use tokio_graceful_shutdown::{SubsystemBuilder, SubsystemHandle};
 
 use crate::locator::LocatorAddress;
-use crate::network::{interface_for, match_ipv4};
+use crate::network::{interface_for, match_ipv4, preferred_nic_addr};
 use crate::radar::{RadarInfo, SharedRadars};
 use crate::util::PrintableSlice;
 use crate::{Brand, Cli};
@@ -21,7 +21,7 @@ mod settings;
 pub(crate) use settings::controls_for_every_model;
 
 use protocol::{
-    BEACON_ADDRESS, CMD_MAC_ADDRESS, CONTROL_PREFIX, IMAGE_MARKER, IMG_MIN_SIZE, KEEPALIVE_PACKET,
+    BEACON_ADDRESS, CMD_MAC_ADDRESS, CONTROL_PREFIX, IMAGE_MARKER, IMG_MIN_SIZE,
     MAC_ADDRESS_REQUEST, PACKET_END, PIXEL_VALUES, RADAR_PORT, RESP_POWER, RESP_WARMUP, SPOKE_LEN,
     SPOKES, STATUS_PREFIX,
 };
@@ -76,6 +76,9 @@ struct KodenLocator {
     /// The netmask of each interface address a radar was heard via, looked
     /// up once: image frames arrive continuously.
     netmasks: HashMap<Ipv4Addr, Option<Ipv4Addr>>,
+    /// For a radar heard via an address off its subnet, the host's address
+    /// on its subnet, looked up once for the same reason.
+    preferred: HashMap<(Ipv4Addr, Ipv4Addr), Ipv4Addr>,
 }
 
 impl RadarLocator for KodenLocator {
@@ -103,6 +106,7 @@ impl KodenLocator {
             asked: HashMap::new(),
             settled: HashSet::new(),
             netmasks: HashMap::new(),
+            preferred: HashMap::new(),
         }
     }
 
@@ -116,6 +120,28 @@ impl KodenLocator {
             .entry(*nic_addr)
             .or_insert_with(|| interface_for(nic_addr).map(|(_, netmask)| netmask));
         on_radar_subnet(nic_addr, radar_addr, netmask)
+    }
+
+    /// The host's address on the radar's subnet, on the interface that heard
+    /// it: `nic_addr` itself if that is on the subnet. The radar answers a
+    /// request by unicast to its sender, and every interface's socket shares
+    /// the port, so which address's socket an answer lands on is chance.
+    fn radar_subnet_address(
+        &mut self,
+        nic_addr: &Ipv4Addr,
+        radar_addr: &Ipv4Addr,
+    ) -> Option<Ipv4Addr> {
+        if self.heard_on_radar_subnet(nic_addr, radar_addr) {
+            return Some(*nic_addr);
+        }
+        let preferred = *self
+            .preferred
+            .entry((*nic_addr, *radar_addr))
+            .or_insert_with(|| {
+                preferred_nic_addr(nic_addr, &SocketAddrV4::new(*radar_addr, RADAR_PORT))
+            });
+        (preferred != *nic_addr && self.heard_on_radar_subnet(&preferred, radar_addr))
+            .then_some(preferred)
     }
 
     /// Record the MAC from a `0xA7` response. Returns whether it was new,
@@ -223,9 +249,14 @@ impl KodenLocator {
             return Ok(());
         }
         // A replay has no real interface to compare with.
-        if !self.args.is_replay() && !self.heard_on_radar_subnet(nic_addr, from.ip()) {
-            return Ok(());
-        }
+        let nic_addr = &if self.args.is_replay() {
+            *nic_addr
+        } else {
+            match self.radar_subnet_address(nic_addr, from.ip()) {
+                Some(nic_addr) => nic_addr,
+                None => return Ok(()),
+            }
+        };
 
         if first == STATUS_PREFIX
             && report[1] == CMD_MAC_ADDRESS
@@ -322,7 +353,10 @@ pub(super) fn new(args: &Cli, addresses: &mut Vec<LocatorAddress>) {
             LocatorId::Koden,
             &BEACON_ADDRESS,
             Brand::Koden,
-            vec![&KEEPALIVE_PACKET],
+            // The MAC request reads only, and the locator keys the radar on
+            // its answer. The keep-alive bytes are also Mayara's Transmit
+            // command, so they are no probe to send to every radar on a link.
+            vec![&MAC_ADDRESS_REQUEST],
             Box::new(KodenLocator::new(args.clone())),
         ));
     }
