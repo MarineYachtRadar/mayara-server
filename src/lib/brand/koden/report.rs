@@ -12,6 +12,7 @@ use crate::network::{SocketType, create_connected_unicast, create_udp_listen};
 use crate::radar::CommonRadar;
 use crate::radar::SharedRadars;
 use crate::radar::SpokeBearing;
+use crate::radar::range::Ranges;
 use crate::radar::settings::ControlId;
 use crate::radar::{Power, RadarError, RadarInfo};
 use crate::util::PrintableSlice;
@@ -450,6 +451,8 @@ impl KodenReportReceiver {
             CMD_MODEL_CODE => {
                 if data.len() == 4 {
                     let name = model_name(data[2]);
+                    self.common
+                        .set_ranges(Ranges::new_by_distance(&range_table_meters()));
                     log::info!("{}: Model code {}: {}", self.common.key, data[2], name);
                     let _ = self
                         .common
@@ -634,6 +637,13 @@ mod tests {
             super::super::settings::new(id, tx, &args)
         });
         KodenReportReceiver::new(&args, SharedRadars::new(), info)
+    }
+
+    /// The range packet an MDS-51R took as 1 NM: 1500 m.
+    #[test]
+    fn range_is_sent_in_metres() {
+        assert_eq!(range_packet(1500), [0x26, 0x20, 0x05, 0xDC, 0x0D]);
+        assert_eq!(range_packet(177_792), [0x26, 0x22, 0xB6, 0x80, 0x0D]);
     }
 
     /// An MDS-51R spoke as captured: low nibble first, so `10 21 22 33`

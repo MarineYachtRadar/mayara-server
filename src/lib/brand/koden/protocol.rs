@@ -73,6 +73,9 @@ pub(crate) const RADAR_LOST_TIMEOUT_SECS: u64 = 15;
 
 pub(crate) const CONTROL_PREFIX: u8 = b'&'; // 0x26
 pub(crate) const STATUS_PREFIX: u8 = b'#'; // 0x23
+/// Prefix Coastal Explorer gives Gain, Gain Mode, STC, STC Mode, Tuning Mode
+/// and Coarse Tuning in place of `&`. An MDS-51R ignores those with `&`.
+pub(crate) const DOLLAR_PREFIX: u8 = b'$'; // 0x24
 pub(crate) const IMAGE_MARKER: [u8; 4] = *b"{{{{";
 pub(crate) const PACKET_END: u8 = b'\r'; // 0x0D
 
@@ -225,6 +228,29 @@ pub(crate) const RANGE_TABLE_NM: [f64; 20] = [
     0.125, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0, 32.0, 36.0, 48.0,
     64.0, 72.0, 96.0,
 ];
+
+/// The range table in metres, as the radar is offered it.
+pub(crate) fn range_table_meters() -> Vec<i32> {
+    RANGE_TABLE_NM
+        .iter()
+        .map(|nm| (nm * NM_F64).round() as i32)
+        .collect()
+}
+
+/// Range command (5 bytes): `& 0x20|(m >> 16) (m >> 8) m \r`, `m` the range
+/// in metres, 18 bits, as Coastal Explorer's "Send Range" builds it. An
+/// MDS-51R takes the next range in its table at or above `m` (1500 m gave
+/// index 4, 1 NM) and echoes the command as its 0x20 status.
+pub(crate) fn range_packet(meters: u32) -> [u8; 5] {
+    let m = meters.min(0x3FFFF);
+    [
+        CONTROL_PREFIX,
+        0x20 | (m >> 16) as u8,
+        (m >> 8) as u8,
+        m as u8,
+        PACKET_END,
+    ]
+}
 
 /// Convert a range index to meters.
 pub(crate) fn range_index_to_meters(index: u8) -> f64 {

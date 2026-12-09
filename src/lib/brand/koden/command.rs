@@ -48,7 +48,17 @@ impl Command {
 
     /// Send a 4-byte SetByte command: `& cmd value \r`
     async fn set_byte(&self, cmd: u8, value: u8) -> Result<(), RadarError> {
-        let packet = [CONTROL_PREFIX, cmd, value, PACKET_END];
+        self.set_byte_with(CONTROL_PREFIX, cmd, value).await
+    }
+
+    /// A SetByte command with the `$` prefix Coastal Explorer uses for gain,
+    /// STC and tuning: `$ cmd value \r`.
+    async fn set_dollar_byte(&self, cmd: u8, value: u8) -> Result<(), RadarError> {
+        self.set_byte_with(DOLLAR_PREFIX, cmd, value).await
+    }
+
+    async fn set_byte_with(&self, prefix: u8, cmd: u8, value: u8) -> Result<(), RadarError> {
+        let packet = [prefix, cmd, value, PACKET_END];
         log::trace!(
             "{}: SetByte cmd=0x{:02X} val=0x{:02X}",
             self.key,
@@ -129,15 +139,16 @@ impl CommandSender for Command {
                     Ok(())
                 }
             }
+            ControlId::Range => self.send_raw(&range_packet(value.max(0) as u32)).await,
             ControlId::Gain => {
                 if cv.auto.unwrap_or(false) {
-                    self.set_byte(CMD_AUTO_GAIN_MODE, WIRE_TRUE).await
+                    self.set_dollar_byte(CMD_AUTO_GAIN_MODE, WIRE_TRUE).await
                 } else {
-                    self.set_byte(CMD_AUTO_GAIN_MODE, WIRE_FALSE).await?;
-                    self.set_byte(CMD_GAIN, pct_to_u8(value_f64)).await
+                    self.set_dollar_byte(CMD_AUTO_GAIN_MODE, WIRE_FALSE).await?;
+                    self.set_dollar_byte(CMD_GAIN, pct_to_u8(value_f64)).await
                 }
             }
-            ControlId::Sea => self.set_byte(CMD_STC, pct_to_u8(value_f64)).await,
+            ControlId::Sea => self.set_dollar_byte(CMD_STC, pct_to_u8(value_f64)).await,
             ControlId::Rain => self.set_byte(CMD_FTC, pct_to_u8(value_f64)).await,
             ControlId::SeaState => {
                 // 0=Manual, 1=Auto, 2=Harbor
@@ -147,7 +158,7 @@ impl CommandSender for Command {
                     2 => 0x22,
                     _ => 0x00,
                 };
-                self.set_byte(CMD_AUTO_STC_MODE, wire_val).await
+                self.set_dollar_byte(CMD_AUTO_STC_MODE, wire_val).await
             }
             ControlId::PulseWidth => self.set_byte(CMD_PULSE_LENGTH, value as u8).await,
             ControlId::InterferenceRejection => {
@@ -167,10 +178,10 @@ impl CommandSender for Command {
             }
             ControlId::Tune => {
                 if cv.auto.unwrap_or(false) {
-                    self.set_byte(CMD_TUNING_MODE, WIRE_AUTO).await
+                    self.set_dollar_byte(CMD_TUNING_MODE, WIRE_AUTO).await
                 } else {
-                    self.set_byte(CMD_TUNING_MODE, WIRE_FALSE).await?;
-                    self.set_byte(CMD_COARSE_TUNING, value as u8).await
+                    self.set_dollar_byte(CMD_TUNING_MODE, WIRE_FALSE).await?;
+                    self.set_dollar_byte(CMD_COARSE_TUNING, value as u8).await
                 }
             }
             ControlId::TuneFine => self.set_byte(CMD_FINE_TUNING, value as u8).await,
