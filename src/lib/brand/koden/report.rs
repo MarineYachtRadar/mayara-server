@@ -313,6 +313,19 @@ impl KodenReportReceiver {
         }
     }
 
+    /// The settings the image header carries. Unchanged values are not sent
+    /// on to clients.
+    fn settings_from_image_header(&self, data: &[u8]) {
+        let controls = &self.common.info.controls;
+        let level = |i: usize| (data[i] as f64).min(MAX_LEVEL);
+        let _ = controls.set(&ControlId::Gain, level(IMG_GAIN), None);
+        let _ = controls.set(&ControlId::Rain, level(IMG_FTC), None);
+        let _ = controls.set(&ControlId::Sea, level(IMG_STC), None);
+        if data[IMG_STC_MODE] <= 2 {
+            let _ = controls.set(&ControlId::SeaState, data[IMG_STC_MODE] as f64, None);
+        }
+    }
+
     /// A warm radar says nothing of its state unasked: one heard answering,
     /// that Mayara still has as off, is up, so at least in standby. A 0x74
     /// status or image data says whether it transmits.
@@ -613,6 +626,7 @@ impl KodenReportReceiver {
             .info
             .controls
             .set(&ControlId::Range, range_meters as f64, None);
+        self.settings_from_image_header(data);
 
         // Get heading from navdata if available
         let heading: Option<u16> = {

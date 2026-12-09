@@ -199,6 +199,17 @@ pub(crate) const IMG_TRANSFER_TYPE: usize = 0x0E;
 pub(crate) const IMG_STATUS_CHANGED: usize = 0x0F;
 pub(crate) const IMG_RANGE_INDEX: usize = 0x10;
 pub(crate) const IMG_RANGE_INDEX_2: usize = 0x11;
+// Settings an MDS-51R reports in every frame, seen to follow its commands
+// within 10 ms. While it transmits it answers nothing else, so these are the
+// only confirmation of a change.
+/// Gain, 0-99 (`$ 0x47`).
+pub(crate) const IMG_GAIN: usize = 0x15;
+/// FTC (rain), 0-99 (`& 0x46`).
+pub(crate) const IMG_FTC: usize = 0x18;
+/// STC (sea) mode: 0 manual, 1 auto, 2 harbor (`$ 0x80` 0x00/0x11/0x22).
+pub(crate) const IMG_STC_MODE: usize = 0x1A;
+/// STC (sea), 0-99 (`$ 0x53`).
+pub(crate) const IMG_STC: usize = 0x1B;
 pub(crate) const IMG_NUM_SPOKES: usize = 0x25;
 pub(crate) const IMG_SAMPLES_PER_SPOKE_LO: usize = 0x26;
 pub(crate) const IMG_SAMPLES_PER_SPOKE_HI: usize = 0x27;
