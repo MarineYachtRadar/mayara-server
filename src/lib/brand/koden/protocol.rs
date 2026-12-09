@@ -28,18 +28,19 @@ use crate::radar::NM_F64;
 // Spoke geometry
 // =============================================================================
 
-/// Koden radars report spokes with angles relative to total_spokes_per_revolution
-/// (typically 4096). We normalise to this internal count.
-pub(crate) const SPOKES: usize = 4096;
+/// Spokes per revolution. An MDS-51R sends 2048 (header word at 0x28); the
+/// header's own count is mapped onto this one.
+pub(crate) const SPOKES: usize = 2048;
 
 /// Maximum spoke length in pixels. Koden sends 240, 480, or 960
 /// samples per spoke depending on range; spokes are passed at their
 /// native resolution without stretching.
 pub(crate) const SPOKE_LEN: usize = 960;
 
-/// Number of echo intensity levels. Koden sends raw 8-bit values, but we scale to 128
-/// to fit into our standard spoke format and preserve headroom for other pixel values.
-pub(crate) const PIXEL_VALUES: u8 = 128;
+/// Echo intensity levels. Samples are 4-bit, two to a byte, but only 0–7
+/// occur: an MDS-51R at full gain against the lab's walls sent millions of
+/// 7s and nothing higher.
+pub(crate) const PIXEL_VALUES: u8 = 8;
 
 // =============================================================================
 // Network
@@ -239,6 +240,13 @@ pub(crate) fn range_index_to_meters(index: u8) -> f64 {
 // =============================================================================
 // Spoke sample count mapping
 // =============================================================================
+
+/// Bytes a spoke takes in an image frame: its samples are 4-bit, two to a
+/// byte, low nibble first, so half the wire samples_per_spoke. An MDS-51R
+/// frame of 8 spokes at 0x100 samples is 0x2C + 8 * 128 bytes.
+pub(crate) fn spoke_stride(wire_samples: u16) -> usize {
+    wire_samples as usize / 2
+}
 
 /// Map the wire samples_per_spoke to the actual pixel count.
 pub(crate) fn actual_spoke_pixels(wire_samples: u16) -> u16 {

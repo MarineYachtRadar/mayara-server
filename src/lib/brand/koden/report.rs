@@ -27,6 +27,17 @@ async fn recv_unicast(
     }
 }
 
+/// A spoke's samples: 4-bit, two to a byte, low nibble first, of which the
+/// first `pixels` are the spoke. Only 0-7 occur; anything above is clamped
+/// to the strongest level.
+fn unpack_spoke(data: &[u8], pixels: usize) -> Vec<u8> {
+    data.iter()
+        .flat_map(|b| [b & 0x0F, b >> 4])
+        .take(pixels)
+        .map(|v| v.min(PIXEL_VALUES - 1))
+        .collect()
+}
+
 pub(crate) struct KodenReportReceiver {
     common: CommonRadar,
     command_sender: Option<Command>,
@@ -583,7 +594,8 @@ impl KodenReportReceiver {
         };
 
         // Process each spoke in this frame
-        let spoke_byte_len = actual_pixels as usize;
+        let stride = spoke_stride(samples_per_spoke);
+        let pixels = actual_pixels as usize;
 
         self.common.new_spoke_message();
 
@@ -594,20 +606,13 @@ impl KodenReportReceiver {
             let angle: SpokeBearing =
                 (angle_raw as u32 * SPOKES as u32 / total_spokes as u32) as u16;
 
-            let spoke_offset = spoke_data_offset + (spoke_idx as usize) * spoke_byte_len;
-            let spoke_end = spoke_offset + spoke_byte_len;
+            let spoke_offset = spoke_data_offset + (spoke_idx as usize) * stride;
+            let spoke_end = spoke_offset + stride;
             if spoke_end > data.len() {
                 break;
             }
 
-            let spoke_data = &data[spoke_offset..spoke_end];
-
-            let mut scaled = Vec::with_capacity(spoke_byte_len);
-            for pixel in spoke_data.iter() {
-                // Scale raw 0-255 to 0-127, make room for history colors
-                scaled.push(*pixel >> 1);
-            }
-
+            let scaled = unpack_spoke(&data[spoke_offset..spoke_end], pixels);
             self.common.add_spoke(range_meters, angle, heading, scaled);
         }
 
@@ -629,6 +634,18 @@ mod tests {
             super::super::settings::new(id, tx, &args)
         });
         KodenReportReceiver::new(&args, SharedRadars::new(), info)
+    }
+
+    /// An MDS-51R spoke as captured: low nibble first, so `10 21 22 33`
+    /// is the rising 0,1,1,2,2,2,3,3, not the jagged 1,0,2,1,2,2,3,3.
+    #[test]
+    fn spoke_samples_are_nibbles_low_first() {
+        let data = [0x10, 0x21, 0x22, 0x33, 0x77, 0xF9];
+        assert_eq!(
+            unpack_spoke(&data, 11),
+            vec![0, 1, 1, 2, 2, 2, 3, 3, 7, 7, 7]
+        );
+        assert_eq!(unpack_spoke(&data, 12)[11], 7, "above 7 clamps");
     }
 
     /// The watchdog decays a silent radar's power to Off, so every packet
