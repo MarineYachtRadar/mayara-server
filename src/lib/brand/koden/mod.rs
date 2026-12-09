@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use tokio_graceful_shutdown::{SubsystemBuilder, SubsystemHandle};
 
 use crate::locator::LocatorAddress;
-use crate::network::{interface_for, match_ipv4, preferred_nic_addr};
+use crate::network::{arp, interface_for, match_ipv4, preferred_nic_addr};
 use crate::radar::{RadarInfo, SharedRadars};
 use crate::util::PrintableSlice;
 use crate::{Brand, Cli};
@@ -321,10 +321,21 @@ impl KodenLocator {
     ) {
         let hardware_id = match self.identity_for(&radar_addr) {
             Identity::Known(mac) => Some(mac),
-            Identity::Ask => {
-                request_mac(&radar_addr, &nic_addr);
-                return;
-            }
+            Identity::Ask => match arp_mac(radar_addr.ip(), &nic_addr) {
+                // A transmitting Koden answers no request, the MAC one
+                // included, and would end up keyed on its address. But the
+                // request we sent it made the kernel resolve its MAC, so
+                // the neighbour table has it by the next try.
+                Some(mac) => {
+                    log::debug!("{}: Koden radar MAC from the ARP cache", radar_addr);
+                    self.macs.insert(*radar_addr.ip(), mac.clone());
+                    Some(mac)
+                }
+                None => {
+                    request_mac(&radar_addr, &nic_addr);
+                    return;
+                }
+            },
             Identity::Wait => return,
             Identity::UseAddress => None,
         };
@@ -367,6 +378,26 @@ pub(super) fn new(args: &Cli, addresses: &mut Vec<LocatorAddress>) {
 /// to no interface, nothing can be concluded and the radar is accepted.
 fn on_radar_subnet(nic_addr: &Ipv4Addr, radar_addr: &Ipv4Addr, netmask: Option<Ipv4Addr>) -> bool {
     netmask.is_none_or(|netmask| match_ipv4(nic_addr, radar_addr, &netmask))
+}
+
+/// The radar's MAC from the host's ARP cache, in the form [`record_mac`]
+/// gives: twelve lowercase hex digits. Only an entry on the interface of
+/// `nic_addr` counts: the radar's 192.168.0.1 is a common router address,
+/// and another link may have one.
+///
+/// [`record_mac`]: KodenLocator::record_mac
+fn arp_mac(radar_addr: &Ipv4Addr, nic_addr: &Ipv4Addr) -> Option<String> {
+    let ifname = interface_for(nic_addr).map(|(name, _)| name);
+    arp::list()
+        .into_iter()
+        .find(|entry| {
+            entry.ip == *radar_addr
+                && match (&entry.ifname, &ifname) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                }
+        })
+        .map(|entry| entry.mac.replace(':', ""))
 }
 
 /// Ask a radar for its MAC address. Fire-and-forget: the answer arrives
