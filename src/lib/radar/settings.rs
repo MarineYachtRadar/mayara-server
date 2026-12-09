@@ -176,6 +176,8 @@ pub enum ControlId {
     AutoStandby,
     Supply12Voltage,
     Supply5Voltage,
+    // Added last, so the numeric ids above stay as they are
+    ImageResolution,
 }
 
 impl Display for ControlId {
@@ -267,6 +269,7 @@ impl ControlId {
             ControlId::ScanAverageMode | ControlId::ScanAverageSensitivity => Category::Advanced,
             ControlId::ParkPosition | ControlId::AutoStandby => Category::Installation,
             ControlId::TransmitChannel => Category::Advanced,
+            ControlId::ImageResolution => Category::Advanced,
             ControlId::NoiseRejection
             | ControlId::TargetBoost
             | ControlId::TargetExpansion
@@ -387,6 +390,9 @@ impl ControlId {
             ControlId::ScanAverageSensitivity => "Threshold for scan averaging filter",
             ControlId::ParkPosition => "Antenna park position when entering standby",
             ControlId::TransmitChannel => "Transmit frequency channel selection (auto or manual)",
+            ControlId::ImageResolution => {
+                "Samples per spoke and spokes per rotation the radar sends"
+            }
             ControlId::NearStcCurve => "Near-range STC suppression curve",
             ControlId::MiddleStcCurve => "Middle-range STC suppression curve",
             ControlId::FarStcCurve => "Far-range STC suppression curve",
@@ -487,6 +493,7 @@ impl ControlId {
             ControlId::ScanAverageSensitivity => "Scan average sensitivity",
             ControlId::ParkPosition => "Park position",
             ControlId::TransmitChannel => "Transmit channel",
+            ControlId::ImageResolution => "Image resolution",
             ControlId::NearStcCurve => "Near STC curve",
             ControlId::MiddleStcCurve => "Middle STC curve",
             ControlId::FarStcCurve => "Far STC curve",
@@ -578,6 +585,7 @@ impl ControlId {
             ControlId::ScanAverageSensitivity => ControlDestination::Command,
             ControlId::ParkPosition => ControlDestination::Command,
             ControlId::TransmitChannel => ControlDestination::Command,
+            ControlId::ImageResolution => ControlDestination::Command,
             ControlId::NearStcCurve => ControlDestination::Command,
             ControlId::MiddleStcCurve => ControlDestination::Command,
             ControlId::FarStcCurve => ControlDestination::Command,

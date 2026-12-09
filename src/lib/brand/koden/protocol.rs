@@ -30,7 +30,9 @@ use crate::radar::NM_F64;
 
 /// Spokes per revolution. An MDS-51R sends 2048 (header word at 0x28); the
 /// header's own count is mapped onto this one.
-pub(crate) const SPOKES: usize = 2048;
+/// The most spokes a turn: the radar sends 2048 or 4096, as its image
+/// resolution is set. With 2048 each spoke is drawn twice.
+pub(crate) const SPOKES: usize = 4096;
 
 /// Maximum spoke length in pixels. Koden sends 240, 480, or 960
 /// samples per spoke depending on range; spokes are passed at their
@@ -154,6 +156,10 @@ pub(crate) const CMD_FINE_TUNING: u8 = 0x86;
 pub(crate) const CMD_HARBOR_STC_PRESET: u8 = 0x87;
 pub(crate) const CMD_STC_CURVE_PRESET: u8 = 0x88;
 pub(crate) const CMD_INFO_BLOCK: u8 = 0x9A;
+/// Image resolution, an index into [`RESOLUTIONS`]: `& 0xAD n`, as
+/// Expedition sends it before transmitting. An MDS-51R takes it only from
+/// standby.
+pub(crate) const CMD_RESOLUTION: u8 = 0xAD;
 pub(crate) const CMD_BLANKING_SECTOR: u8 = 0x9C;
 pub(crate) const CMD_PULSE_LENGTH: u8 = 0xA4;
 pub(crate) const CMD_ANTENNA_SPEED: u8 = 0xA5;
@@ -324,6 +330,44 @@ pub(crate) fn range_index_to_meters(index: u8) -> f64 {
 /// frame of 8 spokes at 0x100 samples is 0x2C + 8 * 128 bytes.
 pub(crate) fn spoke_stride(wire_samples: u16) -> usize {
     wire_samples as usize / 2
+}
+
+/// The image resolutions, samples per spoke × spokes a turn, in the order
+/// of their `& 0xAD` index.
+pub(crate) const RESOLUTIONS: &[&str] = &[
+    "256 × 2048",
+    "256 × 4096",
+    "512 × 2048",
+    "512 × 4096",
+    "1024 × 2048 (outer third blank)",
+    "1024 × 4096 (outer third blank)",
+];
+/// 512 × 4096: on an MDS-51R clean on every range, and sharper than 256.
+pub(crate) const DEFAULT_RESOLUTION: u8 = 3;
+
+/// The [`RESOLUTIONS`] index of an image's geometry.
+pub(crate) fn resolution_index(samples: u16, spokes: u16) -> Option<u8> {
+    let s = match samples {
+        256 => 0,
+        512 => 2,
+        1024 => 4,
+        _ => return None,
+    };
+    match spokes {
+        2048 => Some(s),
+        4096 => Some(s + 1),
+        _ => None,
+    }
+}
+
+/// How many of a spoke's samples carry echoes. At 1024 samples an MDS-51R
+/// filled only the first 682 (2/3), on 1.5 and 2 NM alike, and repeated a
+/// stale buffer beyond, which showed as rings in the outer quarter.
+pub(crate) fn echo_samples(wire_samples: u16) -> usize {
+    match wire_samples {
+        0x400 => 682,
+        n => actual_spoke_pixels(n) as usize,
+    }
 }
 
 /// Map the wire samples_per_spoke to the actual pixel count.

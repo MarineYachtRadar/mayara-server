@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use super::protocol::{KODEN_ANGLE_SCALE, MAX_LEVEL, SEA_STATES};
+use super::protocol::{DEFAULT_RESOLUTION, KODEN_ANGLE_SCALE, MAX_LEVEL, RESOLUTIONS, SEA_STATES};
 use crate::{
     Cli,
     radar::settings::{
@@ -47,6 +47,9 @@ pub(crate) fn new(
         .build(&mut controls);
 
     new_numeric(ControlId::DisplayTiming, 0., 124.).build(&mut controls);
+    new_list(ControlId::ImageResolution, RESOLUTIONS)
+        .default_value(DEFAULT_RESOLUTION as f64)
+        .build(&mut controls);
 
     // Degrees, as the other brands have them; on the wire 0-1023 a turn.
     new_sector(ControlId::NoTransmitSector1, -180., 180.)

@@ -617,8 +617,19 @@ impl KodenReportReceiver {
         let start_angle = (data[IMG_START_ANGLE_HI] as u16) << 8 | data[IMG_START_ANGLE_LO] as u16;
 
         let actual_pixels = actual_spoke_pixels(samples_per_spoke);
-        if actual_pixels == 0 || num_spokes == 0 || total_spokes == 0 {
+        if actual_pixels == 0
+            || num_spokes == 0
+            || total_spokes == 0
+            || !(SPOKES as u16).is_multiple_of(total_spokes)
+        {
             return;
+        }
+        if let Some(index) = resolution_index(samples_per_spoke, total_spokes) {
+            let _ = self
+                .common
+                .info
+                .controls
+                .set(&ControlId::ImageResolution, index as f64, None);
         }
 
         let spoke_data_offset = if transfer_type == TRANSFER_ROTATED {
@@ -663,8 +674,16 @@ impl KodenReportReceiver {
                 break;
             }
 
-            let scaled = unpack_spoke(&data[spoke_offset..spoke_end], pixels);
-            self.common.add_spoke(range_meters, angle, heading, scaled);
+            let mut scaled = unpack_spoke(&data[spoke_offset..spoke_end], pixels);
+            // Past the echoes the radar repeats a stale buffer.
+            let echoes = echo_samples(samples_per_spoke).min(scaled.len());
+            scaled[echoes..].fill(0);
+            // With fewer spokes than SPOKES, each fills the angles up to the
+            // next.
+            for i in 0..(SPOKES as u16 / total_spokes) {
+                self.common
+                    .add_spoke(range_meters, angle + i, heading, scaled.clone());
+            }
         }
 
         self.common.send_spoke_message();
@@ -696,6 +715,18 @@ mod tests {
         assert_eq!(r[0], 231);
         assert_eq!(*r.last().unwrap(), 66_672);
         assert_eq!(range_table_meters(9).len(), 20);
+    }
+
+    /// The geometries an MDS-51R sent, as `& 0xAD` indexes.
+    #[test]
+    fn resolutions() {
+        assert_eq!(resolution_index(256, 2048), Some(0));
+        assert_eq!(resolution_index(512, 4096), Some(3));
+        assert_eq!(resolution_index(1024, 4096), Some(5));
+        assert_eq!(resolution_index(1024, 1000), None);
+        assert_eq!(RESOLUTIONS.len(), 6);
+        assert_eq!(echo_samples(1024), 682);
+        assert_eq!(echo_samples(512), 480);
     }
 
     /// The model info an MDS-51R sent.

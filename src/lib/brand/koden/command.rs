@@ -15,6 +15,10 @@ fn level(value: f64) -> u8 {
     value.round().clamp(0.0, MAX_LEVEL) as u8
 }
 
+/// How long the radar stands by to take a new image resolution. It took one
+/// sent 5 s after standby; a second is a guess that held on an MDS-51R.
+const RESOLUTION_STANDBY: std::time::Duration = std::time::Duration::from_secs(1);
+
 pub(crate) struct Command {
     key: String,
     /// The radar itself: commands go to it by unicast, so the route to its
@@ -100,6 +104,25 @@ impl Command {
         self.send_raw(&MAC_ADDRESS_REQUEST).await
     }
 
+    /// The image resolution chosen, sent before each transmit.
+    fn resolution(controls: &SharedControls) -> u8 {
+        controls
+            .get(&ControlId::ImageResolution)
+            .and_then(|c| c.value)
+            .map(|v| v as u8)
+            .unwrap_or(DEFAULT_RESOLUTION)
+    }
+
+    /// Start transmitting in image resolution `resolution`. Expedition sends
+    /// the resolution right before the transmit, the only time an MDS-51R
+    /// takes it. Transfer mode (0x69) 0x22 is the image transfer setting, so
+    /// the images come once it transmits.
+    async fn transmit(&self, resolution: u8) -> Result<(), RadarError> {
+        self.set_byte(CMD_RESOLUTION, resolution).await?;
+        self.set_byte(CMD_TRANSFER_MODE, 0x22).await?;
+        self.set_byte(CMD_TRANSMISSION_MODE, WIRE_TRUE).await
+    }
+
     /// Send a keep-alive packet.
     pub(crate) async fn send_keepalive(&self) -> Result<(), RadarError> {
         log::trace!("{}: Sending keep-alive", self.key);
@@ -133,10 +156,26 @@ impl CommandSender for Command {
                 // (0x69) 0x22 is its separate image transfer setting, sent
                 // first so the images come once it transmits.
                 if value == Power::Transmit as u32 as i32 {
-                    self.set_byte(CMD_TRANSFER_MODE, 0x22).await?;
-                    self.set_byte(CMD_TRANSMISSION_MODE, WIRE_TRUE).await
+                    self.transmit(Self::resolution(controls)).await
                 } else if value == Power::Standby as u32 as i32 {
                     self.set_byte(CMD_TRANSMISSION_MODE, WIRE_FALSE).await
+                } else {
+                    Ok(())
+                }
+            }
+            // Taken only from standby: while transmitting, stand by for a
+            // moment and transmit again in the new resolution.
+            ControlId::ImageResolution => {
+                let index = value.clamp(0, RESOLUTIONS.len() as i32 - 1) as u8;
+                let _ = controls.set(&cv.id, index as f64, None);
+                let transmitting = controls
+                    .get(&ControlId::Power)
+                    .and_then(|c| c.value)
+                    .is_some_and(|v| v as i32 == Power::Transmit as u32 as i32);
+                if transmitting {
+                    self.set_byte(CMD_TRANSMISSION_MODE, WIRE_FALSE).await?;
+                    tokio::time::sleep(RESOLUTION_STANDBY).await;
+                    self.transmit(index).await
                 } else {
                     Ok(())
                 }
