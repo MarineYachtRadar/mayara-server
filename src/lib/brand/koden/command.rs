@@ -150,17 +150,30 @@ impl CommandSender for Command {
                     self.set_dollar_byte(CMD_GAIN, level(value_f64)).await
                 }
             }
-            ControlId::Sea => self.set_dollar_byte(CMD_STC, level(value_f64)).await,
+            ControlId::Sea => {
+                // Auto is an STC mode, the one Sea State holds; manual is
+                // STC mode off and the level.
+                let auto = cv
+                    .auto
+                    .or_else(|| controls.get(&ControlId::Sea).and_then(|c| c.auto))
+                    .unwrap_or(false);
+                if auto {
+                    let state = controls
+                        .get(&ControlId::SeaState)
+                        .and_then(|c| c.value)
+                        .unwrap_or(0.) as i32;
+                    self.set_dollar_byte(CMD_AUTO_STC_MODE, stc_mode_wire(state))
+                        .await
+                } else {
+                    self.set_dollar_byte(CMD_AUTO_STC_MODE, WIRE_FALSE).await?;
+                    self.set_dollar_byte(CMD_STC, level(value_f64)).await
+                }
+            }
             ControlId::Rain => self.set_byte(CMD_FTC, level(value_f64)).await,
+            // Choosing an automatic mode also turns Sea's Auto on.
             ControlId::SeaState => {
-                // 0=Manual, 1=Auto, 2=Harbor
-                let wire_val = match value {
-                    0 => 0x00,
-                    1 => 0x11,
-                    2 => 0x22,
-                    _ => 0x00,
-                };
-                self.set_dollar_byte(CMD_AUTO_STC_MODE, wire_val).await
+                self.set_dollar_byte(CMD_AUTO_STC_MODE, stc_mode_wire(value))
+                    .await
             }
             ControlId::PulseWidth => self.set_byte(CMD_PULSE_LENGTH, value as u8).await,
             ControlId::InterferenceRejection => {

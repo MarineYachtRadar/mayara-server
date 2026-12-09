@@ -240,6 +240,27 @@ pub(crate) const RANGE_TABLE_NM: [f64; 20] = [
     64.0, 72.0, 96.0,
 ];
 
+/// The automatic sea (STC) modes, as Sea State lists them. Manual is Sea
+/// with its Auto off.
+pub(crate) const SEA_STATES: &[&str] = &["Auto", "Harbor"];
+
+/// STC mode on the wire (`$ 0x80`) for Sea State index `state`.
+pub(crate) fn stc_mode_wire(state: i32) -> u8 {
+    if state == 1 { 0x22 } else { 0x11 }
+}
+
+/// Sea's auto and Sea State's index from an STC mode, given as the radar
+/// reports it: 0, 1, 2 in the image header or 0x00, 0x11, 0x22 in a status.
+/// `None` for a value it is not seen to use.
+pub(crate) fn sea_from_stc_mode(mode: u8) -> Option<(bool, Option<f64>)> {
+    match mode {
+        0x00 => Some((false, None)),
+        0x01 | 0x11 => Some((true, Some(0.))),
+        0x02 | 0x22 => Some((true, Some(1.))),
+        _ => None,
+    }
+}
+
 /// Highest gain, STC and FTC level on the wire.
 pub(crate) const MAX_LEVEL: f64 = 99.0;
 

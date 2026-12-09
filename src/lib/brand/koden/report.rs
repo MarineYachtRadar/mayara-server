@@ -321,8 +321,18 @@ impl KodenReportReceiver {
         let _ = controls.set(&ControlId::Gain, level(IMG_GAIN), None);
         let _ = controls.set(&ControlId::Rain, level(IMG_FTC), None);
         let _ = controls.set(&ControlId::Sea, level(IMG_STC), None);
-        if data[IMG_STC_MODE] <= 2 {
-            let _ = controls.set(&ControlId::SeaState, data[IMG_STC_MODE] as f64, None);
+        self.sea_mode(data[IMG_STC_MODE]);
+    }
+
+    /// Sea's Auto and Sea State from the STC mode the radar reports.
+    fn sea_mode(&self, mode: u8) {
+        let Some((auto, state)) = sea_from_stc_mode(mode) else {
+            return;
+        };
+        let controls = &self.common.info.controls;
+        let _ = controls.set_auto_state(&ControlId::Sea, auto);
+        if let Some(state) = state {
+            let _ = controls.set(&ControlId::SeaState, state, None);
         }
     }
 
@@ -390,17 +400,7 @@ impl KodenReportReceiver {
             }
             CMD_AUTO_STC_MODE => {
                 if data.len() == 4 {
-                    let val = match data[2] {
-                        0x00 => 0., // Manual
-                        0x11 => 1., // Auto
-                        0x22 => 2., // Harbor
-                        _ => 0.,
-                    };
-                    let _ = self
-                        .common
-                        .info
-                        .controls
-                        .set(&ControlId::SeaState, val, None);
+                    self.sea_mode(data[2]);
                 }
             }
             CMD_PULSE_LENGTH => {
@@ -689,6 +689,17 @@ mod tests {
         assert_eq!(r[0], 231);
         assert_eq!(*r.last().unwrap(), 66_672);
         assert_eq!(range_table_meters(9).len(), 20);
+    }
+
+    /// The STC modes an MDS-51R reported, in its header and as a status.
+    #[test]
+    fn stc_modes() {
+        assert_eq!(sea_from_stc_mode(0), Some((false, None)));
+        assert_eq!(sea_from_stc_mode(1), Some((true, Some(0.))));
+        assert_eq!(sea_from_stc_mode(0x22), Some((true, Some(1.))));
+        assert_eq!(sea_from_stc_mode(7), None);
+        assert_eq!(stc_mode_wire(0), 0x11);
+        assert_eq!(stc_mode_wire(1), 0x22);
     }
 
     /// The range packet an MDS-51R took as 1 NM: 1500 m.
