@@ -217,9 +217,8 @@ pub(crate) const IMG_PULSE_LENGTH: usize = 0x12;
 pub(crate) const IMG_INTERFERENCE_REJECTION: usize = 0x1D;
 /// Target expansion: 0 on, 1 off, as on the wire (`& 0x45` 0x00/0x11).
 pub(crate) const IMG_TARGET_EXPANSION: usize = 0x1E;
-/// Tuning, big-endian: coarse × 16 + fine. It read 1200 under auto tune and
-/// 16 after coarse tune 1.
-pub(crate) const IMG_TUNE: usize = 0x22;
+// 0x22-0x23, little-endian, went from 1200 to 16 on manual coarse tune 1,
+// but did not follow fine tune or auto tune: not read.
 pub(crate) const IMG_NUM_SPOKES: usize = 0x25;
 pub(crate) const IMG_SAMPLES_PER_SPOKE_LO: usize = 0x26;
 pub(crate) const IMG_SAMPLES_PER_SPOKE_HI: usize = 0x27;
@@ -342,6 +341,19 @@ pub(crate) const KODEN_ANGLE_SCALE: f64 = 1024.0 / 360.0;
 /// Koden wire angle (0–1023) to radians (0–2π).
 pub(crate) fn koden_angle_to_radians(angle: u16) -> f64 {
     (angle as f64) * std::f64::consts::TAU / 1024.0
+}
+
+/// The unit's identity from its model info reply (`# 0x4E`), as Coastal
+/// Explorer decodes it: ROM version letter, software version (high nibble of
+/// byte 3) and a 20-bit serial number (low nibble of byte 3, bytes 4-5).
+/// An MDS-51R sent `23 4E 43 00 03 36 0D`: ROM C, software 0, serial 822,
+/// which Coastal Explorer shows as "C000-822".
+pub(crate) fn model_info(data: &[u8]) -> Option<(char, u8, u32)> {
+    if data.len() < 6 {
+        return None;
+    }
+    let serial = ((data[3] & 0x0F) as u32) << 16 | (data[4] as u32) << 8 | data[5] as u32;
+    Some((data[2] as char, data[3] >> 4, serial))
 }
 
 /// Degrees, any range, to Koden wire angle (0–1023).

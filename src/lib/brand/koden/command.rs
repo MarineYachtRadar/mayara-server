@@ -191,15 +191,24 @@ impl CommandSender for Command {
                 let wire_val = if value == 0 { WIRE_TRUE } else { WIRE_FALSE };
                 self.set_byte(CMD_TARGET_EXPANSION, wire_val).await
             }
+            // Tuning is in no header byte and gets no reply while the radar
+            // transmits, so it is recorded as sent.
             ControlId::Tune => {
-                if cv.auto.unwrap_or(false) {
-                    self.set_dollar_byte(CMD_TUNING_MODE, WIRE_AUTO).await
+                let auto = cv.auto.unwrap_or(false);
+                if auto {
+                    self.set_dollar_byte(CMD_TUNING_MODE, WIRE_AUTO).await?;
                 } else {
                     self.set_dollar_byte(CMD_TUNING_MODE, WIRE_FALSE).await?;
-                    self.set_dollar_byte(CMD_COARSE_TUNING, value as u8).await
+                    self.set_dollar_byte(CMD_COARSE_TUNING, value as u8).await?;
                 }
+                let _ = controls.set(&cv.id, value_f64, Some(auto));
+                Ok(())
             }
-            ControlId::TuneFine => self.set_byte(CMD_FINE_TUNING, value as u8).await,
+            ControlId::TuneFine => {
+                self.set_byte(CMD_FINE_TUNING, value as u8).await?;
+                let _ = controls.set(&cv.id, value_f64, None);
+                Ok(())
+            }
             // The radar reports these only from standby, and not in its image
             // header: they show as sent until it does.
             ControlId::DisplayTiming => {

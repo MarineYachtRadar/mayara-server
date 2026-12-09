@@ -25,6 +25,9 @@ pub(crate) fn new(
     new_string(ControlId::SerialNumber)
         .read_only(true)
         .build(&mut controls);
+    new_string(ControlId::FirmwareVersion)
+        .read_only(true)
+        .build(&mut controls);
 
     new_auto(ControlId::Gain, 0., MAX_LEVEL, HAS_AUTO_NOT_ADJUSTABLE).build(&mut controls);
     new_auto(ControlId::Sea, 0., MAX_LEVEL, HAS_AUTO_NOT_ADJUSTABLE).build(&mut controls);

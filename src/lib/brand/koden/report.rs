@@ -335,9 +335,6 @@ impl KodenReportReceiver {
             0.
         };
         let _ = controls.set(&ControlId::TargetExpansion, expansion, None);
-        let tune = (data[IMG_TUNE] as u16) << 8 | data[IMG_TUNE + 1] as u16;
-        let _ = controls.set(&ControlId::Tune, (tune >> 4).min(255) as f64, None);
-        let _ = controls.set(&ControlId::TuneFine, (tune & 0xF) as f64, None);
     }
 
     /// Sea's Auto and Sea State from the STC mode the radar reports.
@@ -466,26 +463,20 @@ impl KodenReportReceiver {
                 }
             }
             CMD_MODEL_INFO => {
-                if data.len() >= 4 {
-                    let rom_version = data[2] as char;
-                    let sw_version = if data.len() >= 5 { data[3] } else { 0 };
-                    let serial = if data.len() >= 8 {
-                        u32::from_be_bytes([data[4], data[5], data[6], data[7]])
-                    } else {
-                        0
-                    };
+                if let Some((rom, software, serial)) = model_info(data) {
                     log::info!(
-                        "{}: Model info: ROM={}, SW={}, serial={}",
+                        "{}: ROM version {}, software version {}, serial number {}",
                         self.common.key,
-                        rom_version,
-                        sw_version,
+                        rom,
+                        software,
                         serial
                     );
-                    let _ = self
-                        .common
-                        .info
-                        .controls
-                        .set_string(&ControlId::SerialNumber, format!("{}", serial));
+                    let controls = &self.common.info.controls;
+                    let _ = controls.set_string(&ControlId::SerialNumber, serial.to_string());
+                    let _ = controls.set_string(
+                        &ControlId::FirmwareVersion,
+                        format!("{}{:03}", rom, software),
+                    );
                 }
             }
             CMD_MAC_ADDRESS => {
@@ -705,6 +696,14 @@ mod tests {
         assert_eq!(r[0], 231);
         assert_eq!(*r.last().unwrap(), 66_672);
         assert_eq!(range_table_meters(9).len(), 20);
+    }
+
+    /// The model info an MDS-51R sent.
+    #[test]
+    fn serial_number() {
+        let reply = [0x23, 0x4E, 0x43, 0x00, 0x03, 0x36, 0x0D];
+        assert_eq!(model_info(&reply), Some(('C', 0, 822)));
+        assert_eq!(model_info(&reply[..4]), None);
     }
 
     /// The STC modes an MDS-51R reported, in its header and as a status.
