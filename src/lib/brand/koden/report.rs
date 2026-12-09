@@ -322,6 +322,22 @@ impl KodenReportReceiver {
         let _ = controls.set(&ControlId::Rain, level(IMG_FTC), None);
         let _ = controls.set(&ControlId::Sea, level(IMG_STC), None);
         self.sea_mode(data[IMG_STC_MODE]);
+        if data[IMG_PULSE_LENGTH] <= 1 {
+            let _ = controls.set(&ControlId::PulseWidth, data[IMG_PULSE_LENGTH] as f64, None);
+        }
+        if data[IMG_INTERFERENCE_REJECTION] <= 3 {
+            let ir = data[IMG_INTERFERENCE_REJECTION] as f64;
+            let _ = controls.set(&ControlId::InterferenceRejection, ir, None);
+        }
+        let expansion = if data[IMG_TARGET_EXPANSION] == 0 {
+            1.
+        } else {
+            0.
+        };
+        let _ = controls.set(&ControlId::TargetExpansion, expansion, None);
+        let tune = (data[IMG_TUNE] as u16) << 8 | data[IMG_TUNE + 1] as u16;
+        let _ = controls.set(&ControlId::Tune, (tune >> 4).min(255) as f64, None);
+        let _ = controls.set(&ControlId::TuneFine, (tune & 0xF) as f64, None);
     }
 
     /// Sea's Auto and Sea State from the STC mode the radar reports.

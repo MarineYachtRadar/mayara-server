@@ -200,8 +200,18 @@ impl CommandSender for Command {
                 }
             }
             ControlId::TuneFine => self.set_byte(CMD_FINE_TUNING, value as u8).await,
-            ControlId::DisplayTiming => self.set_byte(CMD_TRIGGER_DELAY, value as u8).await,
-            ControlId::ScanSpeed => self.set_byte(CMD_ANTENNA_SPEED, value as u8).await,
+            // The radar reports these only from standby, and not in its image
+            // header: they show as sent until it does.
+            ControlId::DisplayTiming => {
+                self.set_byte(CMD_TRIGGER_DELAY, value as u8).await?;
+                let _ = controls.set(&cv.id, value_f64, None);
+                Ok(())
+            }
+            ControlId::ScanSpeed => {
+                self.set_byte(CMD_ANTENNA_SPEED, value as u8).await?;
+                let _ = controls.set(&cv.id, value_f64, None);
+                Ok(())
+            }
             ControlId::NoTransmitSector1 => {
                 // Blanking sector: 7 bytes [0x26, 0x9C, start_hi, start_lo, end_hi, end_lo, 0x0D]
                 // Wire angles: 0-1023 for 0-360 degrees
@@ -224,11 +234,16 @@ impl CommandSender for Command {
                     (end & 0xFF) as u8,
                     PACKET_END,
                 ];
-                self.send_raw(&packet).await
+                self.send_raw(&packet).await?;
+                // Not reported while transmitting, nor in the image header.
+                let _ = controls.set_sector(&cv.id, start as f64, end as f64, Some(start != end));
+                Ok(())
             }
             ControlId::ParkPosition => {
                 let wire = degrees_to_koden_angle(value_f64);
-                self.set_word(CMD_PARK_ANGLE, wire).await
+                self.set_word(CMD_PARK_ANGLE, wire).await?;
+                let _ = controls.set(&cv.id, wire as f64, None);
+                Ok(())
             }
             _ => {
                 log::debug!(

@@ -111,7 +111,6 @@ pub(crate) const CMD_GAIN: u8 = 0x47;
 pub(crate) const CMD_INTERFERENCE_REJECTION: u8 = 0x49;
 pub(crate) const CMD_MODEL_INFO: u8 = 0x4E;
 pub(crate) const CMD_STC: u8 = 0x53;
-pub(crate) const CMD_FINE_TUNING: u8 = 0x54;
 pub(crate) const CMD_COARSE_TUNING: u8 = 0x55;
 pub(crate) const CMD_TUNING_METER: u8 = 0x63;
 pub(crate) const CMD_WRITE_IP: u8 = 0x64;
@@ -149,7 +148,9 @@ pub(crate) const CMD_MANUAL_GAIN_PRESET: u8 = 0x82;
 pub(crate) const CMD_AUTO_STC_PRESET: u8 = 0x83;
 pub(crate) const CMD_MANUAL_STC_PRESET: u8 = 0x84;
 pub(crate) const CMD_AUTO_TUNE_PRESET: u8 = 0x85;
-pub(crate) const CMD_MANUAL_TUNE_PRESET: u8 = 0x86;
+/// Fine tuning, 0-15: `& 0x86`, as Coastal Explorer sends it. (`& 0x54`
+/// changed nothing on an MDS-51R.)
+pub(crate) const CMD_FINE_TUNING: u8 = 0x86;
 pub(crate) const CMD_HARBOR_STC_PRESET: u8 = 0x87;
 pub(crate) const CMD_STC_CURVE_PRESET: u8 = 0x88;
 pub(crate) const CMD_INFO_BLOCK: u8 = 0x9A;
@@ -210,6 +211,15 @@ pub(crate) const IMG_FTC: usize = 0x18;
 pub(crate) const IMG_STC_MODE: usize = 0x1A;
 /// STC (sea), 0-99 (`$ 0x53`).
 pub(crate) const IMG_STC: usize = 0x1B;
+/// Pulse length, 0 short or 1 long (`& 0xA4`).
+pub(crate) const IMG_PULSE_LENGTH: usize = 0x12;
+/// Interference rejection, 0-3 (`& 0x49` 0x00-0x33).
+pub(crate) const IMG_INTERFERENCE_REJECTION: usize = 0x1D;
+/// Target expansion: 0 on, 1 off, as on the wire (`& 0x45` 0x00/0x11).
+pub(crate) const IMG_TARGET_EXPANSION: usize = 0x1E;
+/// Tuning, big-endian: coarse × 16 + fine. It read 1200 under auto tune and
+/// 16 after coarse tune 1.
+pub(crate) const IMG_TUNE: usize = 0x22;
 pub(crate) const IMG_NUM_SPOKES: usize = 0x25;
 pub(crate) const IMG_SAMPLES_PER_SPOKE_LO: usize = 0x26;
 pub(crate) const IMG_SAMPLES_PER_SPOKE_HI: usize = 0x27;
