@@ -141,7 +141,12 @@ impl KodenReportReceiver {
                                 log::info!("{}: client connected, resuming keep-alive", self.common.key);
                             }
                         }
-                        if !stand_down {
+                        if stand_down {
+                            // Still ask something that only reads, or the
+                            // radar, which says nothing unasked once warm,
+                            // goes silent and is taken for off.
+                            cmd.send_mac_request().await?;
+                        } else {
                             cmd.send_keepalive().await?;
                         }
                     }
@@ -269,6 +274,17 @@ impl KodenReportReceiver {
                     PrintableSlice::new(data)
                 );
             }
+        }
+    }
+
+    /// A warm radar says nothing of its state unasked: one heard answering,
+    /// that Mayara still has as off, is up, so at least in standby. A 0x74
+    /// status or image data says whether it transmits.
+    fn at_least_standby(&self) {
+        let controls = &self.common.info.controls;
+        if controls.get(&ControlId::Power).and_then(|c| c.value) == Some(Power::Off as u32 as f64) {
+            log::info!("{}: answering, so standby", self.common.key);
+            let _ = controls.set(&ControlId::Power, Power::Standby as u32 as f64, None);
         }
     }
 
@@ -406,6 +422,7 @@ impl KodenReportReceiver {
                 }
             }
             CMD_MAC_ADDRESS => {
+                self.at_least_standby();
                 if data.len() >= 9 {
                     log::info!(
                         "{}: MAC address: {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
@@ -432,6 +449,7 @@ impl KodenReportReceiver {
             }
             CMD_KEEPALIVE_ACK => {
                 log::trace!("{}: Keep-alive ACK", self.common.key);
+                self.at_least_standby();
             }
             CMD_TUNING_MODE => {
                 if data.len() == 4 {

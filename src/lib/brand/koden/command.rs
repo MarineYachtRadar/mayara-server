@@ -82,6 +82,12 @@ impl Command {
         self.send_raw(&STARTUP_REQUEST).await
     }
 
+    /// Ask the radar for its MAC: a request that only reads, which it
+    /// answers, so a radar left to stand down is still heard.
+    pub(crate) async fn send_mac_request(&self) -> Result<(), RadarError> {
+        self.send_raw(&MAC_ADDRESS_REQUEST).await
+    }
+
     /// Send a keep-alive packet.
     pub(crate) async fn send_keepalive(&self) -> Result<(), RadarError> {
         log::trace!("{}: Sending keep-alive", self.key);
@@ -109,14 +115,16 @@ impl CommandSender for Command {
 
         match cv.id {
             ControlId::Power => {
+                // Coastal Explorer's "Send Transmission Mode" builds
+                // `& 0x74 v \r`, v 0x11 to transmit and 0x00 for standby; the
+                // radar reports the same in its 0x74 status. Transfer mode
+                // (0x69) 0x22 is its separate image transfer setting, sent
+                // first so the images come once it transmits.
                 if value == Power::Transmit as u32 as i32 {
-                    // Send transfer mode 0x22 to begin transmitting.
-                    // The radar starts transmitting upon receiving this
-                    // and confirms with a 0x74=0x11 response.
-                    self.set_byte(CMD_TRANSFER_MODE, 0x22).await
+                    self.set_byte(CMD_TRANSFER_MODE, 0x22).await?;
+                    self.set_byte(CMD_TRANSMISSION_MODE, WIRE_TRUE).await
                 } else if value == Power::Standby as u32 as i32 {
-                    // Send transfer mode 0x00 to go to standby.
-                    self.set_byte(CMD_TRANSFER_MODE, 0x00).await
+                    self.set_byte(CMD_TRANSMISSION_MODE, WIRE_FALSE).await
                 } else {
                     Ok(())
                 }

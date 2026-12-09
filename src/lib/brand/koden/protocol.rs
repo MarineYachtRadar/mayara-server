@@ -182,8 +182,10 @@ pub(crate) const STARTUP_REQUEST: [u8; 20] = [
 /// [`STARTUP_REQUEST`].
 pub(crate) const MAC_ADDRESS_REQUEST: [u8; 4] = [0x26, CMD_MAC_ADDRESS, 0x11, 0x0D];
 
-/// Keep-alive packet (4 bytes).
-pub(crate) const KEEPALIVE_PACKET: [u8; 4] = [0x26, 0x69, 0x22, 0x0D];
+/// Keep-alive packet (4 bytes), every [`KEEPALIVE_INTERVAL_SECS`]: `&` 0xAB
+/// 0x11, as Coastal Explorer sends it (`uStack_4 = 0xd11ab26` in its "Send
+/// keep alive" path). The radar answers with a [`CMD_KEEPALIVE_ACK`] status.
+pub(crate) const KEEPALIVE_PACKET: [u8; 4] = [0x26, CMD_KEEPALIVE_ACK, 0x11, 0x0D];
 
 // =============================================================================
 // Image header offsets (from start of `{{{{` packet)
