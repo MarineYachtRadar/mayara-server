@@ -1,13 +1,13 @@
 use std::collections::HashMap;
-use std::f64::consts::PI;
 
 use super::protocol::{KODEN_ANGLE_SCALE, MAX_LEVEL, SEA_STATES};
 use crate::{
     Cli,
     radar::settings::{
-        ControlId, HAS_AUTO_NOT_ADJUSTABLE, SharedControls, new_auto, new_auto_standby, new_list,
-        new_numeric, new_sector, new_string,
+        Category, ControlId, HAS_AUTO_NOT_ADJUSTABLE, SharedControls, new_auto, new_auto_standby,
+        new_list, new_numeric, new_sector, new_string,
     },
+    radar::units::Units,
     stream::SignalKDelta,
 };
 
@@ -39,18 +39,24 @@ pub(crate) fn new(
     new_list(ControlId::ScanSpeed, &["Normal", "Fast"]).build(&mut controls);
     new_auto(ControlId::Tune, 0., 255., HAS_AUTO_NOT_ADJUSTABLE).build(&mut controls);
     new_numeric(ControlId::TuneFine, 0., 15.).build(&mut controls);
-    new_list(ControlId::PulseWidth, &["Short", "Long"]).build(&mut controls);
+    new_list(ControlId::PulseWidth, &["Short", "Long"])
+        .category(Category::Advanced)
+        .build(&mut controls);
 
     new_numeric(ControlId::DisplayTiming, 0., 124.).build(&mut controls);
 
-    new_sector(ControlId::NoTransmitSector1, -PI, PI)
-        .wire_scale_factor(KODEN_ANGLE_SCALE * 180. / PI, true)
+    // Degrees, as the other brands have them; on the wire 0-1023 a turn.
+    new_sector(ControlId::NoTransmitSector1, -180., 180.)
+        .wire_scale_factor(KODEN_ANGLE_SCALE, true)
         .wire_offset(-1.)
+        .wire_units(Units::Degrees)
+        .has_enabled()
         .build(&mut controls);
 
-    new_numeric(ControlId::ParkPosition, -PI, PI)
-        .wire_scale_factor(KODEN_ANGLE_SCALE * 180. / PI, false)
+    new_numeric(ControlId::ParkPosition, -180., 180.)
+        .wire_scale_factor(KODEN_ANGLE_SCALE, false)
         .wire_offset(-1.)
+        .wire_units(Units::Degrees)
         .build(&mut controls);
 
     // The report receiver drops the keep-alive while the radar should stand down

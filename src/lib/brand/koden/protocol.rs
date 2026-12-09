@@ -334,6 +334,11 @@ pub(crate) fn koden_angle_to_radians(angle: u16) -> f64 {
     (angle as f64) * std::f64::consts::TAU / 1024.0
 }
 
+/// Degrees, any range, to Koden wire angle (0–1023).
+pub(crate) fn degrees_to_koden_angle(deg: f64) -> u16 {
+    ((deg.rem_euclid(360.0) * KODEN_ANGLE_SCALE).round() as u16) % 1024
+}
+
 /// Radians to Koden wire angle (0–1023, unsigned).
 /// Accepts any input range; the result is normalized to 0–1023.
 pub(crate) fn radians_to_koden_angle(rad: f64) -> u16 {

@@ -471,7 +471,8 @@ pub(crate) fn update_when_model_known(info: &mut RadarInfo, model: RadarModel, v
         .set_string(&ControlId::FirmwareVersion, version.to_string())
         .expect("FirmwareVersion");
     if cap.pulse_width {
-        info.controls.add(new_string(ControlId::PulseWidth));
+        info.controls
+            .add(new_string(ControlId::PulseWidth).read_only(true));
     }
 
     // STC (Sensitivity Time Control), for the bands the model applies

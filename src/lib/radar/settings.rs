@@ -563,7 +563,9 @@ impl ControlId {
             ControlId::Spokes => ControlDestination::ReadOnly,
             ControlId::SpokeLength => ControlDestination::ReadOnly,
             ControlId::SpokeProcessing => ControlDestination::Internal,
-            ControlId::PulseWidth => ControlDestination::ReadOnly,
+            // Settable where a radar takes it (Koden); a brand that only
+            // reports it marks its control read-only.
+            ControlId::PulseWidth => ControlDestination::Command,
             ControlId::TimedIdle => ControlDestination::Command,
             ControlId::TimedRun => ControlDestination::Command,
             ControlId::RangeUnits => ControlDestination::Command,
@@ -2701,6 +2703,14 @@ pub(crate) struct ControlBuilder {
 impl ControlBuilder {
     pub(crate) fn read_only(mut self, is_read_only: bool) -> Self {
         self.control.item.is_read_only = is_read_only;
+
+        self
+    }
+
+    /// Show the control in another category than its id's own, for a radar
+    /// where it does something else: Koden's pulse width is a setting.
+    pub(crate) fn category(mut self, category: Category) -> Self {
+        self.control.item.category = category;
 
         self
     }

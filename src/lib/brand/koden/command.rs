@@ -205,8 +205,16 @@ impl CommandSender for Command {
             ControlId::NoTransmitSector1 => {
                 // Blanking sector: 7 bytes [0x26, 0x9C, start_hi, start_lo, end_hi, end_lo, 0x0D]
                 // Wire angles: 0-1023 for 0-360 degrees
-                let start = radians_to_koden_angle(value_f64);
-                let end = radians_to_koden_angle(cv.end_as_f64().unwrap_or(0.));
+                // Values come in degrees, the controls' wire units. A sector
+                // turned off is sent empty, start and end the same.
+                let (start, end) = if cv.enabled == Some(false) {
+                    (0, 0)
+                } else {
+                    (
+                        degrees_to_koden_angle(value_f64),
+                        degrees_to_koden_angle(cv.end_as_f64().unwrap_or(0.)),
+                    )
+                };
                 let packet = [
                     CONTROL_PREFIX,
                     CMD_BLANKING_SECTOR,
@@ -219,7 +227,7 @@ impl CommandSender for Command {
                 self.send_raw(&packet).await
             }
             ControlId::ParkPosition => {
-                let wire = radians_to_koden_angle(value_f64);
+                let wire = degrees_to_koden_angle(value_f64);
                 self.set_word(CMD_PARK_ANGLE, wire).await
             }
             _ => {
