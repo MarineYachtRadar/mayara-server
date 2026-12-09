@@ -787,6 +787,33 @@ async fn send_beacon_request(
                     }
                 }
             }
+        } else if addr.ip().is_broadcast() {
+            // A limited broadcast from an unbound socket leaves only through
+            // the default route's card. Bound to a card's address, it leaves
+            // through that card, so send one from each.
+            for nic_addr in interface_addresses {
+                let sent = std::net::UdpSocket::bind(SocketAddr::new(IpAddr::V4(*nic_addr), 0))
+                    .and_then(|sock| {
+                        sock.set_broadcast(true)?;
+                        sock.send_to(msg, addr)
+                    });
+                match sent {
+                    Ok(_) => {
+                        log::debug!(
+                            "{} via {}: beacon request sent {:02X?}",
+                            addr,
+                            nic_addr,
+                            msg
+                        )
+                    }
+                    Err(e) => log::warn!(
+                        "{} via {}: Failed to send beacon request: {}",
+                        addr,
+                        nic_addr,
+                        e
+                    ),
+                }
+            }
         } else {
             let sock =
                 std::net::UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))?;

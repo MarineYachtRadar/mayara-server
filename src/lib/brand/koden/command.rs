@@ -14,6 +14,10 @@ fn pct_to_u8(pct: f64) -> u8 {
 
 pub(crate) struct Command {
     key: String,
+    /// The radar itself: commands go to it by unicast, so the route to its
+    /// subnet picks the card. A limited broadcast would leave through the
+    /// default route's card instead, which need not be the radar's.
+    dest: SocketAddrV4,
     socket: Option<UdpSocket>,
 }
 
@@ -21,6 +25,7 @@ impl Command {
     pub(crate) fn new(info: &RadarInfo) -> Self {
         Command {
             key: info.key(),
+            dest: info.send_command_addr,
             socket: None,
         }
     }
@@ -29,12 +34,11 @@ impl Command {
         self.socket = Some(socket);
     }
 
-    /// Send a raw byte slice to the radar via broadcast.
+    /// Send a raw byte slice to the radar.
     async fn send_raw(&self, data: &[u8]) -> Result<(), RadarError> {
         match &self.socket {
             Some(s) => {
-                let dest = SocketAddrV4::new(std::net::Ipv4Addr::BROADCAST, RADAR_PORT);
-                s.send_to(data, dest).await.map_err(RadarError::Io)?;
+                s.send_to(data, self.dest).await.map_err(RadarError::Io)?;
                 Ok(())
             }
             None => Err(RadarError::NotConnected),

@@ -72,8 +72,12 @@ impl KodenReportReceiver {
     async fn data_loop(&mut self, subsys: &SubsystemHandle) -> Result<(), RadarError> {
         // Bind a UDP socket for sending commands
         if let Some(ref mut cmd) = self.command_sender {
-            let send_socket = UdpSocket::bind("0.0.0.0:0").await.map_err(RadarError::Io)?;
-            send_socket.set_broadcast(true).map_err(RadarError::Io)?;
+            // From the card the radar was found on, so the radar sees a
+            // source on its own subnet. The radar answers on RADAR_PORT
+            // whatever the source port, where the listen socket below is.
+            let send_socket = UdpSocket::bind((self.common.info.nic_addr, 0))
+                .await
+                .map_err(RadarError::Io)?;
             cmd.set_socket(send_socket);
 
             // Send startup request

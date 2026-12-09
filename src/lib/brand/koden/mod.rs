@@ -291,7 +291,7 @@ impl KodenLocator {
         let hardware_id = match self.identity_for(&radar_addr) {
             Identity::Known(mac) => Some(mac),
             Identity::Ask => {
-                request_mac(&radar_addr);
+                request_mac(&radar_addr, &nic_addr);
                 return;
             }
             Identity::Wait => return,
@@ -338,8 +338,8 @@ fn on_radar_subnet(nic_addr: &Ipv4Addr, radar_addr: &Ipv4Addr, netmask: Option<I
 /// Ask a radar for its MAC address. Fire-and-forget: the answer arrives
 /// as a `0xA7` status packet on the port the locator already listens on,
 /// and the radar is asked again on its next packet if it does not reply.
-fn request_mac(radar_addr: &SocketAddrV4) {
-    if let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
+fn request_mac(radar_addr: &SocketAddrV4, nic_addr: &Ipv4Addr) {
+    if let Ok(socket) = UdpSocket::bind((*nic_addr, 0)) {
         let _ = socket.set_nonblocking(true);
         let _ = socket.send_to(&MAC_ADDRESS_REQUEST, radar_addr);
     }
