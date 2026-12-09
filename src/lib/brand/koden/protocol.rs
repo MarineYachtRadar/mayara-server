@@ -229,11 +229,22 @@ pub(crate) const RANGE_TABLE_NM: [f64; 20] = [
     64.0, 72.0, 96.0,
 ];
 
-/// The range table in metres, as the radar is offered it.
-pub(crate) fn range_table_meters() -> Vec<i32> {
+/// Highest gain, STC and FTC level on the wire.
+pub(crate) const MAX_LEVEL: f64 = 99.0;
+
+/// The ranges a model has, in metres, rounded down: the radar takes the
+/// next range at or above what it is sent, so 1/8 NM sent as 232 m (231.5
+/// rounded) gave 1/4 NM. An MDS-51R (model code 1) stopped at index 15,
+/// 36 NM: 48 NM left it there. Others keep the whole table until seen.
+pub(crate) fn range_table_meters(model_code: u8) -> Vec<i32> {
+    let max_nm = match model_code {
+        1 => 36.0,
+        _ => f64::INFINITY,
+    };
     RANGE_TABLE_NM
         .iter()
-        .map(|nm| (nm * NM_F64).round() as i32)
+        .filter(|nm| **nm <= max_nm)
+        .map(|nm| (nm * NM_F64).floor() as i32)
         .collect()
 }
 

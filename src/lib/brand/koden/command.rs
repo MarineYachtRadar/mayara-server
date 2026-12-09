@@ -8,9 +8,11 @@ use crate::brand::CommandSender;
 use crate::radar::settings::{ControlId, ControlValue, SharedControls};
 use crate::radar::{Power, RadarError, RadarInfo};
 
-/// Scale a percentage (0–100) to a wire byte (0–255) with rounding.
-fn pct_to_u8(pct: f64) -> u8 {
-    (pct.clamp(0.0, 100.0) * 255.0 / 100.0).round() as u8
+/// Gain, STC and FTC go on the wire as 0-99, the same as the radar
+/// reports them in its image header; an MDS-51R takes 0x63 for anything
+/// above.
+fn level(value: f64) -> u8 {
+    value.round().clamp(0.0, MAX_LEVEL) as u8
 }
 
 pub(crate) struct Command {
@@ -145,11 +147,11 @@ impl CommandSender for Command {
                     self.set_dollar_byte(CMD_AUTO_GAIN_MODE, WIRE_TRUE).await
                 } else {
                     self.set_dollar_byte(CMD_AUTO_GAIN_MODE, WIRE_FALSE).await?;
-                    self.set_dollar_byte(CMD_GAIN, pct_to_u8(value_f64)).await
+                    self.set_dollar_byte(CMD_GAIN, level(value_f64)).await
                 }
             }
-            ControlId::Sea => self.set_dollar_byte(CMD_STC, pct_to_u8(value_f64)).await,
-            ControlId::Rain => self.set_byte(CMD_FTC, pct_to_u8(value_f64)).await,
+            ControlId::Sea => self.set_dollar_byte(CMD_STC, level(value_f64)).await,
+            ControlId::Rain => self.set_byte(CMD_FTC, level(value_f64)).await,
             ControlId::SeaState => {
                 // 0=Manual, 1=Auto, 2=Harbor
                 let wire_val = match value {

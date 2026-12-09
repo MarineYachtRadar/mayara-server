@@ -309,19 +309,19 @@ impl KodenReportReceiver {
         match cmd {
             CMD_GAIN => {
                 if data.len() == 4 {
-                    let val = (data[2] as f64) / 2.55;
+                    let val = (data[2] as f64).min(MAX_LEVEL);
                     let _ = self.common.info.controls.set(&ControlId::Gain, val, None);
                 }
             }
             CMD_STC => {
                 if data.len() == 4 {
-                    let val = (data[2] as f64) / 2.55;
+                    let val = (data[2] as f64).min(MAX_LEVEL);
                     let _ = self.common.info.controls.set(&ControlId::Sea, val, None);
                 }
             }
             CMD_FTC => {
                 if data.len() == 4 {
-                    let val = (data[2] as f64) / 2.55;
+                    let val = (data[2] as f64).min(MAX_LEVEL);
                     let _ = self.common.info.controls.set(&ControlId::Rain, val, None);
                 }
             }
@@ -452,7 +452,7 @@ impl KodenReportReceiver {
                 if data.len() == 4 {
                     let name = model_name(data[2]);
                     self.common
-                        .set_ranges(Ranges::new_by_distance(&range_table_meters()));
+                        .set_ranges(Ranges::new_by_distance(&range_table_meters(data[2])));
                     log::info!("{}: Model code {}: {}", self.common.key, data[2], name);
                     let _ = self
                         .common
@@ -637,6 +637,17 @@ mod tests {
             super::super::settings::new(id, tx, &args)
         });
         KodenReportReceiver::new(&args, SharedRadars::new(), info)
+    }
+
+    /// An MDS-51R's ranges: 1/8 NM rounded down so it is not taken as 1/4,
+    /// and nothing past 36 NM.
+    #[test]
+    fn mds_51r_ranges() {
+        let r = range_table_meters(1);
+        assert_eq!(r.len(), 16);
+        assert_eq!(r[0], 231);
+        assert_eq!(*r.last().unwrap(), 66_672);
+        assert_eq!(range_table_meters(9).len(), 20);
     }
 
     /// The range packet an MDS-51R took as 1 NM: 1500 m.

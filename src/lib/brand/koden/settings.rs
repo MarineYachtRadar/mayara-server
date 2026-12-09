@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::f64::consts::PI;
 
-use super::protocol::KODEN_ANGLE_SCALE;
+use super::protocol::{KODEN_ANGLE_SCALE, MAX_LEVEL};
 use crate::{
     Cli,
     radar::settings::{
@@ -26,9 +26,9 @@ pub(crate) fn new(
         .read_only(true)
         .build(&mut controls);
 
-    new_auto(ControlId::Gain, 0., 100., HAS_AUTO_NOT_ADJUSTABLE).build(&mut controls);
-    new_numeric(ControlId::Sea, 0., 100.).build(&mut controls);
-    new_numeric(ControlId::Rain, 0., 100.).build(&mut controls);
+    new_auto(ControlId::Gain, 0., MAX_LEVEL, HAS_AUTO_NOT_ADJUSTABLE).build(&mut controls);
+    new_numeric(ControlId::Sea, 0., MAX_LEVEL).build(&mut controls);
+    new_numeric(ControlId::Rain, 0., MAX_LEVEL).build(&mut controls);
     new_list(ControlId::SeaState, &["Manual", "Auto", "Harbor"]).build(&mut controls);
     new_list(
         ControlId::InterferenceRejection,
