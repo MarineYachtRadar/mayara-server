@@ -45,6 +45,11 @@ pub(crate) struct KodenReportReceiver {
     /// Whether the last keep-alive tick left the packet out, so the
     /// transition is logged once rather than every 10 s.
     stood_down: bool,
+    /// Whether the radar has reported its model code.
+    model_known: bool,
+    /// Ask the startup questions again: a radar found while transmitting
+    /// answers nothing until it goes to standby.
+    startup_due: bool,
 }
 
 impl KodenReportReceiver {
@@ -78,6 +83,8 @@ impl KodenReportReceiver {
             common,
             command_sender,
             stood_down: false,
+            model_known: false,
+            startup_due: false,
         }
     }
 
@@ -113,6 +120,12 @@ impl KodenReportReceiver {
 
             // Send startup request
             cmd.send_startup().await?;
+        }
+        // Until the model is known, offer every range in the table: the
+        // radar takes the next one it has.
+        if self.common.info.ranges.is_empty() {
+            self.common
+                .set_ranges(Ranges::new_by_distance(&range_table_meters(u8::MAX)));
         }
         let mut unicast_buf = Vec::with_capacity(4096);
 
@@ -169,6 +182,7 @@ impl KodenReportReceiver {
                         Ok((_len, from)) => {
                             self.process_datagram(&unicast_buf, &from);
                             unicast_buf.clear();
+                            self.send_startup_if_due().await?;
                         }
                         Err(e) => {
                             log::error!("{}: recv error: {}", self.common.key, e);
@@ -182,6 +196,7 @@ impl KodenReportReceiver {
                         Ok((_len, from)) => {
                             self.process_datagram(&buf, &from);
                             buf.clear();
+                            self.send_startup_if_due().await?;
                         }
                         Err(e) => {
                             log::error!("{}: recv error: {}", self.common.key, e);
@@ -200,6 +215,15 @@ impl KodenReportReceiver {
                 }
             }
         }
+    }
+
+    async fn send_startup_if_due(&mut self) -> Result<(), RadarError> {
+        if std::mem::take(&mut self.startup_due)
+            && let Some(ref cmd) = self.command_sender
+        {
+            cmd.send_startup().await?;
+        }
+        Ok(())
     }
 
     /// The radar port is shared with the locator and with any other Koden
@@ -402,6 +426,8 @@ impl KodenReportReceiver {
                         );
                     } else {
                         log::info!("{}: Standby", self.common.key);
+                        // While transmitting it answered nothing; now it will.
+                        self.startup_due = !self.model_known;
                         let _ = self.common.info.controls.set(
                             &ControlId::Power,
                             Power::Standby as u32 as f64,
@@ -451,6 +477,7 @@ impl KodenReportReceiver {
             CMD_MODEL_CODE => {
                 if data.len() == 4 {
                     let name = model_name(data[2]);
+                    self.model_known = true;
                     self.common
                         .set_ranges(Ranges::new_by_distance(&range_table_meters(data[2])));
                     log::info!("{}: Model code {}: {}", self.common.key, data[2], name);
