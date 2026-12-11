@@ -34,12 +34,13 @@ Fully supported and tested with real hardware:
 - [**Raymarine**](docs/raymarine-setup.md) — Quantum, RD series, HD radomes
 - [**Furuno**](docs/furuno-setup.md) — DRS-NXT series (DRS4D-NXT, DRS6A-NXT, DRS12A-NXT, DRS25A-NXT) including dual range, DRS4W WiFi ("1st Watch"), FAR-2xx7 series
 - [**ONWA**](docs/onwa-setup.md) — KRA-1009, as used with K-ASTRAL chartplotters
+- [**Koden**](docs/koden-setup.md) — RADARpc MDS-51R
 
 Implemented but awaiting real-hardware validation:
 
 - [**Garmin**](docs/garmin-setup.md) — HD, xHD, xHD2, xHD3, Fantom, Fantom Pro (all models including dual range and MotionScope/Doppler)
 - [**Furuno**](docs/furuno-setup.md) — DRS2D, DRS4DL, DRS6A X-Class, FAR-15x3, FAR-3000
-- [**Koden**](docs/koden-setup.md) — RADARpc series: MDS-50R, MDS-51R, MDS-52R, MDS-61R, MDS-62R, MDS-63R, MDS-1R/8R, MDS-9R, MDS-10R, through an MDS-5R, MDS-6R or MDS-11R control box (tested on the MDS-51R)
+- [**Koden**](docs/koden-setup.md) — RADARpc series: MDS-50R, MDS-52R, MDS-61R, MDS-62R, MDS-63R, MDS-1R/8R, MDS-9R, MDS-10R, through an MDS-5R, MDS-6R or MDS-11R control box
 - [**Raymarine**](docs/raymarine-setup.md) — Open Array HD/SHD, Magnum, Cyclone
 
 If your radar is not on the fully supported list, contact us to help with testing!
