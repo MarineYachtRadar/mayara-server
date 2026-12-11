@@ -637,21 +637,21 @@ impl KodenReportReceiver {
             (data[IMG_TOTAL_SPOKES_HI] as u16) << 8 | data[IMG_TOTAL_SPOKES_LO] as u16;
         let start_angle = (data[IMG_START_ANGLE_HI] as u16) << 8 | data[IMG_START_ANGLE_LO] as u16;
 
+        // Mayara asks for one of the six resolutions; anything else is not a
+        // frame to draw, and a small spoke count would fan each spoke out
+        // over thousands.
         let actual_pixels = actual_spoke_pixels(samples_per_spoke);
-        if actual_pixels == 0
-            || num_spokes == 0
-            || total_spokes == 0
-            || !(SPOKES as u16).is_multiple_of(total_spokes)
-        {
+        let Some(index) = resolution_index(samples_per_spoke, total_spokes) else {
+            return;
+        };
+        if actual_pixels == 0 || num_spokes == 0 {
             return;
         }
-        if let Some(index) = resolution_index(samples_per_spoke, total_spokes) {
-            let _ = self
-                .common
-                .info
-                .controls
-                .set(&ControlId::ImageResolution, index as f64, None);
-        }
+        let _ = self
+            .common
+            .info
+            .controls
+            .set(&ControlId::ImageResolution, index as f64, None);
 
         let spoke_data_offset = if transfer_type == TRANSFER_ROTATED {
             IMG_SPOKE_DATA_ROTATED
@@ -714,7 +714,9 @@ impl KodenReportReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protos::RadarMessage::RadarMessage;
     use clap::Parser;
+    use protobuf::Message;
 
     const QUIET: Duration = Duration::from_millis(50);
     const STATUS: [u8; 3] = [STATUS_PREFIX, CMD_MAC_ADDRESS, PACKET_END];
@@ -786,6 +788,54 @@ mod tests {
             vec![0, 1, 1, 2, 2, 2, 3, 3, 7, 7, 7]
         );
         assert_eq!(unpack_spoke(&data, 12)[11], 7, "above 7 clamps");
+    }
+
+    /// An image frame as an MDS-51R sends it: header, then `spokes` spokes
+    /// of `samples` 4-bit samples from `start` on a turn of `total`.
+    fn image_frame(samples: u16, total: u16, start: u16, spokes: u8) -> Vec<u8> {
+        let mut frame = vec![0u8; IMG_SPOKE_DATA];
+        frame[..4].copy_from_slice(&IMAGE_MARKER);
+        frame[IMG_TRANSFER_TYPE] = TRANSFER_NORMAL;
+        frame[IMG_NUM_SPOKES] = spokes;
+        frame[IMG_SAMPLES_PER_SPOKE_LO..=IMG_SAMPLES_PER_SPOKE_HI]
+            .copy_from_slice(&samples.to_le_bytes());
+        frame[IMG_TOTAL_SPOKES_LO..=IMG_TOTAL_SPOKES_HI].copy_from_slice(&total.to_le_bytes());
+        frame[IMG_START_ANGLE_LO..=IMG_START_ANGLE_HI].copy_from_slice(&start.to_le_bytes());
+        for _ in 0..spokes {
+            let mut spoke = vec![0u8; spoke_stride(samples)];
+            spoke[0] = 0x21;
+            frame.extend(spoke);
+        }
+        frame
+    }
+
+    fn decode_frame(frame: &[u8]) -> Option<RadarMessage> {
+        let mut receiver = receiver();
+        receiver.common.set_spoke_batch_threshold(0);
+        let mut rx = receiver.common.info.message_tx.subscribe();
+        receiver.process_packet(frame);
+        rx.try_recv()
+            .ok()
+            .map(|bytes| RadarMessage::parse_from_bytes(&bytes).expect("RadarMessage"))
+    }
+
+    /// On a 2048-spoke turn each spoke also fills the angle after it, at
+    /// twice its own index, with its samples unpacked low nibble first.
+    #[test]
+    fn an_image_frame_becomes_spokes() {
+        let message = decode_frame(&image_frame(512, 2048, 10, 2)).expect("spokes");
+
+        let angles: Vec<u32> = message.spokes.iter().map(|s| s.angle).collect();
+        assert_eq!(angles, vec![20, 21, 22, 23]);
+        assert!(message.spokes.iter().all(|s| s.data[..2] == [1, 2]));
+    }
+
+    /// A geometry Mayara never asks for is no image: one spoke a turn
+    /// would fan each spoke out over the whole circle.
+    #[test]
+    fn an_unknown_geometry_is_dropped() {
+        assert!(decode_frame(&image_frame(512, 1, 0, 2)).is_none());
+        assert!(decode_frame(&image_frame(300, 2048, 0, 2)).is_none());
     }
 
     fn blanking_report(start: u16, end: u16) -> [u8; 7] {
