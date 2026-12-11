@@ -10,6 +10,7 @@
 //! Set RADAR_RECORDINGS to override the recordings path (default: sibling
 //! `radar-recordings/` directory).
 
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
 
 use mayara::pcap::{PcapPacket, parse_file, write_file_if_changed};
@@ -180,6 +181,23 @@ fn main() {
         8000,
     );
 
+    // Koden MDS-51R: what the radar sent, from power-on through warm-up and
+    // a revolution of 512 x 4096 images, 4 spokes to a frame. It answers its
+    // client by unicast, which a replay delivers only to a listener on that
+    // exact address, so its packets are readdressed to the broadcast the
+    // Koden locator and receiver listen on.
+    generate_fixture_mapped(
+        &base.join("koden/mds51r/mds51r-session.pcap.gz"),
+        &fixture_dir.join("koden-mds51r.pcap.gz"),
+        &|p| {
+            (p.src_addr == KODEN_RADAR).then(|| PcapPacket {
+                dst_addr: SocketAddrV4::new(Ipv4Addr::BROADCAST, KODEN_RADAR.port()),
+                ..p.clone()
+            })
+        },
+        KODEN_PACKETS,
+    );
+
     println!("Fixtures generated in {}", fixture_dir.display());
 }
 
@@ -202,10 +220,27 @@ fn navico_filter(p: &PcapPacket) -> bool {
     (ip[0] == 236 && ip[1] == 6) || (ip[0] == 239 && ip[1] == 238 && ip[2] == 55)
 }
 
+/// The MDS-51R in the lab, at the address every Koden radar has.
+const KODEN_RADAR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 168, 0, 1), 10001);
+
+/// The radar's 115 s warm-up and status replies take under 100 packets; the
+/// rest is a little over one revolution of 1024 image frames.
+const KODEN_PACKETS: usize = 1300;
+
 fn generate_fixture(
     src: &Path,
     dst: &Path,
     filter: &dyn Fn(&PcapPacket) -> bool,
+    max_packets: usize,
+) {
+    generate_fixture_mapped(src, dst, &|p| filter(p).then(|| p.clone()), max_packets);
+}
+
+/// [`generate_fixture`], keeping the packets `map` returns, as it returns them.
+fn generate_fixture_mapped(
+    src: &Path,
+    dst: &Path,
+    map: &dyn Fn(&PcapPacket) -> Option<PcapPacket>,
     max_packets: usize,
 ) {
     if !src.exists() {
@@ -221,7 +256,7 @@ fn generate_fixture(
     let mut filtered = Vec::new();
     let mut small = 0;
     let mut bulk = 0;
-    for packet in packets.into_iter().filter(|p| filter(p)) {
+    for packet in packets.iter().filter_map(map) {
         if packet.payload.len() >= FRAGMENTED_MIN {
             if bulk < BULK_DATAGRAMS {
                 bulk += 1;
