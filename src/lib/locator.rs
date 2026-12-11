@@ -788,15 +788,7 @@ async fn send_beacon_request(
                 }
             }
         } else if addr.ip().is_broadcast() {
-            // A limited broadcast from an unbound socket leaves only through
-            // the default route's card. Bound to a card's address, it leaves
-            // through that card, so send one from each.
-            for nic_addr in interface_addresses {
-                let sent = std::net::UdpSocket::bind(SocketAddr::new(IpAddr::V4(*nic_addr), 0))
-                    .and_then(|sock| {
-                        sock.set_broadcast(true)?;
-                        sock.send_to(msg, addr)
-                    });
+            for (nic_addr, sent) in broadcast_from_each(interface_addresses, addr, msg) {
                 match sent {
                     Ok(_) => {
                         log::debug!(
@@ -825,9 +817,45 @@ async fn send_beacon_request(
     Ok(())
 }
 
+/// Send `msg` to the limited broadcast `addr` from each card's address, with
+/// the outcome for each. From an unbound socket it would leave only through
+/// the default route's card; bound to a card's address, it leaves through
+/// that card. One card failing must not keep it from the others.
+fn broadcast_from_each(
+    interface_addresses: &[Ipv4Addr],
+    addr: &SocketAddrV4,
+    msg: &[u8],
+) -> Vec<(Ipv4Addr, io::Result<usize>)> {
+    interface_addresses
+        .iter()
+        .map(|nic_addr| {
+            let sent = std::net::UdpSocket::bind(SocketAddr::new(IpAddr::V4(*nic_addr), 0))
+                .and_then(|sock| {
+                    sock.set_broadcast(true)?;
+                    sock.send_to(msg, addr)
+                });
+            (*nic_addr, sent)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A limited broadcast is tried from every card, and a card that cannot
+    /// send it, here an address no card has, does not stop the next.
+    #[test]
+    fn a_broadcast_beacon_is_tried_from_every_card() {
+        const NO_CARD: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+        let broadcast = SocketAddrV4::new(Ipv4Addr::BROADCAST, 10001);
+
+        let outcomes = broadcast_from_each(&[NO_CARD, Ipv4Addr::LOCALHOST], &broadcast, &[0]);
+
+        let tried: Vec<Ipv4Addr> = outcomes.iter().map(|(nic, _)| *nic).collect();
+        assert_eq!(tried, vec![NO_CARD, Ipv4Addr::LOCALHOST]);
+        assert!(outcomes[0].1.is_err(), "no card has {NO_CARD}");
+    }
 
     #[test]
     fn an_address_change_asks_for_a_rescan() {
