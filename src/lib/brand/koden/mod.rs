@@ -392,12 +392,20 @@ fn arp_mac(radar_addr: &Ipv4Addr, nic_addr: &Ipv4Addr) -> Option<String> {
         .into_iter()
         .find(|entry| {
             entry.ip == *radar_addr
-                && match (&entry.ifname, &ifname) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => true,
-                }
+                && arp_entry_on_nic(entry.ifname.as_deref(), nic_addr, ifname.as_deref())
         })
         .map(|entry| entry.mac.replace(':', ""))
+}
+
+/// Whether an ARP entry was learned on the interface of `nic_addr`, named
+/// `ifname`. Windows names the interface of an entry by its address, the
+/// other systems by the interface name. Without either name nothing can be
+/// concluded, and the entry is taken.
+fn arp_entry_on_nic(entry_ifname: Option<&str>, nic_addr: &Ipv4Addr, ifname: Option<&str>) -> bool {
+    let Some(entry_ifname) = entry_ifname else {
+        return true;
+    };
+    entry_ifname == nic_addr.to_string() || ifname.is_none_or(|name| entry_ifname == name)
 }
 
 /// Ask a radar for its MAC address. Fire-and-forget: the answer arrives
@@ -424,6 +432,28 @@ mod tests {
     /// A `0xA7` response: prefix, command, the radar's own six MAC bytes,
     /// terminator. The identity must come out in the same compact hex form
     /// other brands use, so keys look alike however they were obtained.
+    const NIC: Ipv4Addr = Ipv4Addr::new(172, 31, 3, 1);
+
+    /// Linux and macOS name the interface of an ARP entry; Windows gives
+    /// the interface's address. Either must find the radar on its own link
+    /// and nowhere else, as its 192.168.0.1 may be a router on another.
+    #[test]
+    fn arp_entry_matches_the_interface_by_name_or_address() {
+        assert!(arp_entry_on_nic(Some("en7"), &NIC, Some("en7")));
+        assert!(!arp_entry_on_nic(Some("en0"), &NIC, Some("en7")));
+        assert!(arp_entry_on_nic(
+            Some("172.31.3.1"),
+            &NIC,
+            Some("Ethernet 2")
+        ));
+        assert!(!arp_entry_on_nic(
+            Some("192.168.0.5"),
+            &NIC,
+            Some("Ethernet 2")
+        ));
+        assert!(arp_entry_on_nic(None, &NIC, Some("en7")));
+    }
+
     #[test]
     fn mac_response_yields_the_radar_identity() {
         let mut locator = locator();
