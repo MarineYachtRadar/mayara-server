@@ -264,15 +264,14 @@ impl CommandSender for Command {
                 // Blanking sector: 7 bytes [0x26, 0x9C, start_hi, start_lo, end_hi, end_lo, 0x0D]
                 // Wire angles: 0-1023 for 0-360 degrees
                 // Values come in degrees, the controls' wire units. A sector
-                // turned off is sent empty, start and end the same.
-                let (start, end) = if cv.enabled == Some(false) {
-                    (0, 0)
-                } else {
-                    (
-                        degrees_to_koden_angle(value_f64),
-                        degrees_to_koden_angle(cv.end_as_f64().unwrap_or(0.)),
-                    )
-                };
+                // turned off is sent empty, start and end the same, but keeps
+                // its angles for when it is turned on again.
+                let configured = (
+                    degrees_to_koden_angle(value_f64),
+                    degrees_to_koden_angle(cv.end_as_f64().unwrap_or(0.)),
+                );
+                let on = cv.enabled != Some(false) && configured.0 != configured.1;
+                let (start, end) = if on { configured } else { (0, 0) };
                 let packet = [
                     CONTROL_PREFIX,
                     CMD_BLANKING_SECTOR,
@@ -284,7 +283,8 @@ impl CommandSender for Command {
                 ];
                 self.send_raw(&packet).await?;
                 // Not reported while transmitting, nor in the image header.
-                let _ = controls.set_sector(&cv.id, start as f64, end as f64, Some(start != end));
+                let _ =
+                    controls.set_sector(&cv.id, configured.0 as f64, configured.1 as f64, Some(on));
                 Ok(())
             }
             ControlId::ParkPosition => {
@@ -303,5 +303,91 @@ impl CommandSender for Command {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use serde_json::json;
+
+    /// A command sender whose radar is a socket on loopback, and the
+    /// controls it keeps.
+    async fn command() -> (Command, SharedControls, UdpSocket) {
+        let args = crate::Cli::parse_from(["mayara-server"]);
+        let info = crate::radar::ui_strings::radar_info(crate::Brand::Koden, &args, |id, tx| {
+            super::super::settings::new(id, tx, &args)
+        });
+        let radar = UdpSocket::bind("127.0.0.1:0").await.expect("radar");
+        let std::net::SocketAddr::V4(dest) = radar.local_addr().expect("radar address") else {
+            unreachable!("bound to an IPv4 address")
+        };
+        let mut command = Command::new(&info);
+        command.dest = dest;
+        command.set_socket(Arc::new(
+            UdpSocket::bind("127.0.0.1:0").await.expect("mayara"),
+        ));
+        (command, info.controls, radar)
+    }
+
+    async fn received(radar: &UdpSocket) -> Vec<u8> {
+        let mut buf = [0u8; 64];
+        let len = radar.recv(&mut buf).await.expect("a packet");
+        buf[..len].to_vec()
+    }
+
+    fn sector(start: f64, end: f64, enabled: bool) -> ControlValue {
+        let mut cv = ControlValue::new(ControlId::NoTransmitSector1, json!(start));
+        cv.end_value = Some(end);
+        cv.enabled = Some(enabled);
+        cv
+    }
+
+    /// Turning a sector off sends it empty, but the GUI must still show the
+    /// angles it had, or turning it on again would send an empty sector.
+    #[tokio::test]
+    async fn a_sector_turned_off_keeps_its_angles() {
+        let (mut command, controls, radar) = command().await;
+
+        command
+            .set_control(&sector(90., 180., false), &controls)
+            .await
+            .expect("sent");
+
+        assert_eq!(
+            received(&radar).await,
+            [CONTROL_PREFIX, CMD_BLANKING_SECTOR, 0, 0, 0, 0, PACKET_END]
+        );
+        let stored = controls.get(&ControlId::NoTransmitSector1).expect("sector");
+        assert_eq!(stored.enabled, Some(false));
+        assert_eq!(stored.value, Some(90f64.to_radians()));
+        assert_eq!(stored.end_value, Some(180f64.to_radians()));
+    }
+
+    /// A sector turned on goes out at its angles, 0-1023 a turn.
+    #[tokio::test]
+    async fn a_sector_turned_on_is_sent_at_its_angles() {
+        let (mut command, controls, radar) = command().await;
+
+        command
+            .set_control(&sector(90., 180., true), &controls)
+            .await
+            .expect("sent");
+
+        assert_eq!(
+            received(&radar).await,
+            [
+                CONTROL_PREFIX,
+                CMD_BLANKING_SECTOR,
+                0x01,
+                0x00,
+                0x02,
+                0x00,
+                PACKET_END
+            ]
+        );
+        let stored = controls.get(&ControlId::NoTransmitSector1).expect("sector");
+        assert_eq!(stored.enabled, Some(true));
     }
 }

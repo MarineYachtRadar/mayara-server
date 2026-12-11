@@ -560,13 +560,20 @@ impl KodenReportReceiver {
             }
             CMD_BLANKING_SECTOR => {
                 if data.len() == 7 {
-                    let start = ((data[2] as u16) << 8 | data[3] as u16) as f64;
-                    let end = ((data[4] as u16) << 8 | data[5] as u16) as f64;
+                    let start = (data[2] as u16) << 8 | data[3] as u16;
+                    let end = (data[4] as u16) << 8 | data[5] as u16;
                     let enabled = start != end;
+                    // An empty sector is one turned off: it keeps the angles
+                    // it had, to turn on again.
+                    let (start, end) = if enabled {
+                        (start, end)
+                    } else {
+                        self.configured_sector().unwrap_or((start, end))
+                    };
                     self.common.set_sector(
                         &ControlId::NoTransmitSector1,
-                        start,
-                        end,
+                        start as f64,
+                        end as f64,
                         Some(enabled),
                     );
                 }
@@ -590,6 +597,20 @@ impl KodenReportReceiver {
                 );
             }
         }
+    }
+
+    /// The no-transmit sector's angles as the control holds them, on the
+    /// wire's 0-1023 a turn.
+    fn configured_sector(&self) -> Option<(u16, u16)> {
+        let control = self
+            .common
+            .info
+            .controls
+            .get(&ControlId::NoTransmitSector1)?;
+        Some((
+            radians_to_koden_angle(control.value?),
+            radians_to_koden_angle(control.end_value?),
+        ))
     }
 
     fn process_image_data(&mut self, data: &[u8]) {
@@ -765,6 +786,40 @@ mod tests {
             vec![0, 1, 1, 2, 2, 2, 3, 3, 7, 7, 7]
         );
         assert_eq!(unpack_spoke(&data, 12)[11], 7, "above 7 clamps");
+    }
+
+    fn blanking_report(start: u16, end: u16) -> [u8; 7] {
+        let [start_hi, start_lo] = start.to_be_bytes();
+        let [end_hi, end_lo] = end.to_be_bytes();
+        [
+            STATUS_PREFIX,
+            CMD_BLANKING_SECTOR,
+            start_hi,
+            start_lo,
+            end_hi,
+            end_lo,
+            PACKET_END,
+        ]
+    }
+
+    /// The radar reports a sector turned off as empty; the angles it had
+    /// stay, so it can be turned on again.
+    #[test]
+    fn a_reported_empty_sector_keeps_its_angles() {
+        let mut receiver = receiver();
+        receiver.process_packet(&blanking_report(0x100, 0x200));
+
+        receiver.process_packet(&blanking_report(0, 0));
+
+        let sector = receiver
+            .common
+            .info
+            .controls
+            .get(&ControlId::NoTransmitSector1)
+            .expect("sector");
+        assert_eq!(sector.enabled, Some(false));
+        assert_eq!(sector.value, Some(90f64.to_radians()));
+        assert_eq!(sector.end_value, Some(180f64.to_radians()));
     }
 
     /// The watchdog decays a silent radar's power to Off, so every packet
