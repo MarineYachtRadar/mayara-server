@@ -70,6 +70,17 @@ fn main() {
         500,
     );
 
+    // Raymarine RD418HD behind an E90W: the same radome family, but its
+    // identity beacon is 54 bytes instead of 56. Beacons (224.0.0.1:5800) +
+    // report/spoke stream (224.98.178.226:2572). Capture from
+    // MarineYachtRadar/mayara-server#928.
+    generate_fixture(
+        &base.join("raymarine/RD418HD/nobby444/rd418hd-e90w.pcap.gz"),
+        &fixture_dir.join("raymarine-rd418hd-e90w.pcap.gz"),
+        &|p| p.dst_addr.port() == 5800 || p.dst_addr.port() == 2572,
+        500,
+    );
+
     // Raymarine E120 Classic publishing a cabled analogue scanner over
     // SeaTalkHS: beacons (224.0.0.1:5800) + the radar service
     // (224.28.237.35:2562), which carries reports and spokes on one group.

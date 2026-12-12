@@ -12,7 +12,7 @@ use crate::locator::LocatorAddress;
 use crate::network::LittleEndianSocketAddrV4;
 use crate::radar::settings::ControlId;
 use crate::radar::{RadarInfo, SharedRadars};
-use crate::util::{PrintableSlice, c_string, decode_exact};
+use crate::util::{PrintableSlice, c_string, decode_exact, decode_head};
 use crate::{Brand, Cli};
 
 use super::LocatorId;
@@ -218,6 +218,8 @@ struct RaymarineBeacon36 {
     _align2: [u8; 2],                  // 34
 }
 
+/// The identity beacon up to its model name. What follows is not read: it
+/// is 4 bytes in the 56-byte beacon and 2 in the 54-byte one.
 #[derive(DekuRead, Debug, Copy, Clone)]
 #[deku(endian = "little")]
 struct RaymarineBeacon56 {
@@ -227,7 +229,6 @@ struct RaymarineBeacon56 {
     _field4: u32,         // 12
     _field5: u32,         // 16
     model_name: [u8; 32], // 20: String like "QuantumRadar" (subtype 0x66), "Ethernet Dome" (subtype 0x0b) or "Digital Radar" (subtype 0x0a)
-    _field7: u32,         // 52
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, strum::EnumIter)]
@@ -477,7 +478,7 @@ impl RaymarineLocator {
     }
 
     fn process_beacon_56_report(&mut self, report: &[u8], from: &Ipv4Addr) -> Result<(), Error> {
-        match decode_exact::<RaymarineBeacon56>(report) {
+        match decode_head::<RaymarineBeacon56>(report) {
             Ok(data) => {
                 let beacon_type = data.beacon_type;
                 let subtype = data.subtype;
@@ -727,14 +728,15 @@ impl RadarLocator for RaymarineLocator {
                     }
                 }
             }
-            protocol::beacon56::LEN => match Self::process_beacon_56_report(self, report, nic_addr)
-            {
-                Ok(()) => {}
+            protocol::beacon56::LEN | protocol::beacon56::SHORT_LEN => {
+                match Self::process_beacon_56_report(self, report, nic_addr) {
+                    Ok(()) => {}
 
-                Err(e) => {
-                    log::error!("{}: Error processing beacon: {}", from, e);
+                    Err(e) => {
+                        log::error!("{}: Error processing beacon: {}", from, e);
+                    }
                 }
-            },
+            }
             _ => {
                 log::trace!(
                     "{}: Unknown Raymarine report length: {}",
@@ -1352,6 +1354,68 @@ mod tests {
             SocketAddrV4::new(Ipv4Addr::new(224, 106, 90, 66), 2572)
         );
         assert_eq!(info.spoke_data_addr, info.report_addr);
+    }
+
+    #[test]
+    fn rd418hd_short_identity_beacon_discovery() {
+        // Real beacons from an RD418HD behind an E90W (issue #928): radar at
+        // 10.3.21.151. Its identity beacon is 54 bytes, two short of the
+        // usual 56.
+        let args = Cli::parse_from(["mayara-server"]);
+        let mut locator = RaymarineLocator::new(args);
+        let radars = &SharedRadars::new();
+        const SRC: Ipv4Addr = Ipv4Addr::new(10, 3, 21, 151);
+
+        // 54-byte identity beacon: subtype 0x0a, model "Digital Radar".
+        const BEACON_54: [u8; protocol::beacon56::SHORT_LEN] = [
+            0x01, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x20, 0x2e, 0x40, 0xb9, 0x3c, 0x01,
+            0x00, 0x00, 0x97, 0x15, 0x03, 0x0a, 0x44, 0x69, 0x67, 0x69, 0x74, 0x61, 0x6c, 0x20,
+            0x52, 0x61, 0x64, 0x61, 0x72, 0x00, 0x08, 0x00, 0x34, 0xdc, 0x08, 0x00, 0xe8, 0xaa,
+            0x08, 0x00, 0xff, 0xff, 0xff, 0xff, 0x6e, 0xaf, 0x08, 0x00, 0x00, 0x00,
+        ];
+        // 36-byte address beacon subtype 0x01 (RD): report=224.98.178.226:2572,
+        // command=10.3.21.151:2573.
+        const BEACON_36_RD: [u8; 36] = [
+            0x00, 0x00, 0x00, 0x00, 0x20, 0x2e, 0x40, 0xb9, 0x01, 0x00, 0x00, 0x00, 0x03, 0x00,
+            0x1e, 0x00, 0x06, 0x08, 0x10, 0x00, 0xe2, 0xb2, 0x62, 0xe0, 0x0c, 0x0a, 0x00, 0x00,
+            0x97, 0x15, 0x03, 0x0a, 0x0d, 0x0a, 0x00, 0x00,
+        ];
+        // Service beacon subtype 0x1b, ignored without creating a radar.
+        const BEACON_36_X1B: [u8; 36] = [
+            0x00, 0x00, 0x00, 0x00, 0x20, 0x2e, 0x40, 0xb9, 0x1b, 0x00, 0x00, 0x00, 0x03, 0x00,
+            0x1e, 0x00, 0x06, 0x08, 0x10, 0x00, 0x02, 0x00, 0x00, 0xe0, 0xa9, 0x16, 0x00, 0x00,
+            0x97, 0x15, 0x03, 0x0a, 0xaa, 0x16, 0x00, 0x00,
+        ];
+
+        locator.process_beacon_56_report(&BEACON_54, &SRC).unwrap();
+        let state = locator
+            .ids
+            .get(&0xb9402e20)
+            .expect("the 54-byte identity beacon must register its link_id");
+        assert_eq!(state.model, BaseModel::RD);
+        assert_eq!(state.model_name.as_deref(), Some("Digital Radar"));
+
+        assert!(
+            locator
+                .process_beacon_36_report(&BEACON_36_X1B, &SRC, radars)
+                .unwrap()
+                .is_none(),
+            "service subtypes must not create a radar"
+        );
+
+        let (info, model) = locator
+            .process_beacon_36_report(&BEACON_36_RD, &SRC, radars)
+            .unwrap()
+            .expect("radar should be created");
+        assert_eq!(model, BaseModel::RD);
+        assert_eq!(
+            info.send_command_addr,
+            SocketAddrV4::new(Ipv4Addr::new(10, 3, 21, 151), 2573)
+        );
+        assert_eq!(
+            info.report_addr,
+            SocketAddrV4::new(Ipv4Addr::new(224, 98, 178, 226), 2572)
+        );
     }
 
     /// The part number is the only thing that says whether a radar has
