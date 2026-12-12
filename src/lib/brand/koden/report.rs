@@ -1,4 +1,5 @@
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::time::{Instant, sleep_until};
@@ -7,13 +8,36 @@ use tokio_graceful_shutdown::SubsystemHandle;
 use super::command::Command;
 use super::protocol::*;
 use crate::Cli;
-use crate::network::{SocketType, create_udp_listen};
+use crate::network::{SocketType, create_connected_unicast, create_udp_listen};
 use crate::radar::CommonRadar;
 use crate::radar::SharedRadars;
 use crate::radar::SpokeBearing;
+use crate::radar::range::Ranges;
 use crate::radar::settings::ControlId;
 use crate::radar::{Power, RadarError, RadarInfo};
 use crate::util::PrintableSlice;
+
+/// Receive on the connected socket, or never if there is none (a replay).
+async fn recv_unicast(
+    socket: Option<&UdpSocket>,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<(usize, SocketAddr)> {
+    match socket {
+        Some(socket) => socket.recv_buf_from(buf).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// A spoke's samples: 4-bit, two to a byte, low nibble first, of which the
+/// first `pixels` are the spoke. Only 0-7 occur; anything above is clamped
+/// to the strongest level.
+fn unpack_spoke(data: &[u8], pixels: usize) -> Vec<u8> {
+    data.iter()
+        .flat_map(|b| [b & 0x0F, b >> 4])
+        .take(pixels)
+        .map(|v| v.min(PIXEL_VALUES - 1))
+        .collect()
+}
 
 pub(crate) struct KodenReportReceiver {
     common: CommonRadar,
@@ -21,6 +45,11 @@ pub(crate) struct KodenReportReceiver {
     /// Whether the last keep-alive tick left the packet out, so the
     /// transition is logged once rather than every 10 s.
     stood_down: bool,
+    /// Whether the radar has reported its model code.
+    model_known: bool,
+    /// Ask the startup questions again: a radar found while transmitting
+    /// answers nothing until it goes to standby.
+    startup_due: bool,
 }
 
 impl KodenReportReceiver {
@@ -54,6 +83,8 @@ impl KodenReportReceiver {
             common,
             command_sender,
             stood_down: false,
+            model_known: false,
+            startup_due: false,
         }
     }
 
@@ -70,15 +101,33 @@ impl KodenReportReceiver {
     }
 
     async fn data_loop(&mut self, subsys: &SubsystemHandle) -> Result<(), RadarError> {
-        // Bind a UDP socket for sending commands
+        // One socket on the radar's port, from the address the radar was
+        // found on and connected to the radar, both sends to the radar and
+        // receives what it sends back. The radar answers its last client by
+        // unicast; every interface's listen socket shares that port, and only
+        // a connected socket is sure to get the answers.
+        let mut unicast: Option<Arc<UdpSocket>> = None;
         if let Some(ref mut cmd) = self.command_sender {
-            let send_socket = UdpSocket::bind("0.0.0.0:0").await.map_err(RadarError::Io)?;
-            send_socket.set_broadcast(true).map_err(RadarError::Io)?;
-            cmd.set_socket(send_socket);
+            let socket = create_connected_unicast(
+                &self.common.info.nic_addr,
+                RADAR_PORT,
+                &self.common.info.send_command_addr,
+            )
+            .map_err(RadarError::Io)?;
+            let socket = Arc::new(socket);
+            cmd.set_socket(socket.clone());
+            unicast = Some(socket);
 
             // Send startup request
             cmd.send_startup().await?;
         }
+        // Until the model is known, offer every range in the table: the
+        // radar takes the next one it has.
+        if self.common.info.ranges.is_empty() {
+            self.common
+                .set_ranges(Ranges::new_by_distance(&range_table_meters(u8::MAX)));
+        }
+        let mut unicast_buf = Vec::with_capacity(4096);
 
         // The locator holds the Koden port on every interface, so this socket
         // has to share it.
@@ -117,8 +166,27 @@ impl KodenReportReceiver {
                                 log::info!("{}: client connected, resuming keep-alive", self.common.key);
                             }
                         }
-                        if !stand_down {
+                        if stand_down {
+                            // Still ask something that only reads, or the
+                            // radar, which says nothing unasked once warm,
+                            // goes silent and is taken for off.
+                            cmd.send_mac_request().await?;
+                        } else {
                             cmd.send_keepalive().await?;
+                        }
+                    }
+                }
+
+                result = recv_unicast(unicast.as_deref(), &mut unicast_buf) => {
+                    match result {
+                        Ok((_len, from)) => {
+                            self.process_datagram(&unicast_buf, &from);
+                            unicast_buf.clear();
+                            self.send_startup_if_due().await?;
+                        }
+                        Err(e) => {
+                            log::error!("{}: recv error: {}", self.common.key, e);
+                            return Err(RadarError::Io(e));
                         }
                     }
                 }
@@ -128,6 +196,7 @@ impl KodenReportReceiver {
                         Ok((_len, from)) => {
                             self.process_datagram(&buf, &from);
                             buf.clear();
+                            self.send_startup_if_due().await?;
                         }
                         Err(e) => {
                             log::error!("{}: recv error: {}", self.common.key, e);
@@ -146,6 +215,15 @@ impl KodenReportReceiver {
                 }
             }
         }
+    }
+
+    async fn send_startup_if_due(&mut self) -> Result<(), RadarError> {
+        if std::mem::take(&mut self.startup_due)
+            && let Some(ref cmd) = self.command_sender
+        {
+            cmd.send_startup().await?;
+        }
+        Ok(())
     }
 
     /// The radar port is shared with the locator and with any other Koden
@@ -235,6 +313,53 @@ impl KodenReportReceiver {
         }
     }
 
+    /// The settings the image header carries. Unchanged values are not sent
+    /// on to clients.
+    fn settings_from_image_header(&self, data: &[u8]) {
+        let controls = &self.common.info.controls;
+        let level = |i: usize| (data[i] as f64).min(MAX_LEVEL);
+        let _ = controls.set(&ControlId::Gain, level(IMG_GAIN), None);
+        let _ = controls.set(&ControlId::Rain, level(IMG_FTC), None);
+        let _ = controls.set(&ControlId::Sea, level(IMG_STC), None);
+        self.sea_mode(data[IMG_STC_MODE]);
+        if data[IMG_PULSE_LENGTH] <= 1 {
+            let _ = controls.set(&ControlId::PulseWidth, data[IMG_PULSE_LENGTH] as f64, None);
+        }
+        if data[IMG_INTERFERENCE_REJECTION] <= 3 {
+            let ir = data[IMG_INTERFERENCE_REJECTION] as f64;
+            let _ = controls.set(&ControlId::InterferenceRejection, ir, None);
+        }
+        let expansion = if data[IMG_TARGET_EXPANSION] == 0 {
+            1.
+        } else {
+            0.
+        };
+        let _ = controls.set(&ControlId::TargetExpansion, expansion, None);
+    }
+
+    /// Sea's Auto and Sea State from the STC mode the radar reports.
+    fn sea_mode(&self, mode: u8) {
+        let Some((auto, state)) = sea_from_stc_mode(mode) else {
+            return;
+        };
+        let controls = &self.common.info.controls;
+        let _ = controls.set_auto_state(&ControlId::Sea, auto);
+        if let Some(state) = state {
+            let _ = controls.set(&ControlId::SeaState, state, None);
+        }
+    }
+
+    /// A warm radar says nothing of its state unasked: one heard answering,
+    /// that Mayara still has as off, is up, so at least in standby. A 0x74
+    /// status or image data says whether it transmits.
+    fn at_least_standby(&self) {
+        let controls = &self.common.info.controls;
+        if controls.get(&ControlId::Power).and_then(|c| c.value) == Some(Power::Off as u32 as f64) {
+            log::info!("{}: answering, so standby", self.common.key);
+            let _ = controls.set(&ControlId::Power, Power::Standby as u32 as f64, None);
+        }
+    }
+
     fn process_status_response(&mut self, data: &[u8]) {
         if data.len() < 3 || data[data.len() - 1] != PACKET_END {
             return;
@@ -244,19 +369,19 @@ impl KodenReportReceiver {
         match cmd {
             CMD_GAIN => {
                 if data.len() == 4 {
-                    let val = (data[2] as f64) / 2.55;
+                    let val = (data[2] as f64).min(MAX_LEVEL);
                     let _ = self.common.info.controls.set(&ControlId::Gain, val, None);
                 }
             }
             CMD_STC => {
                 if data.len() == 4 {
-                    let val = (data[2] as f64) / 2.55;
+                    let val = (data[2] as f64).min(MAX_LEVEL);
                     let _ = self.common.info.controls.set(&ControlId::Sea, val, None);
                 }
             }
             CMD_FTC => {
                 if data.len() == 4 {
-                    let val = (data[2] as f64) / 2.55;
+                    let val = (data[2] as f64).min(MAX_LEVEL);
                     let _ = self.common.info.controls.set(&ControlId::Rain, val, None);
                 }
             }
@@ -288,17 +413,7 @@ impl KodenReportReceiver {
             }
             CMD_AUTO_STC_MODE => {
                 if data.len() == 4 {
-                    let val = match data[2] {
-                        0x00 => 0., // Manual
-                        0x11 => 1., // Auto
-                        0x22 => 2., // Harbor
-                        _ => 0.,
-                    };
-                    let _ = self
-                        .common
-                        .info
-                        .controls
-                        .set(&ControlId::SeaState, val, None);
+                    self.sea_mode(data[2]);
                 }
             }
             CMD_PULSE_LENGTH => {
@@ -337,6 +452,8 @@ impl KodenReportReceiver {
                         );
                     } else {
                         log::info!("{}: Standby", self.common.key);
+                        // While transmitting it answered nothing; now it will.
+                        self.startup_due = !self.model_known;
                         let _ = self.common.info.controls.set(
                             &ControlId::Power,
                             Power::Standby as u32 as f64,
@@ -346,29 +463,24 @@ impl KodenReportReceiver {
                 }
             }
             CMD_MODEL_INFO => {
-                if data.len() >= 4 {
-                    let rom_version = data[2] as char;
-                    let sw_version = if data.len() >= 5 { data[3] } else { 0 };
-                    let serial = if data.len() >= 8 {
-                        u32::from_be_bytes([data[4], data[5], data[6], data[7]])
-                    } else {
-                        0
-                    };
+                if let Some((rom, software, serial)) = model_info(data) {
                     log::info!(
-                        "{}: Model info: ROM={}, SW={}, serial={}",
+                        "{}: ROM version {}, software version {}, serial number {}",
                         self.common.key,
-                        rom_version,
-                        sw_version,
+                        rom,
+                        software,
                         serial
                     );
-                    let _ = self
-                        .common
-                        .info
-                        .controls
-                        .set_string(&ControlId::SerialNumber, format!("{}", serial));
+                    let controls = &self.common.info.controls;
+                    let _ = controls.set_string(&ControlId::SerialNumber, serial.to_string());
+                    let _ = controls.set_string(
+                        &ControlId::FirmwareVersion,
+                        format!("{}{:03}", rom, software),
+                    );
                 }
             }
             CMD_MAC_ADDRESS => {
+                self.at_least_standby();
                 if data.len() >= 9 {
                     log::info!(
                         "{}: MAC address: {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
@@ -385,6 +497,9 @@ impl KodenReportReceiver {
             CMD_MODEL_CODE => {
                 if data.len() == 4 {
                     let name = model_name(data[2]);
+                    self.model_known = true;
+                    self.common
+                        .set_ranges(Ranges::new_by_distance(&range_table_meters(data[2])));
                     log::info!("{}: Model code {}: {}", self.common.key, data[2], name);
                     let _ = self
                         .common
@@ -395,6 +510,7 @@ impl KodenReportReceiver {
             }
             CMD_KEEPALIVE_ACK => {
                 log::trace!("{}: Keep-alive ACK", self.common.key);
+                self.at_least_standby();
             }
             CMD_TUNING_MODE => {
                 if data.len() == 4 {
@@ -444,13 +560,20 @@ impl KodenReportReceiver {
             }
             CMD_BLANKING_SECTOR => {
                 if data.len() == 7 {
-                    let start = ((data[2] as u16) << 8 | data[3] as u16) as f64;
-                    let end = ((data[4] as u16) << 8 | data[5] as u16) as f64;
+                    let start = (data[2] as u16) << 8 | data[3] as u16;
+                    let end = (data[4] as u16) << 8 | data[5] as u16;
                     let enabled = start != end;
+                    // An empty sector is one turned off: it keeps the angles
+                    // it had, to turn on again.
+                    let (start, end) = if enabled {
+                        (start, end)
+                    } else {
+                        self.configured_sector().unwrap_or((start, end))
+                    };
                     self.common.set_sector(
                         &ControlId::NoTransmitSector1,
-                        start,
-                        end,
+                        start as f64,
+                        end as f64,
                         Some(enabled),
                     );
                 }
@@ -474,6 +597,20 @@ impl KodenReportReceiver {
                 );
             }
         }
+    }
+
+    /// The no-transmit sector's angles as the control holds them, on the
+    /// wire's 0-1023 a turn.
+    fn configured_sector(&self) -> Option<(u16, u16)> {
+        let control = self
+            .common
+            .info
+            .controls
+            .get(&ControlId::NoTransmitSector1)?;
+        Some((
+            radians_to_koden_angle(control.value?),
+            radians_to_koden_angle(control.end_value?),
+        ))
     }
 
     fn process_image_data(&mut self, data: &[u8]) {
@@ -500,10 +637,21 @@ impl KodenReportReceiver {
             (data[IMG_TOTAL_SPOKES_HI] as u16) << 8 | data[IMG_TOTAL_SPOKES_LO] as u16;
         let start_angle = (data[IMG_START_ANGLE_HI] as u16) << 8 | data[IMG_START_ANGLE_LO] as u16;
 
+        // Mayara asks for one of the six resolutions; anything else is not a
+        // frame to draw, and a small spoke count would fan each spoke out
+        // over thousands.
         let actual_pixels = actual_spoke_pixels(samples_per_spoke);
-        if actual_pixels == 0 || num_spokes == 0 || total_spokes == 0 {
+        let Some(index) = resolution_index(samples_per_spoke, total_spokes) else {
+            return;
+        };
+        if actual_pixels == 0 || num_spokes == 0 {
             return;
         }
+        let _ = self
+            .common
+            .info
+            .controls
+            .set(&ControlId::ImageResolution, index as f64, None);
 
         let spoke_data_offset = if transfer_type == TRANSFER_ROTATED {
             IMG_SPOKE_DATA_ROTATED
@@ -517,6 +665,7 @@ impl KodenReportReceiver {
             .info
             .controls
             .set(&ControlId::Range, range_meters as f64, None);
+        self.settings_from_image_header(data);
 
         // Get heading from navdata if available
         let heading: Option<u16> = {
@@ -528,7 +677,8 @@ impl KodenReportReceiver {
         };
 
         // Process each spoke in this frame
-        let spoke_byte_len = actual_pixels as usize;
+        let stride = spoke_stride(samples_per_spoke);
+        let pixels = actual_pixels as usize;
 
         self.common.new_spoke_message();
 
@@ -539,21 +689,22 @@ impl KodenReportReceiver {
             let angle: SpokeBearing =
                 (angle_raw as u32 * SPOKES as u32 / total_spokes as u32) as u16;
 
-            let spoke_offset = spoke_data_offset + (spoke_idx as usize) * spoke_byte_len;
-            let spoke_end = spoke_offset + spoke_byte_len;
+            let spoke_offset = spoke_data_offset + (spoke_idx as usize) * stride;
+            let spoke_end = spoke_offset + stride;
             if spoke_end > data.len() {
                 break;
             }
 
-            let spoke_data = &data[spoke_offset..spoke_end];
-
-            let mut scaled = Vec::with_capacity(spoke_byte_len);
-            for pixel in spoke_data.iter() {
-                // Scale raw 0-255 to 0-127, make room for history colors
-                scaled.push(*pixel >> 1);
+            let mut scaled = unpack_spoke(&data[spoke_offset..spoke_end], pixels);
+            // Past the echoes the radar repeats a stale buffer.
+            let echoes = echo_samples(samples_per_spoke).min(scaled.len());
+            scaled[echoes..].fill(0);
+            // With fewer spokes than SPOKES, each fills the angles up to the
+            // next.
+            for i in 0..(SPOKES as u16 / total_spokes) {
+                self.common
+                    .add_spoke(range_meters, angle + i, heading, scaled.clone());
             }
-
-            self.common.add_spoke(range_meters, angle, heading, scaled);
         }
 
         self.common.send_spoke_message();
@@ -563,7 +714,9 @@ impl KodenReportReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protos::RadarMessage::RadarMessage;
     use clap::Parser;
+    use protobuf::Message;
 
     const QUIET: Duration = Duration::from_millis(50);
     const STATUS: [u8; 3] = [STATUS_PREFIX, CMD_MAC_ADDRESS, PACKET_END];
@@ -574,6 +727,149 @@ mod tests {
             super::super::settings::new(id, tx, &args)
         });
         KodenReportReceiver::new(&args, SharedRadars::new(), info)
+    }
+
+    /// An MDS-51R's ranges: 1/8 NM rounded down so it is not taken as 1/4,
+    /// and nothing past 36 NM.
+    #[test]
+    fn mds_51r_ranges() {
+        let r = range_table_meters(1);
+        assert_eq!(r.len(), 16);
+        assert_eq!(r[0], 231);
+        assert_eq!(*r.last().unwrap(), 66_672);
+        assert_eq!(range_table_meters(9).len(), 20);
+    }
+
+    /// The geometries an MDS-51R sent, as `& 0xAD` indexes.
+    #[test]
+    fn resolutions() {
+        assert_eq!(resolution_index(256, 2048), Some(0));
+        assert_eq!(resolution_index(512, 4096), Some(3));
+        assert_eq!(resolution_index(1024, 4096), Some(5));
+        assert_eq!(resolution_index(1024, 1000), None);
+        assert_eq!(RESOLUTIONS.len(), 6);
+        assert_eq!(echo_samples(1024), 682);
+        assert_eq!(echo_samples(512), 480);
+    }
+
+    /// The model info an MDS-51R sent.
+    #[test]
+    fn serial_number() {
+        let reply = [0x23, 0x4E, 0x43, 0x00, 0x03, 0x36, 0x0D];
+        assert_eq!(model_info(&reply), Some(('C', 0, 822)));
+        assert_eq!(model_info(&reply[..4]), None);
+    }
+
+    /// The STC modes an MDS-51R reported, in its header and as a status.
+    #[test]
+    fn stc_modes() {
+        assert_eq!(sea_from_stc_mode(0), Some((false, None)));
+        assert_eq!(sea_from_stc_mode(1), Some((true, Some(0.))));
+        assert_eq!(sea_from_stc_mode(0x22), Some((true, Some(1.))));
+        assert_eq!(sea_from_stc_mode(7), None);
+        assert_eq!(stc_mode_wire(0), 0x11);
+        assert_eq!(stc_mode_wire(1), 0x22);
+    }
+
+    /// The range packet an MDS-51R took as 1 NM: 1500 m.
+    #[test]
+    fn range_is_sent_in_metres() {
+        assert_eq!(range_packet(1500), [0x26, 0x20, 0x05, 0xDC, 0x0D]);
+        assert_eq!(range_packet(177_792), [0x26, 0x22, 0xB6, 0x80, 0x0D]);
+    }
+
+    /// An MDS-51R spoke as captured: low nibble first, so `10 21 22 33`
+    /// is the rising 0,1,1,2,2,2,3,3, not the jagged 1,0,2,1,2,2,3,3.
+    #[test]
+    fn spoke_samples_are_nibbles_low_first() {
+        let data = [0x10, 0x21, 0x22, 0x33, 0x77, 0xF9];
+        assert_eq!(
+            unpack_spoke(&data, 11),
+            vec![0, 1, 1, 2, 2, 2, 3, 3, 7, 7, 7]
+        );
+        assert_eq!(unpack_spoke(&data, 12)[11], 7, "above 7 clamps");
+    }
+
+    /// An image frame as an MDS-51R sends it: header, then `spokes` spokes
+    /// of `samples` 4-bit samples from `start` on a turn of `total`.
+    fn image_frame(samples: u16, total: u16, start: u16, spokes: u8) -> Vec<u8> {
+        let mut frame = vec![0u8; IMG_SPOKE_DATA];
+        frame[..4].copy_from_slice(&IMAGE_MARKER);
+        frame[IMG_TRANSFER_TYPE] = TRANSFER_NORMAL;
+        frame[IMG_NUM_SPOKES] = spokes;
+        frame[IMG_SAMPLES_PER_SPOKE_LO..=IMG_SAMPLES_PER_SPOKE_HI]
+            .copy_from_slice(&samples.to_le_bytes());
+        frame[IMG_TOTAL_SPOKES_LO..=IMG_TOTAL_SPOKES_HI].copy_from_slice(&total.to_le_bytes());
+        frame[IMG_START_ANGLE_LO..=IMG_START_ANGLE_HI].copy_from_slice(&start.to_le_bytes());
+        for _ in 0..spokes {
+            let mut spoke = vec![0u8; spoke_stride(samples)];
+            spoke[0] = 0x21;
+            frame.extend(spoke);
+        }
+        frame
+    }
+
+    fn decode_frame(frame: &[u8]) -> Option<RadarMessage> {
+        let mut receiver = receiver();
+        receiver.common.set_spoke_batch_threshold(0);
+        let mut rx = receiver.common.info.message_tx.subscribe();
+        receiver.process_packet(frame);
+        rx.try_recv()
+            .ok()
+            .map(|bytes| RadarMessage::parse_from_bytes(&bytes).expect("RadarMessage"))
+    }
+
+    /// On a 2048-spoke turn each spoke also fills the angle after it, at
+    /// twice its own index, with its samples unpacked low nibble first.
+    #[test]
+    fn an_image_frame_becomes_spokes() {
+        let message = decode_frame(&image_frame(512, 2048, 10, 2)).expect("spokes");
+
+        let angles: Vec<u32> = message.spokes.iter().map(|s| s.angle).collect();
+        assert_eq!(angles, vec![20, 21, 22, 23]);
+        assert!(message.spokes.iter().all(|s| s.data[..2] == [1, 2]));
+    }
+
+    /// A geometry Mayara never asks for is no image: one spoke a turn
+    /// would fan each spoke out over the whole circle.
+    #[test]
+    fn an_unknown_geometry_is_dropped() {
+        assert!(decode_frame(&image_frame(512, 1, 0, 2)).is_none());
+        assert!(decode_frame(&image_frame(300, 2048, 0, 2)).is_none());
+    }
+
+    fn blanking_report(start: u16, end: u16) -> [u8; 7] {
+        let [start_hi, start_lo] = start.to_be_bytes();
+        let [end_hi, end_lo] = end.to_be_bytes();
+        [
+            STATUS_PREFIX,
+            CMD_BLANKING_SECTOR,
+            start_hi,
+            start_lo,
+            end_hi,
+            end_lo,
+            PACKET_END,
+        ]
+    }
+
+    /// The radar reports a sector turned off as empty; the angles it had
+    /// stay, so it can be turned on again.
+    #[test]
+    fn a_reported_empty_sector_keeps_its_angles() {
+        let mut receiver = receiver();
+        receiver.process_packet(&blanking_report(0x100, 0x200));
+
+        receiver.process_packet(&blanking_report(0, 0));
+
+        let sector = receiver
+            .common
+            .info
+            .controls
+            .get(&ControlId::NoTransmitSector1)
+            .expect("sector");
+        assert_eq!(sector.enabled, Some(false));
+        assert_eq!(sector.value, Some(90f64.to_radians()));
+        assert_eq!(sector.end_value, Some(180f64.to_radians()));
     }
 
     /// The watchdog decays a silent radar's power to Off, so every packet

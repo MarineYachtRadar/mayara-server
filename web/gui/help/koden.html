@@ -16,13 +16,12 @@
         (MDS-5R, MDS-6R, MDS-11R).
       </p>
 
-      <div class="myr_box myr_box_bad">
-        <span class="myr_box_title">Untested</span>
+      <div class="myr_box myr_box_ok">
+        <span class="myr_box_title">Tested on an MDS-51R</span>
         <p>
-          Koden support has not been tested against a real radar at all. It is
-          built entirely from second-hand knowledge of the protocol. If you have
-          a Koden radar, please get in touch — we would very much like to hear
-          what happens.
+          Koden support has been tested on an MDS-51R 4 kW dome. The other
+          models share its protocol and should work, but have not been tried.
+          If you have one, please get in touch and tell us what happens.
         </p>
       </div>
 
@@ -73,20 +72,20 @@
           <thead>
             <tr>
               <th>Model code</th><th>Model</th><th>Power</th>
-              <th>Antenna</th><th>Control box</th>
+              <th>Antenna</th><th>Control box</th><th>Tested</th>
             </tr>
           </thead>
           <tbody>
-            <tr><td>0</td><td>MDS-50R</td><td>2 kW</td><td>Dome</td><td>MDS-5R</td></tr>
-            <tr><td>1</td><td>MDS-51R</td><td>4 kW</td><td>Dome</td><td>MDS-5R</td></tr>
-            <tr><td>2</td><td>MDS-52R</td><td>4 kW</td><td>Open array</td><td>MDS-5R</td></tr>
-            <tr><td>3</td><td>MDS-61R</td><td>6 kW</td><td>Open array</td><td>MDS-6R</td></tr>
-            <tr><td>4</td><td>MDS-62R</td><td>12 kW</td><td>Open array</td><td>MDS-6R</td></tr>
-            <tr><td>5</td><td>MDS-63R</td><td>25 kW</td><td>Open array</td><td>MDS-6R</td></tr>
-            <tr><td>6</td><td>MDS-1R / 8R</td><td>2 kW</td><td>Dome</td><td>—</td></tr>
-            <tr><td>10</td><td>MDS-10R</td><td>4 kW</td><td>Open array</td><td>—</td></tr>
-            <tr><td>14</td><td>MDS-9R</td><td>4 kW</td><td>Dome</td><td>—</td></tr>
-            <tr><td>15</td><td>MDS-5R</td><td>—</td><td>Interface only</td><td>MDS-5R</td></tr>
+            <tr><td>0</td><td>MDS-50R</td><td>2 kW</td><td>Dome</td><td>MDS-5R</td><td>—</td></tr>
+            <tr><td>1</td><td>MDS-51R</td><td>4 kW</td><td>Dome</td><td>MDS-5R</td><td>Yes</td></tr>
+            <tr><td>2</td><td>MDS-52R</td><td>4 kW</td><td>Open array</td><td>MDS-5R</td><td>—</td></tr>
+            <tr><td>3</td><td>MDS-61R</td><td>6 kW</td><td>Open array</td><td>MDS-6R</td><td>—</td></tr>
+            <tr><td>4</td><td>MDS-62R</td><td>12 kW</td><td>Open array</td><td>MDS-6R</td><td>—</td></tr>
+            <tr><td>5</td><td>MDS-63R</td><td>25 kW</td><td>Open array</td><td>MDS-6R</td><td>—</td></tr>
+            <tr><td>6</td><td>MDS-1R / 8R</td><td>2 kW</td><td>Dome</td><td>—</td><td>—</td></tr>
+            <tr><td>10</td><td>MDS-10R</td><td>4 kW</td><td>Open array</td><td>—</td><td>—</td></tr>
+            <tr><td>14</td><td>MDS-9R</td><td>4 kW</td><td>Dome</td><td>—</td><td>—</td></tr>
+            <tr><td>15</td><td>MDS-5R</td><td>—</td><td>Interface only</td><td>MDS-5R</td><td>—</td></tr>
           </tbody>
         </table>
       </div>
@@ -106,19 +105,20 @@
       <h2>Controls</h2>
       <ul>
         <li><strong>Power</strong> — standby or transmit</li>
-        <li><strong>Gain</strong> — manual (0–100%) or auto</li>
-        <li><strong>Sea clutter (STC)</strong> — manual (0–100%)</li>
-        <li><strong>Rain clutter (FTC)</strong> — manual (0–100%)</li>
-        <li><strong>Sea state</strong> — manual, auto or harbour</li>
+        <li><strong>Gain</strong> — manual (0–99) or auto</li>
+        <li><strong>Sea clutter (STC)</strong> — manual (0–99) or auto</li>
+        <li><strong>Rain clutter (FTC)</strong> — manual (0–99)</li>
+        <li><strong>Sea state</strong> — the automatic sea modes: auto or harbour</li>
         <li><strong>Interference rejection</strong> — off, low, medium, high</li>
         <li><strong>Target expansion</strong> — on or off</li>
-        <li><strong>Scan speed</strong> — normal or fast</li>
+        <li><strong>Scan speed</strong> — normal or fast (no effect seen on an MDS-51R)</li>
         <li><strong>Tune</strong> — coarse (0–255), manual or auto</li>
         <li><strong>Fine tune</strong> — 0–15</li>
         <li><strong>Pulse width</strong> — short or long</li>
         <li><strong>Display timing</strong> — trigger delay for cable length (0–124)</li>
         <li><strong>No-transmit sector</strong> — blanking start and end angles</li>
         <li><strong>Park position</strong> — antenna park angle</li>
+        <li><strong>Image resolution</strong> — samples per spoke and spokes per turn; 512 × 4096 by default</li>
       </ul>
 
       <h2>Troubleshooting</h2>

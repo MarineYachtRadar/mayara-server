@@ -171,6 +171,11 @@
       "description": "Second guard zone for target detection"
     },
     {
+      "id": "imageResolution",
+      "name": "Image resolution",
+      "description": "Samples per spoke and spokes per rotation the radar sends"
+    },
+    {
       "id": "interferenceRejection",
       "name": "Interference rejection",
       "description": "Reduces interference from other radars"
@@ -498,6 +503,17 @@
       ]
     },
     {
+      "control": "imageResolution",
+      "labels": [
+        "1024 × 2048 (outer third blank)",
+        "1024 × 4096 (outer third blank)",
+        "256 × 2048",
+        "256 × 4096",
+        "512 × 2048",
+        "512 × 4096"
+      ]
+    },
+    {
       "control": "interferenceRejection",
       "labels": [
         "High",
@@ -609,7 +625,6 @@
         "Channel",
         "Coastal",
         "Harbor",
-        "Manual",
         "Moderate",
         "Rough"
       ]

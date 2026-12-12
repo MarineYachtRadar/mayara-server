@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use tokio_graceful_shutdown::{SubsystemBuilder, SubsystemHandle};
 
 use crate::locator::LocatorAddress;
-use crate::network::{interface_for, match_ipv4};
+use crate::network::{arp, interface_for, match_ipv4, preferred_nic_addr};
 use crate::radar::{RadarInfo, SharedRadars};
 use crate::util::PrintableSlice;
 use crate::{Brand, Cli};
@@ -21,7 +21,7 @@ mod settings;
 pub(crate) use settings::controls_for_every_model;
 
 use protocol::{
-    BEACON_ADDRESS, CMD_MAC_ADDRESS, CONTROL_PREFIX, IMAGE_MARKER, IMG_MIN_SIZE, KEEPALIVE_PACKET,
+    BEACON_ADDRESS, CMD_MAC_ADDRESS, CONTROL_PREFIX, IMAGE_MARKER, IMG_MIN_SIZE,
     MAC_ADDRESS_REQUEST, PACKET_END, PIXEL_VALUES, RADAR_PORT, RESP_POWER, RESP_WARMUP, SPOKE_LEN,
     SPOKES, STATUS_PREFIX,
 };
@@ -76,6 +76,9 @@ struct KodenLocator {
     /// The netmask of each interface address a radar was heard via, looked
     /// up once: image frames arrive continuously.
     netmasks: HashMap<Ipv4Addr, Option<Ipv4Addr>>,
+    /// For a radar heard via an address off its subnet, the host's address
+    /// on its subnet, looked up once for the same reason.
+    preferred: HashMap<(Ipv4Addr, Ipv4Addr), Ipv4Addr>,
 }
 
 impl RadarLocator for KodenLocator {
@@ -103,6 +106,7 @@ impl KodenLocator {
             asked: HashMap::new(),
             settled: HashSet::new(),
             netmasks: HashMap::new(),
+            preferred: HashMap::new(),
         }
     }
 
@@ -116,6 +120,28 @@ impl KodenLocator {
             .entry(*nic_addr)
             .or_insert_with(|| interface_for(nic_addr).map(|(_, netmask)| netmask));
         on_radar_subnet(nic_addr, radar_addr, netmask)
+    }
+
+    /// The host's address on the radar's subnet, on the interface that heard
+    /// it: `nic_addr` itself if that is on the subnet. The radar answers a
+    /// request by unicast to its sender, and every interface's socket shares
+    /// the port, so which address's socket an answer lands on is chance.
+    fn radar_subnet_address(
+        &mut self,
+        nic_addr: &Ipv4Addr,
+        radar_addr: &Ipv4Addr,
+    ) -> Option<Ipv4Addr> {
+        if self.heard_on_radar_subnet(nic_addr, radar_addr) {
+            return Some(*nic_addr);
+        }
+        let preferred = *self
+            .preferred
+            .entry((*nic_addr, *radar_addr))
+            .or_insert_with(|| {
+                preferred_nic_addr(nic_addr, &SocketAddrV4::new(*radar_addr, RADAR_PORT))
+            });
+        (preferred != *nic_addr && self.heard_on_radar_subnet(&preferred, radar_addr))
+            .then_some(preferred)
     }
 
     /// Record the MAC from a `0xA7` response. Returns whether it was new,
@@ -223,9 +249,14 @@ impl KodenLocator {
             return Ok(());
         }
         // A replay has no real interface to compare with.
-        if !self.args.is_replay() && !self.heard_on_radar_subnet(nic_addr, from.ip()) {
-            return Ok(());
-        }
+        let nic_addr = &if self.args.is_replay() {
+            *nic_addr
+        } else {
+            match self.radar_subnet_address(nic_addr, from.ip()) {
+                Some(nic_addr) => nic_addr,
+                None => return Ok(()),
+            }
+        };
 
         if first == STATUS_PREFIX
             && report[1] == CMD_MAC_ADDRESS
@@ -290,10 +321,21 @@ impl KodenLocator {
     ) {
         let hardware_id = match self.identity_for(&radar_addr) {
             Identity::Known(mac) => Some(mac),
-            Identity::Ask => {
-                request_mac(&radar_addr);
-                return;
-            }
+            Identity::Ask => match arp_mac(radar_addr.ip(), &nic_addr) {
+                // A transmitting Koden answers no request, the MAC one
+                // included, and would end up keyed on its address. But the
+                // request we sent it made the kernel resolve its MAC, so
+                // the neighbour table has it by the next try.
+                Some(mac) => {
+                    log::debug!("{}: Koden radar MAC from the ARP cache", radar_addr);
+                    self.macs.insert(*radar_addr.ip(), mac.clone());
+                    Some(mac)
+                }
+                None => {
+                    request_mac(&radar_addr, &nic_addr);
+                    return;
+                }
+            },
             Identity::Wait => return,
             Identity::UseAddress => None,
         };
@@ -322,7 +364,10 @@ pub(super) fn new(args: &Cli, addresses: &mut Vec<LocatorAddress>) {
             LocatorId::Koden,
             &BEACON_ADDRESS,
             Brand::Koden,
-            vec![&KEEPALIVE_PACKET],
+            // The MAC request reads only, and the locator keys the radar on
+            // its answer. The keep-alive bytes are also Mayara's Transmit
+            // command, so they are no probe to send to every radar on a link.
+            vec![&MAC_ADDRESS_REQUEST],
             Box::new(KodenLocator::new(args.clone())),
         ));
     }
@@ -335,11 +380,39 @@ fn on_radar_subnet(nic_addr: &Ipv4Addr, radar_addr: &Ipv4Addr, netmask: Option<I
     netmask.is_none_or(|netmask| match_ipv4(nic_addr, radar_addr, &netmask))
 }
 
+/// The radar's MAC from the host's ARP cache, in the form [`record_mac`]
+/// gives: twelve lowercase hex digits. Only an entry on the interface of
+/// `nic_addr` counts: the radar's 192.168.0.1 is a common router address,
+/// and another link may have one.
+///
+/// [`record_mac`]: KodenLocator::record_mac
+fn arp_mac(radar_addr: &Ipv4Addr, nic_addr: &Ipv4Addr) -> Option<String> {
+    let ifname = interface_for(nic_addr).map(|(name, _)| name);
+    arp::list()
+        .into_iter()
+        .find(|entry| {
+            entry.ip == *radar_addr
+                && arp_entry_on_nic(entry.ifname.as_deref(), nic_addr, ifname.as_deref())
+        })
+        .map(|entry| entry.mac.replace(':', ""))
+}
+
+/// Whether an ARP entry was learned on the interface of `nic_addr`, named
+/// `ifname`. Windows names the interface of an entry by its address, the
+/// other systems by the interface name. Without either name nothing can be
+/// concluded, and the entry is taken.
+fn arp_entry_on_nic(entry_ifname: Option<&str>, nic_addr: &Ipv4Addr, ifname: Option<&str>) -> bool {
+    let Some(entry_ifname) = entry_ifname else {
+        return true;
+    };
+    entry_ifname == nic_addr.to_string() || ifname.is_none_or(|name| entry_ifname == name)
+}
+
 /// Ask a radar for its MAC address. Fire-and-forget: the answer arrives
 /// as a `0xA7` status packet on the port the locator already listens on,
 /// and the radar is asked again on its next packet if it does not reply.
-fn request_mac(radar_addr: &SocketAddrV4) {
-    if let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
+fn request_mac(radar_addr: &SocketAddrV4, nic_addr: &Ipv4Addr) {
+    if let Ok(socket) = UdpSocket::bind((*nic_addr, 0)) {
         let _ = socket.set_nonblocking(true);
         let _ = socket.send_to(&MAC_ADDRESS_REQUEST, radar_addr);
     }
@@ -359,6 +432,28 @@ mod tests {
     /// A `0xA7` response: prefix, command, the radar's own six MAC bytes,
     /// terminator. The identity must come out in the same compact hex form
     /// other brands use, so keys look alike however they were obtained.
+    const NIC: Ipv4Addr = Ipv4Addr::new(172, 31, 3, 1);
+
+    /// Linux and macOS name the interface of an ARP entry; Windows gives
+    /// the interface's address. Either must find the radar on its own link
+    /// and nowhere else, as its 192.168.0.1 may be a router on another.
+    #[test]
+    fn arp_entry_matches_the_interface_by_name_or_address() {
+        assert!(arp_entry_on_nic(Some("en7"), &NIC, Some("en7")));
+        assert!(!arp_entry_on_nic(Some("en0"), &NIC, Some("en7")));
+        assert!(arp_entry_on_nic(
+            Some("172.31.3.1"),
+            &NIC,
+            Some("Ethernet 2")
+        ));
+        assert!(!arp_entry_on_nic(
+            Some("192.168.0.5"),
+            &NIC,
+            Some("Ethernet 2")
+        ));
+        assert!(arp_entry_on_nic(None, &NIC, Some("en7")));
+    }
+
     #[test]
     fn mac_response_yields_the_radar_identity() {
         let mut locator = locator();

@@ -28,8 +28,10 @@ use crate::radar::NM_F64;
 // Spoke geometry
 // =============================================================================
 
-/// Koden radars report spokes with angles relative to total_spokes_per_revolution
-/// (typically 4096). We normalise to this internal count.
+/// Spokes per revolution. An MDS-51R sends 2048 (header word at 0x28); the
+/// header's own count is mapped onto this one.
+/// The most spokes a turn: the radar sends 2048 or 4096, as its image
+/// resolution is set. With 2048 each spoke is drawn twice.
 pub(crate) const SPOKES: usize = 4096;
 
 /// Maximum spoke length in pixels. Koden sends 240, 480, or 960
@@ -37,9 +39,10 @@ pub(crate) const SPOKES: usize = 4096;
 /// native resolution without stretching.
 pub(crate) const SPOKE_LEN: usize = 960;
 
-/// Number of echo intensity levels. Koden sends raw 8-bit values, but we scale to 128
-/// to fit into our standard spoke format and preserve headroom for other pixel values.
-pub(crate) const PIXEL_VALUES: u8 = 128;
+/// Echo intensity levels. Samples are 4-bit, two to a byte, but only 0–7
+/// occur: an MDS-51R at full gain against the lab's walls sent millions of
+/// 7s and nothing higher.
+pub(crate) const PIXEL_VALUES: u8 = 8;
 
 // =============================================================================
 // Network
@@ -72,6 +75,9 @@ pub(crate) const RADAR_LOST_TIMEOUT_SECS: u64 = 15;
 
 pub(crate) const CONTROL_PREFIX: u8 = b'&'; // 0x26
 pub(crate) const STATUS_PREFIX: u8 = b'#'; // 0x23
+/// Prefix Coastal Explorer gives Gain, Gain Mode, STC, STC Mode, Tuning Mode
+/// and Coarse Tuning in place of `&`. An MDS-51R ignores those with `&`.
+pub(crate) const DOLLAR_PREFIX: u8 = b'$'; // 0x24
 pub(crate) const IMAGE_MARKER: [u8; 4] = *b"{{{{";
 pub(crate) const PACKET_END: u8 = b'\r'; // 0x0D
 
@@ -107,7 +113,6 @@ pub(crate) const CMD_GAIN: u8 = 0x47;
 pub(crate) const CMD_INTERFERENCE_REJECTION: u8 = 0x49;
 pub(crate) const CMD_MODEL_INFO: u8 = 0x4E;
 pub(crate) const CMD_STC: u8 = 0x53;
-pub(crate) const CMD_FINE_TUNING: u8 = 0x54;
 pub(crate) const CMD_COARSE_TUNING: u8 = 0x55;
 pub(crate) const CMD_TUNING_METER: u8 = 0x63;
 pub(crate) const CMD_WRITE_IP: u8 = 0x64;
@@ -145,10 +150,16 @@ pub(crate) const CMD_MANUAL_GAIN_PRESET: u8 = 0x82;
 pub(crate) const CMD_AUTO_STC_PRESET: u8 = 0x83;
 pub(crate) const CMD_MANUAL_STC_PRESET: u8 = 0x84;
 pub(crate) const CMD_AUTO_TUNE_PRESET: u8 = 0x85;
-pub(crate) const CMD_MANUAL_TUNE_PRESET: u8 = 0x86;
+/// Fine tuning, 0-15: `& 0x86`, as Coastal Explorer sends it. (`& 0x54`
+/// changed nothing on an MDS-51R.)
+pub(crate) const CMD_FINE_TUNING: u8 = 0x86;
 pub(crate) const CMD_HARBOR_STC_PRESET: u8 = 0x87;
 pub(crate) const CMD_STC_CURVE_PRESET: u8 = 0x88;
 pub(crate) const CMD_INFO_BLOCK: u8 = 0x9A;
+/// Image resolution, an index into [`RESOLUTIONS`]: `& 0xAD n`, as
+/// Expedition sends it before transmitting. An MDS-51R takes it only from
+/// standby.
+pub(crate) const CMD_RESOLUTION: u8 = 0xAD;
 pub(crate) const CMD_BLANKING_SECTOR: u8 = 0x9C;
 pub(crate) const CMD_PULSE_LENGTH: u8 = 0xA4;
 pub(crate) const CMD_ANTENNA_SPEED: u8 = 0xA5;
@@ -182,8 +193,10 @@ pub(crate) const STARTUP_REQUEST: [u8; 20] = [
 /// [`STARTUP_REQUEST`].
 pub(crate) const MAC_ADDRESS_REQUEST: [u8; 4] = [0x26, CMD_MAC_ADDRESS, 0x11, 0x0D];
 
-/// Keep-alive packet (4 bytes).
-pub(crate) const KEEPALIVE_PACKET: [u8; 4] = [0x26, 0x69, 0x22, 0x0D];
+/// Keep-alive packet (4 bytes), every [`KEEPALIVE_INTERVAL_SECS`]: `&` 0xAB
+/// 0x11, as Coastal Explorer sends it (`uStack_4 = 0xd11ab26` in its "Send
+/// keep alive" path). The radar answers with a [`CMD_KEEPALIVE_ACK`] status.
+pub(crate) const KEEPALIVE_PACKET: [u8; 4] = [0x26, CMD_KEEPALIVE_ACK, 0x11, 0x0D];
 
 // =============================================================================
 // Image header offsets (from start of `{{{{` packet)
@@ -193,6 +206,25 @@ pub(crate) const IMG_TRANSFER_TYPE: usize = 0x0E;
 pub(crate) const IMG_STATUS_CHANGED: usize = 0x0F;
 pub(crate) const IMG_RANGE_INDEX: usize = 0x10;
 pub(crate) const IMG_RANGE_INDEX_2: usize = 0x11;
+// Settings an MDS-51R reports in every frame, seen to follow its commands
+// within 10 ms. While it transmits it answers nothing else, so these are the
+// only confirmation of a change.
+/// Gain, 0-99 (`$ 0x47`).
+pub(crate) const IMG_GAIN: usize = 0x15;
+/// FTC (rain), 0-99 (`& 0x46`).
+pub(crate) const IMG_FTC: usize = 0x18;
+/// STC (sea) mode: 0 manual, 1 auto, 2 harbor (`$ 0x80` 0x00/0x11/0x22).
+pub(crate) const IMG_STC_MODE: usize = 0x1A;
+/// STC (sea), 0-99 (`$ 0x53`).
+pub(crate) const IMG_STC: usize = 0x1B;
+/// Pulse length, 0 short or 1 long (`& 0xA4`).
+pub(crate) const IMG_PULSE_LENGTH: usize = 0x12;
+/// Interference rejection, 0-3 (`& 0x49` 0x00-0x33).
+pub(crate) const IMG_INTERFERENCE_REJECTION: usize = 0x1D;
+/// Target expansion: 0 on, 1 off, as on the wire (`& 0x45` 0x00/0x11).
+pub(crate) const IMG_TARGET_EXPANSION: usize = 0x1E;
+// 0x22-0x23, little-endian, went from 1200 to 16 on manual coarse tune 1,
+// but did not follow fine tune or auto tune: not read.
 pub(crate) const IMG_NUM_SPOKES: usize = 0x25;
 pub(crate) const IMG_SAMPLES_PER_SPOKE_LO: usize = 0x26;
 pub(crate) const IMG_SAMPLES_PER_SPOKE_HI: usize = 0x27;
@@ -223,6 +255,61 @@ pub(crate) const RANGE_TABLE_NM: [f64; 20] = [
     64.0, 72.0, 96.0,
 ];
 
+/// The automatic sea (STC) modes, as Sea State lists them. Manual is Sea
+/// with its Auto off.
+pub(crate) const SEA_STATES: &[&str] = &["Auto", "Harbor"];
+
+/// STC mode on the wire (`$ 0x80`) for Sea State index `state`.
+pub(crate) fn stc_mode_wire(state: i32) -> u8 {
+    if state == 1 { 0x22 } else { 0x11 }
+}
+
+/// Sea's auto and Sea State's index from an STC mode, given as the radar
+/// reports it: 0, 1, 2 in the image header or 0x00, 0x11, 0x22 in a status.
+/// `None` for a value it is not seen to use.
+pub(crate) fn sea_from_stc_mode(mode: u8) -> Option<(bool, Option<f64>)> {
+    match mode {
+        0x00 => Some((false, None)),
+        0x01 | 0x11 => Some((true, Some(0.))),
+        0x02 | 0x22 => Some((true, Some(1.))),
+        _ => None,
+    }
+}
+
+/// Highest gain, STC and FTC level on the wire.
+pub(crate) const MAX_LEVEL: f64 = 99.0;
+
+/// The ranges a model has, in metres, rounded down: the radar takes the
+/// next range at or above what it is sent, so 1/8 NM sent as 232 m (231.5
+/// rounded) gave 1/4 NM. An MDS-51R (model code 1) stopped at index 15,
+/// 36 NM: 48 NM left it there. Others keep the whole table until seen.
+pub(crate) fn range_table_meters(model_code: u8) -> Vec<i32> {
+    let max_nm = match model_code {
+        1 => 36.0,
+        _ => f64::INFINITY,
+    };
+    RANGE_TABLE_NM
+        .iter()
+        .filter(|nm| **nm <= max_nm)
+        .map(|nm| (nm * NM_F64).floor() as i32)
+        .collect()
+}
+
+/// Range command (5 bytes): `& 0x20|(m >> 16) (m >> 8) m \r`, `m` the range
+/// in metres, 18 bits, as Coastal Explorer's "Send Range" builds it. An
+/// MDS-51R takes the next range in its table at or above `m` (1500 m gave
+/// index 4, 1 NM) and echoes the command as its 0x20 status.
+pub(crate) fn range_packet(meters: u32) -> [u8; 5] {
+    let m = meters.min(0x3FFFF);
+    [
+        CONTROL_PREFIX,
+        0x20 | (m >> 16) as u8,
+        (m >> 8) as u8,
+        m as u8,
+        PACKET_END,
+    ]
+}
+
 /// Convert a range index to meters.
 pub(crate) fn range_index_to_meters(index: u8) -> f64 {
     let idx = index as usize;
@@ -237,6 +324,51 @@ pub(crate) fn range_index_to_meters(index: u8) -> f64 {
 // =============================================================================
 // Spoke sample count mapping
 // =============================================================================
+
+/// Bytes a spoke takes in an image frame: its samples are 4-bit, two to a
+/// byte, low nibble first, so half the wire samples_per_spoke. An MDS-51R
+/// frame of 8 spokes at 0x100 samples is 0x2C + 8 * 128 bytes.
+pub(crate) fn spoke_stride(wire_samples: u16) -> usize {
+    wire_samples as usize / 2
+}
+
+/// The image resolutions, samples per spoke × spokes a turn, in the order
+/// of their `& 0xAD` index.
+pub(crate) const RESOLUTIONS: &[&str] = &[
+    "256 × 2048",
+    "256 × 4096",
+    "512 × 2048",
+    "512 × 4096",
+    "1024 × 2048 (outer third blank)",
+    "1024 × 4096 (outer third blank)",
+];
+/// 512 × 4096: on an MDS-51R clean on every range, and sharper than 256.
+pub(crate) const DEFAULT_RESOLUTION: u8 = 3;
+
+/// The [`RESOLUTIONS`] index of an image's geometry.
+pub(crate) fn resolution_index(samples: u16, spokes: u16) -> Option<u8> {
+    let s = match samples {
+        256 => 0,
+        512 => 2,
+        1024 => 4,
+        _ => return None,
+    };
+    match spokes {
+        2048 => Some(s),
+        4096 => Some(s + 1),
+        _ => None,
+    }
+}
+
+/// How many of a spoke's samples carry echoes. At 1024 samples an MDS-51R
+/// filled only the first 682 (2/3), on 1.5 and 2 NM alike, and repeated a
+/// stale buffer beyond, which showed as rings in the outer quarter.
+pub(crate) fn echo_samples(wire_samples: u16) -> usize {
+    match wire_samples {
+        0x400 => 682,
+        n => actual_spoke_pixels(n) as usize,
+    }
+}
 
 /// Map the wire samples_per_spoke to the actual pixel count.
 pub(crate) fn actual_spoke_pixels(wire_samples: u16) -> u16 {
@@ -253,6 +385,24 @@ pub(crate) const KODEN_ANGLE_SCALE: f64 = 1024.0 / 360.0;
 /// Koden wire angle (0–1023) to radians (0–2π).
 pub(crate) fn koden_angle_to_radians(angle: u16) -> f64 {
     (angle as f64) * std::f64::consts::TAU / 1024.0
+}
+
+/// The unit's identity from its model info reply (`# 0x4E`), as Coastal
+/// Explorer decodes it: ROM version letter, software version (high nibble of
+/// byte 3) and a 20-bit serial number (low nibble of byte 3, bytes 4-5).
+/// An MDS-51R sent `23 4E 43 00 03 36 0D`: ROM C, software 0, serial 822,
+/// which Coastal Explorer shows as "C000-822".
+pub(crate) fn model_info(data: &[u8]) -> Option<(char, u8, u32)> {
+    if data.len() < 6 {
+        return None;
+    }
+    let serial = ((data[3] & 0x0F) as u32) << 16 | (data[4] as u32) << 8 | data[5] as u32;
+    Some((data[2] as char, data[3] >> 4, serial))
+}
+
+/// Degrees, any range, to Koden wire angle (0–1023).
+pub(crate) fn degrees_to_koden_angle(deg: f64) -> u16 {
+    ((deg.rem_euclid(360.0) * KODEN_ANGLE_SCALE).round() as u16) % 1024
 }
 
 /// Radians to Koden wire angle (0–1023, unsigned).
