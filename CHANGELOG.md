@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.18.0 (2026-12-12)
+
+<!-- Release notes generated using configuration in .github/release.yml at main -->
+
+## What's Changed
+### 🚀 Features
+* feat(koden): working support, tested on an MDS-51R by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/935
+* feat(navdata): accept NMEA 0183 GGA for position by @jborburgh-fugro in https://github.com/MarineYachtRadar/mayara-server/pull/923
+### 🐛 Fixes
+* fix(ci): stop cross-building the windows-gnu target by @dirkwa in https://github.com/MarineYachtRadar/mayara-server/pull/916
+* fix(raymarine): accept the 54-byte RD identity beacon by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/932
+### 📦 Dependencies
+* build(deps): bump the cargo-minor-patch group with 2 updates by @dependabot[bot] in https://github.com/MarineYachtRadar/mayara-server/pull/913
+* build(deps): bump nix from 0.31.3 to 0.32.0 by @dependabot[bot] in https://github.com/MarineYachtRadar/mayara-server/pull/921
+* build(deps): bump mdns-sd from 0.21.7 to 0.22.0 by @dependabot[bot] in https://github.com/MarineYachtRadar/mayara-server/pull/920
+* build(deps): bump the cargo-minor-patch group across 1 directory with 4 updates by @dependabot[bot] in https://github.com/MarineYachtRadar/mayara-server/pull/919
+* build(deps): bump the cargo-minor-patch group across 1 directory with 5 updates by @dependabot[bot] in https://github.com/MarineYachtRadar/mayara-server/pull/930
+* build(deps): bump windows from 0.62.2 to 0.101.0 by @dependabot[bot] in https://github.com/MarineYachtRadar/mayara-server/pull/938
+* build(deps): bump deku from 0.20.3 to 0.21.0 by @dependabot[bot] in https://github.com/MarineYachtRadar/mayara-server/pull/940
+### Other
+* build: remove unused dependencies by @emsruderer in https://github.com/MarineYachtRadar/mayara-server/pull/915
+
+## New Contributors
+* @emsruderer made their first contribution in https://github.com/MarineYachtRadar/mayara-server/pull/915
+
+**Full Changelog**: https://github.com/MarineYachtRadar/mayara-server/compare/v3.17.6...v3.18.0
+
 ## 3.17.6 (2026-11-12)
 
 <!-- Release notes generated using configuration in .github/release.yml at main -->
