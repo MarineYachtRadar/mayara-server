@@ -1576,18 +1576,14 @@ impl SharedControls {
             // As `set` takes it off: only a positive offset shifts, a negative one is a marker
             let offset = control.item.wire_offset.unwrap_or(0.).max(0.);
             let on_wire = |v: f64| v * scale + offset;
-            let value = match value {
-                Some(v) => on_wire(v),
-                // Auto switched on or off: the number stays
-                None => {
-                    let kept = control.value.unwrap_or_default();
-                    let kept = control.item.wire_units.map_or(kept, |u| u.from_si(kept));
-                    on_wire(kept)
-                }
-            };
-            control
-                .set(value, auto_value.map(on_wire), auto, enabled)?
-                .map(|_| control.clone())
+            // Auto switched on or off carries no number: the one there stays
+            let kept = |v: f64| control.item.wire_units.map_or(v, |u| u.from_si(v));
+            match value.or_else(|| control.value.map(kept)) {
+                Some(value) => control
+                    .set(on_wire(value), auto_value.map(on_wire), auto, enabled)?
+                    .map(|_| control.clone()),
+                None => control.set_flags(auto, enabled)?.map(|_| control.clone()),
+            }
         };
         if let Some(control) = control {
             self.send_to_all_clients(&control);
@@ -3583,6 +3579,25 @@ impl Control {
         } else {
             Ok(None)
         }
+    }
+
+    /// Switch auto or enabled on a control that has no number yet, which `set` would give it one.
+    fn set_flags(
+        &mut self,
+        auto: Option<bool>,
+        enabled: Option<bool>,
+    ) -> Result<Option<()>, ControlError> {
+        if auto.is_some() && self.item.automatic.is_none() {
+            return Err(ControlError::NoAuto(self.item.control_id));
+        }
+        if auto.is_none() && enabled.is_none() {
+            return Ok(None);
+        }
+        self.auto = auto.or(self.auto);
+        self.enabled = enabled.or(self.enabled);
+        self.needs_refresh = false;
+        self.timestamp = Some(Utc::now());
+        Ok(Some(()))
     }
 
     /// Set a sector control with start and end values

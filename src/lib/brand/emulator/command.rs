@@ -88,6 +88,27 @@ mod tests {
         assert_eq!(after.end_distance, before.end_distance);
     }
 
+    /// Auto switched on before there is a number does not make one up.
+    #[tokio::test]
+    async fn auto_alone_leaves_an_unset_value_unset() {
+        let args = Cli::parse_from(["mayara-server", "--emulator"]);
+        let controls = super::super::settings::controls_for_every_model(&args).remove(0);
+        let id = ControlId::SideLobeSuppression;
+        assert_eq!(controls.get(&id).unwrap().value, None);
+        let mut request = ControlValue::new(id, 0.into());
+        request.value = None;
+        request.auto = Some(true);
+        let mut command = Command {
+            key: "emu1234".to_string(),
+        };
+
+        command.set_control(&request, &controls).await.unwrap();
+
+        let control = controls.get(&id).unwrap();
+        assert_eq!(control.auto, Some(true));
+        assert_eq!(control.value, None);
+    }
+
     /// What a client sets comes back when it reads the control, across the
     /// conversion to the radar's own units and back.
     #[tokio::test]
