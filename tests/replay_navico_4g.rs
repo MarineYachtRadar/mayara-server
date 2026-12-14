@@ -126,7 +126,16 @@ async fn replay_navico_4g() {
                 // through Sea State (#950). Range A's sea is manual here; the
                 // captured Harbor is range B's, which replay drops.
                 assert!(a.controls.get(&ControlId::SeaState).is_some());
-                assert_eq!(a.controls.get(&ControlId::Sea).unwrap().auto, Some(false));
+                // Discovery comes before the first report, which sets auto
+                let report_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                let sea_auto = loop {
+                    let auto = a.controls.get(&ControlId::Sea).unwrap().auto;
+                    if auto.is_some() || tokio::time::Instant::now() > report_deadline {
+                        break auto;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                };
+                assert_eq!(sea_auto, Some(false));
 
                 subsys.request_shutdown();
                 Ok::<(), miette::Report>(())
