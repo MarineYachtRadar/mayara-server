@@ -2103,6 +2103,16 @@ impl CommonRadar {
         }
     }
 
+    /// Whether a guard zone or Doppler auto-track asks this radar for
+    /// targets, so that missing inputs matter.
+    fn tracking_requested(&self) -> bool {
+        let controls = &self.info.controls;
+        controls.doppler_auto_track()
+            || [ControlId::GuardZone1, ControlId::GuardZone2]
+                .iter()
+                .any(|id| controls.guard_zone(id).is_some_and(|zone| zone.enabled))
+    }
+
     pub(crate) fn update(&mut self) {
         if let Some(ref mut detector) = self.blob_detector {
             let legend = &self.info.legend;
@@ -2504,6 +2514,7 @@ impl CommonRadar {
                         has_motion,
                         self.info.stationary,
                     ),
+                    tracking_requested: self.tracking_requested(),
                 };
                 // A dropped blob costs one echo; a dropped tick slows the
                 // clock itself, so say so rather than losing it silently.

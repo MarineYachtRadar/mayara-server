@@ -101,6 +101,9 @@ pub enum TrackerInput {
         radar_position: Option<GeoPosition>,
         /// What the revolution lacked for tracking.
         missing: MissingInputs,
+        /// Whether a guard zone or Doppler auto-track asks this radar for
+        /// targets.
+        tracking_requested: bool,
     },
 }
 
@@ -296,10 +299,40 @@ impl TrackerManager {
         self.emit_notification(&path, state, method, message);
     }
 
+    /// Report what `radar_key` lacks, but only while tracking is in use: a
+    /// guard zone or Doppler auto-track asks for targets, or it holds one.
+    fn report_revolution_inputs(
+        &mut self,
+        radar_key: &str,
+        missing: MissingInputs,
+        tracking_requested: bool,
+    ) {
+        let in_use = tracking_requested || self.has_targets(radar_key);
+        let missing = if in_use {
+            missing
+        } else {
+            MissingInputs::default()
+        };
+        self.report_missing_inputs(radar_key, missing);
+    }
+
+    /// Whether the tracker `radar_key` feeds holds any target, a manually
+    /// acquired one included.
+    fn has_targets(&self, radar_key: &str) -> bool {
+        let tracker = if self.merge_mode {
+            self.shared_tracker.as_ref()
+        } else {
+            self.per_radar_trackers.get(radar_key)
+        };
+        tracker.is_some_and(|t| t.get_active_targets().next().is_some())
+    }
+
     /// Tell the user whether `radar_key` can track targets, and if not, what
-    /// it lacks. Sent every revolution while something is missing, so a
-    /// client that connects or switches radar later learns of it too; the
-    /// all-clear is sent once, when the inputs come back.
+    /// it lacks. The caller passes nothing missing while tracking is not in
+    /// use, so a radar used only for its picture never warns. Sent every
+    /// revolution while something is missing, so a client that connects or
+    /// switches radar later learns of it too; the all-clear is sent once,
+    /// when the inputs come back or tracking stops being used.
     fn report_missing_inputs(&mut self, radar_key: &str, missing: MissingInputs) {
         let previous = self
             .missing_inputs
@@ -717,8 +750,8 @@ impl TrackerManager {
                 Some(input) = tracker_rx.recv() => {
                     match input {
                         TrackerInput::Blob(msg) => self.process_blob(msg),
-                        TrackerInput::Revolution { radar_key, radar_position, missing } => {
-                            self.report_missing_inputs(&radar_key, missing);
+                        TrackerInput::Revolution { radar_key, radar_position, missing, tracking_requested } => {
+                            self.report_revolution_inputs(&radar_key, missing, tracking_requested);
                             self.process_revolution(&radar_key, radar_position);
                         }
                     }
@@ -2512,6 +2545,37 @@ mod tests {
         assert_eq!(
             notifications(&drain_sk_deltas(rx)),
             vec![(TRACKING.to_string(), "alarm".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_radar_used_only_for_its_picture_never_warns() {
+        let (mut manager, rx) = make_test_manager_with_rx();
+        manager.report_revolution_inputs("nav1", without_heading(), false);
+        assert!(notifications(&drain_sk_deltas(rx)).is_empty());
+    }
+
+    #[test]
+    fn a_guard_zone_or_a_target_puts_tracking_in_use() {
+        let (mut manager, rx) = make_test_manager_with_rx();
+        manager.report_revolution_inputs("nav1", without_heading(), true);
+        manager.report_revolution_inputs("nav1", without_heading(), false);
+        manager.process_marpa(MarpaRequest {
+            radar_key: "nav1".to_string(),
+            position: GeoPosition::new(52.001, 4.001),
+            radar_position: None,
+            time: 1000,
+            size_meters: 30.0,
+        });
+        manager.report_revolution_inputs("nav1", without_heading(), false);
+        // Zone on: alarm; zone off: cleared; a target acquired: alarm again
+        assert_eq!(
+            notifications(&drain_sk_deltas(rx)),
+            vec![
+                (TRACKING.to_string(), "alarm".to_string()),
+                (TRACKING.to_string(), "normal".to_string()),
+                (TRACKING.to_string(), "alarm".to_string())
+            ]
         );
     }
 }
