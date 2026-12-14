@@ -285,7 +285,17 @@ struct RaymarineLocator {
     /// Unknown identity subtypes already warned about. Beacons repeat about
     /// once a second, so each is reported only the first time it is seen.
     reported_unknown_subtypes: HashSet<u32>,
+    /// Quantums that have sent their own address beacon.
+    quantum_direct: HashSet<LinkId>,
+    /// When a Quantum's address beacon relayed by another device was first
+    /// seen.
+    quantum_relayed_since: HashMap<LinkId, Instant>,
 }
+
+/// How long a Quantum's address beacon relayed by another device waits for
+/// the radar's own before it is used. Beacons repeat about once a second,
+/// so a radar that can speak for itself has done so by then.
+const RELAYED_BEACON_HOLD: Duration = Duration::from_secs(5);
 
 impl RaymarineLocator {
     fn new(args: Cli) -> Self {
@@ -294,7 +304,43 @@ impl RaymarineLocator {
             ids: HashMap::new(),
             external_seen: Arc::new(ExternalControllerWitness::default()),
             reported_unknown_subtypes: HashSet::new(),
+            quantum_direct: HashSet::new(),
+            quantum_relayed_since: HashMap::new(),
         }
+    }
+
+    /// Whether a Quantum's address beacon, sent by `sender`, may locate the
+    /// radar.
+    ///
+    /// A radar paired by Wi-Fi to an MFD sends its own beacon, with the
+    /// address it streams from, and the MFD also relays its RayNet view of
+    /// the radar: a multicast group and an address only the MFD can reach,
+    /// whose traffic it does not pass on to its Wi-Fi clients (#936). The
+    /// radar's own beacon is the one to follow; a relayed one is only used
+    /// when the radar has not spoken for itself within
+    /// [`RELAYED_BEACON_HOLD`].
+    fn quantum_beacon_usable(
+        &mut self,
+        link_id: LinkId,
+        sender: &Ipv4Addr,
+        command: &Ipv4Addr,
+        now: Instant,
+    ) -> bool {
+        if sender == command {
+            self.quantum_direct.insert(link_id);
+            return true;
+        }
+        if self.quantum_direct.contains(&link_id) {
+            log::debug!(
+                "{}: ignoring the address beacon of {:08X} relayed for {}: the radar sends its own",
+                sender,
+                link_id,
+                command
+            );
+            return false;
+        }
+        let first_seen = *self.quantum_relayed_since.entry(link_id).or_insert(now);
+        now.duration_since(first_seen) >= RELAYED_BEACON_HOLD
     }
 
     /// Whether an unknown 56-byte identity subtype is worth a warning.
@@ -317,6 +363,7 @@ impl RaymarineLocator {
     fn process_beacon_36_report(
         &mut self,
         report: &[u8],
+        sender: &Ipv4Addr,
         from: &Ipv4Addr,
         radars: &SharedRadars,
     ) -> Result<Option<(RadarInfo, BaseModel)>, Error> {
@@ -344,6 +391,17 @@ impl RaymarineLocator {
                 }
 
                 let link_id = data.link_id;
+
+                let quantum = self
+                    .ids
+                    .get(&link_id)
+                    .is_some_and(|info| info.model == BaseModel::Quantum);
+                if quantum && data.subtype == protocol::beacon36::QUANTUM {
+                    let command: SocketAddrV4 = data.command.into();
+                    if !self.quantum_beacon_usable(link_id, sender, command.ip(), Instant::now()) {
+                        return Ok(None);
+                    }
+                }
 
                 if let Some(info) = self.ids.get(&link_id) {
                     log::debug!(
@@ -720,7 +778,7 @@ impl RadarLocator for RaymarineLocator {
 
         match report.len() {
             protocol::beacon36::LEN => {
-                match Self::process_beacon_36_report(self, report, nic_addr, radars) {
+                match Self::process_beacon_36_report(self, report, from.ip(), nic_addr, radars) {
                     Ok(Some((info, base_model))) => {
                         self.found(info, base_model, radars, subsys);
                     }
@@ -1025,6 +1083,9 @@ mod tests {
         let args = Cli::parse_from(["my_program"]);
 
         const VIA: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
+        // The Quantum sends its beacons from its own address
+        const QUANTUM: Ipv4Addr = Ipv4Addr::new(198, 18, 6, 214);
+        const WIRED_QUANTUM: Ipv4Addr = Ipv4Addr::new(10, 30, 200, 221);
 
         // This is a real beacon message from a Raymarine Quantum radar (E704980880217-NewZealand)
         // File "radar transmitting with range changes.pcap.gz"
@@ -1096,13 +1157,13 @@ mod tests {
 
         let radars = &SharedRadars::new();
         let mut state = RaymarineLocator::new(args.clone());
-        let r = state.process_beacon_36_report(&DATA1_36, &VIA, radars);
+        let r = state.process_beacon_36_report(&DATA1_36, &QUANTUM, &VIA, radars);
         assert!(r.is_ok());
         let r = r.unwrap();
         assert!(r.is_none());
         let r = state.process_beacon_56_report(&DATA1_56, &VIA);
         assert!(r.is_ok());
-        let r = state.process_beacon_36_report(&DATA1_36, &VIA, radars);
+        let r = state.process_beacon_36_report(&DATA1_36, &QUANTUM, &VIA, radars);
         assert!(r.is_ok());
         let r = r.unwrap();
         assert!(r.is_some());
@@ -1125,13 +1186,13 @@ mod tests {
         );
 
         let mut state = RaymarineLocator::new(args.clone());
-        let r = state.process_beacon_36_report(&DATA2_36, &VIA, radars);
+        let r = state.process_beacon_36_report(&DATA2_36, &WIRED_QUANTUM, &VIA, radars);
         assert!(r.is_ok());
         let r = r.unwrap();
         assert!(r.is_none());
         let r = state.process_beacon_56_report(&DATA2_56, &VIA);
         assert!(r.is_ok());
-        let r = state.process_beacon_36_report(&DATA2_36, &VIA, radars);
+        let r = state.process_beacon_36_report(&DATA2_36, &WIRED_QUANTUM, &VIA, radars);
         assert!(r.is_ok());
         let r = r.unwrap();
         assert!(r.is_some());
@@ -1154,13 +1215,13 @@ mod tests {
         );
 
         let mut state = RaymarineLocator::new(args);
-        let r = state.process_beacon_36_report(&DATA3_36, &VIA, radars);
+        let r = state.process_beacon_36_report(&DATA3_36, &VIA, &VIA, radars);
         assert!(r.is_ok());
         let r = r.unwrap();
         assert!(r.is_none());
         let r = state.process_beacon_56_report(&DATA3_56, &VIA);
         assert!(r.is_ok());
-        let r = state.process_beacon_36_report(&DATA3_36, &VIA, radars);
+        let r = state.process_beacon_36_report(&DATA3_36, &VIA, &VIA, radars);
         assert!(r.is_ok());
         let r = r.unwrap();
         assert!(r.is_some());
@@ -1222,7 +1283,7 @@ mod tests {
         // Address beacon before the identity beacon: link unknown, ignored.
         assert!(
             locator
-                .process_beacon_36_report(&BEACON_36_RD, &SRC, radars)
+                .process_beacon_36_report(&BEACON_36_RD, &SRC, &SRC, radars)
                 .unwrap()
                 .is_none()
         );
@@ -1238,7 +1299,7 @@ mod tests {
         for service in [&BEACON_36_X24, &BEACON_36_X1B] {
             assert!(
                 locator
-                    .process_beacon_36_report(service, &SRC, radars)
+                    .process_beacon_36_report(service, &SRC, &SRC, radars)
                     .unwrap()
                     .is_none(),
                 "service subtypes must not create a radar"
@@ -1246,7 +1307,7 @@ mod tests {
         }
 
         let (info, model) = locator
-            .process_beacon_36_report(&BEACON_36_RD, &SRC, radars)
+            .process_beacon_36_report(&BEACON_36_RD, &SRC, &SRC, radars)
             .unwrap()
             .expect("radar should be created");
         assert_eq!(model, BaseModel::RD);
@@ -1319,7 +1380,7 @@ mod tests {
         // Address beacon before the identity beacon: link unknown, ignored.
         assert!(
             locator
-                .process_beacon_36_report(&BEACON_36_RD, &SRC, radars)
+                .process_beacon_36_report(&BEACON_36_RD, &SRC, &SRC, radars)
                 .unwrap()
                 .is_none()
         );
@@ -1335,7 +1396,7 @@ mod tests {
         for service in [&BEACON_36_X24, &BEACON_36_X1B] {
             assert!(
                 locator
-                    .process_beacon_36_report(service, &SRC, radars)
+                    .process_beacon_36_report(service, &SRC, &SRC, radars)
                     .unwrap()
                     .is_none(),
                 "service subtypes must not create a radar"
@@ -1343,7 +1404,7 @@ mod tests {
         }
 
         let (info, model) = locator
-            .process_beacon_36_report(&BEACON_36_RD, &SRC, radars)
+            .process_beacon_36_report(&BEACON_36_RD, &SRC, &SRC, radars)
             .unwrap()
             .expect("radar should be created");
         assert_eq!(model, BaseModel::RD);
@@ -1399,14 +1460,14 @@ mod tests {
 
         assert!(
             locator
-                .process_beacon_36_report(&BEACON_36_X1B, &SRC, radars)
+                .process_beacon_36_report(&BEACON_36_X1B, &SRC, &SRC, radars)
                 .unwrap()
                 .is_none(),
             "service subtypes must not create a radar"
         );
 
         let (info, model) = locator
-            .process_beacon_36_report(&BEACON_36_RD, &SRC, radars)
+            .process_beacon_36_report(&BEACON_36_RD, &SRC, &SRC, radars)
             .unwrap()
             .expect("radar should be created");
         assert_eq!(model, BaseModel::RD);
@@ -1595,7 +1656,7 @@ mod tests {
                 }
                 protocol::beacon36::LEN => {
                     if let Ok(Some((info, model))) =
-                        locator.process_beacon_36_report(data, src, radars)
+                        locator.process_beacon_36_report(data, src, src, radars)
                     {
                         assert_eq!(model, BaseModel::Quantum);
                         assert_eq!(
@@ -1714,7 +1775,7 @@ mod tests {
 
         locator.process_beacon_56_report(&BEACON_56, &SRC).unwrap();
         let (info, model) = locator
-            .process_beacon_36_report(&BEACON_36, &SRC, radars)
+            .process_beacon_36_report(&BEACON_36, &SRC, &SRC, radars)
             .unwrap()
             .expect("radar should be created");
 
@@ -1764,7 +1825,7 @@ mod tests {
 
         locator.process_beacon_56_report(&BEACON_56, &SRC).unwrap();
         let (info, model) = locator
-            .process_beacon_36_report(&BEACON_36, &SRC, radars)
+            .process_beacon_36_report(&BEACON_36, &SRC, &SRC, radars)
             .unwrap()
             .expect("radar should be created");
 
@@ -1863,9 +1924,12 @@ mod tests {
             0x3B, 0x02, 0x12, 0xC6, 0x0F, 0x0A, 0x00, 0x00,
         ];
 
+        // Sent by the radar itself, from its command address
+        const RADAR: Ipv4Addr = Ipv4Addr::new(198, 18, 2, 59);
+
         locator.process_beacon_56_report(&BEACON_56, &SRC).unwrap();
         let (info, model) = locator
-            .process_beacon_36_report(&BEACON_36, &SRC, radars)
+            .process_beacon_36_report(&BEACON_36, &RADAR, &SRC, radars)
             .unwrap()
             .expect("radar should be created");
         assert_eq!(model, BaseModel::Quantum);
@@ -1910,5 +1974,98 @@ mod tests {
         assert!(!features.is_cyclone(), "Q24D is not a Cyclone");
         assert!(features.has_doppler(), "Q24D has Doppler");
         assert!(features.has_marpa(), "Q24D has MARPA");
+    }
+
+    /// A Q24C paired by Wi-Fi to an e7 (#936): the radar sends its own
+    /// address beacon, and the e7, the Wi-Fi access point, relays its RayNet
+    /// view of the radar, which its Wi-Fi clients cannot use.
+    mod quantum_paired_by_wifi {
+        use super::*;
+
+        const LINK_ID: [u8; 4] = [0x30, 0x47, 0x84, 0xcb];
+        pub(super) const RADAR: Ipv4Addr = Ipv4Addr::new(192, 168, 48, 152);
+        pub(super) const MFD: Ipv4Addr = Ipv4Addr::new(192, 168, 48, 1);
+        pub(super) const NIC: Ipv4Addr = Ipv4Addr::new(192, 168, 48, 146);
+
+        pub(super) fn identity() -> [u8; 56] {
+            let mut beacon = [0u8; 56];
+            beacon[0] = 0x01;
+            beacon[4] = 0x66;
+            beacon[8..12].copy_from_slice(&LINK_ID);
+            beacon[20..32].copy_from_slice(b"QuantumRadar");
+            beacon
+        }
+
+        fn address(report: [u8; 6], command: [u8; 6]) -> [u8; 36] {
+            let mut beacon = [0u8; 36];
+            beacon[4..8].copy_from_slice(&LINK_ID);
+            beacon[8] = 0x28;
+            beacon[20..26].copy_from_slice(&report);
+            beacon[28..34].copy_from_slice(&command);
+            beacon
+        }
+
+        /// The radar's own: no report address, commands to 192.168.48.152:2575.
+        pub(super) fn direct() -> [u8; 36] {
+            address([0; 6], [0x98, 0x30, 0xa8, 0xc0, 0x0f, 0x0a])
+        }
+
+        /// The e7's: group 232.1.152.1:2574, commands to 10.25.10.148:2575.
+        pub(super) fn relayed() -> [u8; 36] {
+            address(
+                [0x01, 0x98, 0x01, 0xe8, 0x0e, 0x0a],
+                [0x94, 0x0a, 0x19, 0x0a, 0x0f, 0x0a],
+            )
+        }
+    }
+
+    #[test]
+    fn a_quantum_on_wifi_is_reached_by_its_own_beacon_not_the_mfds() {
+        use quantum_paired_by_wifi::*;
+        let mut locator = RaymarineLocator::new(Cli::parse_from(["mayara-server"]));
+        let radars = &SharedRadars::new();
+        locator.process_beacon_56_report(&identity(), &NIC).unwrap();
+
+        // The e7's arrives first, and waits for the radar's
+        let first = locator.process_beacon_36_report(&relayed(), &MFD, &NIC, radars);
+        assert!(first.unwrap().is_none());
+
+        let (info, _) = locator
+            .process_beacon_36_report(&direct(), &RADAR, &NIC, radars)
+            .unwrap()
+            .expect("the radar's own beacon locates it");
+        let radar = SocketAddrV4::new(RADAR, 2575);
+        assert_eq!(info.send_command_addr, radar);
+        assert_eq!(
+            info.report_addr, radar,
+            "reports stream unicast from the radar"
+        );
+
+        let relayed = locator.process_beacon_36_report(&relayed(), &MFD, &NIC, radars);
+        assert!(
+            relayed.unwrap().is_none(),
+            "the e7's is ignored from then on"
+        );
+    }
+
+    #[test]
+    fn a_relayed_quantum_beacon_is_used_when_the_radar_stays_silent() {
+        use super::RELAYED_BEACON_HOLD;
+        use quantum_paired_by_wifi::*;
+        use std::time::{Duration, Instant};
+        let mut locator = RaymarineLocator::new(Cli::parse_from(["mayara-server"]));
+        let link_id = u32::from_le_bytes([0x30, 0x47, 0x84, 0xcb]);
+        let command = Ipv4Addr::new(10, 25, 10, 148);
+        let start = Instant::now();
+
+        assert!(!locator.quantum_beacon_usable(link_id, &MFD, &command, start));
+        let almost = start + RELAYED_BEACON_HOLD - Duration::from_millis(1);
+        assert!(!locator.quantum_beacon_usable(link_id, &MFD, &command, almost));
+        let after = start + RELAYED_BEACON_HOLD;
+        assert!(locator.quantum_beacon_usable(link_id, &MFD, &command, after));
+
+        // Until the radar speaks for itself
+        assert!(locator.quantum_beacon_usable(link_id, &RADAR, &RADAR, after));
+        assert!(!locator.quantum_beacon_usable(link_id, &MFD, &command, after));
     }
 }
