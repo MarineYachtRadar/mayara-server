@@ -765,7 +765,7 @@ impl Controls {
         }
 
         // Only ARPA has a tracker whose inputs can be missing. The control
-        // has no value until the radar's first revolution tells it one.
+        // has no value until a revolution or the watchdog tells it one.
         if args.targets == TargetMode::Arpa {
             let (id, mut control) =
                 new_map(ControlId::TargetTracking, target_tracking_descriptions())

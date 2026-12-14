@@ -13,7 +13,7 @@ mod tracker;
 
 pub use availability::MissingInputs;
 pub(crate) use availability::{
-    FIRST_UNAVAILABLE, UNAVAILABLE_PREFIX, target_tracking_descriptions,
+    FIRST_UNAVAILABLE, UNAVAILABLE_PREFIX, has_true_heading, target_tracking_descriptions,
 };
 pub use blob::{BlobDetector, CompletedBlob, MAX_TARGET_SIZE_M, MIN_TARGET_SIZE_M};
 pub use manager::{

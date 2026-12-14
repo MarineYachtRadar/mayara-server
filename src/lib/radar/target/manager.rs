@@ -105,6 +105,14 @@ pub enum TrackerInput {
         /// targets.
         tracking_requested: bool,
     },
+    /// What a radar that is not sweeping lacks for tracking, rechecked while
+    /// no revolution does it. Unlike `Revolution` it leaves the revolution
+    /// clock alone: a radar in standby must not age its targets.
+    Inputs {
+        radar_key: String,
+        missing: MissingInputs,
+        tracking_requested: bool,
+    },
 }
 
 /// MARPA (Manual Radar Plotting Aid) request from user click
@@ -299,14 +307,29 @@ impl TrackerManager {
         self.emit_notification(&path, state, method, message);
     }
 
+    fn handle_input(&mut self, input: TrackerInput) {
+        match input {
+            TrackerInput::Blob(msg) => self.process_blob(msg),
+            TrackerInput::Revolution {
+                radar_key,
+                radar_position,
+                missing,
+                tracking_requested,
+            } => {
+                self.report_inputs(&radar_key, missing, tracking_requested);
+                self.process_revolution(&radar_key, radar_position);
+            }
+            TrackerInput::Inputs {
+                radar_key,
+                missing,
+                tracking_requested,
+            } => self.report_inputs(&radar_key, missing, tracking_requested),
+        }
+    }
+
     /// Report what `radar_key` lacks, but only while tracking is in use: a
     /// guard zone or Doppler auto-track asks for targets, or it holds one.
-    fn report_revolution_inputs(
-        &mut self,
-        radar_key: &str,
-        missing: MissingInputs,
-        tracking_requested: bool,
-    ) {
+    fn report_inputs(&mut self, radar_key: &str, missing: MissingInputs, tracking_requested: bool) {
         let in_use = tracking_requested || self.has_targets(radar_key);
         let missing = if in_use {
             missing
@@ -747,15 +770,7 @@ impl TrackerManager {
 
         loop {
             tokio::select! {
-                Some(input) = tracker_rx.recv() => {
-                    match input {
-                        TrackerInput::Blob(msg) => self.process_blob(msg),
-                        TrackerInput::Revolution { radar_key, radar_position, missing, tracking_requested } => {
-                            self.report_revolution_inputs(&radar_key, missing, tracking_requested);
-                            self.process_revolution(&radar_key, radar_position);
-                        }
-                    }
-                }
+                Some(input) = tracker_rx.recv() => self.handle_input(input),
                 Some(command) = self.command_rx.recv() => {
                     match command {
                         TrackerCommand::Marpa { request, response_tx } => {
@@ -2551,15 +2566,15 @@ mod tests {
     #[test]
     fn a_radar_used_only_for_its_picture_never_warns() {
         let (mut manager, rx) = make_test_manager_with_rx();
-        manager.report_revolution_inputs("nav1", without_heading(), false);
+        manager.report_inputs("nav1", without_heading(), false);
         assert!(notifications(&drain_sk_deltas(rx)).is_empty());
     }
 
     #[test]
     fn a_guard_zone_or_a_target_puts_tracking_in_use() {
         let (mut manager, rx) = make_test_manager_with_rx();
-        manager.report_revolution_inputs("nav1", without_heading(), true);
-        manager.report_revolution_inputs("nav1", without_heading(), false);
+        manager.report_inputs("nav1", without_heading(), true);
+        manager.report_inputs("nav1", without_heading(), false);
         manager.process_marpa(MarpaRequest {
             radar_key: "nav1".to_string(),
             position: GeoPosition::new(52.001, 4.001),
@@ -2567,7 +2582,7 @@ mod tests {
             time: 1000,
             size_meters: 30.0,
         });
-        manager.report_revolution_inputs("nav1", without_heading(), false);
+        manager.report_inputs("nav1", without_heading(), false);
         // Zone on: alarm; zone off: cleared; a target acquired: alarm again
         assert_eq!(
             notifications(&drain_sk_deltas(rx)),
@@ -2577,5 +2592,31 @@ mod tests {
                 (TRACKING.to_string(), "alarm".to_string())
             ]
         );
+    }
+
+    /// A radar in standby reports its inputs without a revolution: the
+    /// notification follows, and its targets do not age.
+    #[test]
+    fn inputs_report_without_counting_a_revolution() {
+        let (mut manager, rx) = make_test_manager_with_rx();
+        manager.handle_input(TrackerInput::Revolution {
+            radar_key: "nav1".to_string(),
+            radar_position: None,
+            missing: without_heading(),
+            tracking_requested: true,
+        });
+        manager.handle_input(TrackerInput::Inputs {
+            radar_key: "nav1".to_string(),
+            missing: MissingInputs::default(),
+            tracking_requested: true,
+        });
+        assert_eq!(
+            notifications(&drain_sk_deltas(rx)),
+            vec![
+                (TRACKING.to_string(), "alarm".to_string()),
+                (TRACKING.to_string(), "normal".to_string())
+            ]
+        );
+        assert_eq!(manager.per_radar_trackers["nav1"].revolution_count(), 1);
     }
 }

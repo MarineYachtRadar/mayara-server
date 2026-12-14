@@ -33,7 +33,15 @@ pub(crate) fn target_tracking_descriptions() -> HashMap<i32, String> {
         .collect()
 }
 
-/// The inputs target tracking needs that a radar's last revolution lacked.
+/// Whether a radar has a true heading for its echoes: navdata has one, or the
+/// radar's own spokes carried one the last time it swept. In standby there
+/// are no spokes to show the radar's own heading, which on many radars
+/// (Navico from NMEA 2000, for one) is the only heading there is.
+pub(crate) fn has_true_heading(navdata_heading: bool, last_sweep_had_bearing: bool) -> bool {
+    navdata_heading || last_sweep_had_bearing
+}
+
+/// The inputs target tracking needs that a radar lacks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MissingInputs {
     /// Own-ship position: without it no echo can be placed on the chart.
@@ -46,7 +54,7 @@ pub struct MissingInputs {
 }
 
 impl MissingInputs {
-    /// What a radar lacks, from what its revolution had. A shore-based radar
+    /// What a radar lacks, from what it has. A shore-based radar
     /// has no own ship to close on, so its lack of motion is no loss.
     pub fn of(has_position: bool, has_heading: bool, has_motion: bool, stationary: bool) -> Self {
         MissingInputs {
@@ -201,6 +209,32 @@ mod tests {
         assert!(value(true, true, false) < FIRST_UNAVAILABLE);
         assert!(value(false, true, true) >= FIRST_UNAVAILABLE);
         assert!(value(true, false, true) >= FIRST_UNAVAILABLE);
+    }
+
+    fn standby_tracking(navdata_heading: bool, last_sweep_had_bearing: bool) -> &'static str {
+        let has_heading = has_true_heading(navdata_heading, last_sweep_had_bearing);
+        let value = MissingInputs::of(true, has_heading, true, false).target_tracking();
+        TARGET_TRACKING_VALUES[value as usize]
+    }
+
+    #[test]
+    fn a_navdata_heading_is_a_true_heading() {
+        assert_eq!(standby_tracking(true, false), "Available");
+    }
+
+    /// A radar whose heading reaches it only with its spokes keeps it in
+    /// standby, where it sends none.
+    #[test]
+    fn the_last_sweep_bearing_is_a_true_heading() {
+        assert_eq!(standby_tracking(false, true), "Available");
+    }
+
+    #[test]
+    fn neither_leaves_no_true_heading() {
+        assert_eq!(
+            standby_tracking(false, false),
+            "Unavailable: no true heading"
+        );
     }
 
     #[test]
