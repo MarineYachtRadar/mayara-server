@@ -147,7 +147,8 @@ async function checkWebGPUSupport() {
   return false;
 }
 
-// Show WebGPU warning in the info section
+// Tell the user the display uses WebGL. That works well, so it is shown as
+// information, with how to get WebGPU folded away for whoever wants it.
 function showWebGPUWarning() {
   const warningDiv = document.getElementById("webgpu_warning");
   if (!warningDiv) return;
@@ -157,21 +158,19 @@ function showWebGPUWarning() {
   const isSecure = isSecureContext();
 
   warningDiv.style.display = "block";
+  warningDiv.className = "myr_rendering_info";
   warningDiv.innerHTML = "";
 
-  const title = div({ class: "myr_warning_title" }, "WebGPU Not Available");
-  van.add(warningDiv, title);
-
+  van.add(warningDiv, div({ class: "myr_info_title" }, "Radar display uses WebGL"));
   van.add(
     warningDiv,
     p(
-      { class: "myr_warning_subtitle" },
-      "The preferred rendering method (WebGPU) is not available. Opening the display will use the alternate method (WebGL)."
+      "WebGPU is not available in this browser, so the radar display uses WebGL, which works fine. WebGPU can lower CPU use on some devices."
     )
   );
 
   const content = div({ class: "myr_warning_content" });
-  van.add(warningDiv, content);
+  van.add(warningDiv, details(summary("How to enable WebGPU"), content));
 
   // Secure context warning (if not secure)
   if (!isSecure) {
@@ -183,9 +182,9 @@ function showWebGPUWarning() {
       content,
       div(
         { class: "myr_warning_item myr_warning_https" },
-        strong("Secure Context Required"),
+        strong("Use a secure address"),
         p(
-          'WebGPU requires a secure context. You are currently using HTTP on "',
+          'Browsers only offer WebGPU on HTTPS or localhost. This page is on HTTP at "',
           hostname,
           '".'
         ),
