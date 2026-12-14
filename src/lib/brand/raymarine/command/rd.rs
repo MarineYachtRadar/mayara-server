@@ -365,6 +365,62 @@ mod tests {
         );
     }
 
+    /// What OpenCPN's radar_pi sent the E120 Classic sharing an RD424 in
+    /// MarineYachtRadar/mayara-server#926, byte for byte. The ranges and gain
+    /// range are the ones that E120 advertised in its status and fixed
+    /// reports.
+    #[test]
+    fn frames_match_what_radar_pi_sends_an_e120_classic() {
+        const E120_RAW_RANGES: [i32; 11] = [
+            125, 250, 500, 750, 1500, 3000, 6000, 12000, 24000, 48000, 72000,
+        ];
+        let distances: Vec<i32> = E120_RAW_RANGES
+            .iter()
+            .map(|&raw| (raw as f64 * 1.852) as i32)
+            .collect();
+        let ranges = Ranges::new_by_distance(&distances);
+        let controls = rd_controls();
+        controls
+            .map_wire_range(&ControlId::Gain, 42., 222.)
+            .unwrap();
+        let frames = |cv: ControlValue, value: f64| {
+            control_frames(&ranges, &cv, value, &controls).expect("the RD has this command")
+        };
+
+        let transmit = ControlValue::new(ControlId::Power, json!(Power::Transmit as i32));
+        assert_eq!(
+            frames(transmit, Power::Transmit as i32 as f64),
+            [vec![0x01, 0x80, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00]]
+        );
+        let standby = ControlValue::new(ControlId::Power, json!(Power::Standby as i32));
+        assert_eq!(
+            frames(standby, Power::Standby as i32 as f64),
+            [vec![0x01, 0x80, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]]
+        );
+
+        let three_quarter_nm = ControlValue::new(ControlId::Range, json!(1389));
+        assert_eq!(
+            frames(three_quarter_nm, 1389.),
+            [vec![
+                0x01, 0x81, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+            ]]
+        );
+
+        assert_eq!(
+            frames(with_auto(ControlId::Gain, false), 85.),
+            [
+                vec![
+                    0x01, 0x83, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                ],
+                vec![
+                    0x01, 0x83, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc3, 0x00, 0x00, 0x00,
+                ],
+            ]
+        );
+    }
+
     /// The level is the list index, not scaled onto 0..255: level 1 used to
     /// go out as 3, and levels above that as values the radar rejects.
     #[test]
