@@ -233,3 +233,20 @@ pub fn assert_heading_present(info: &RadarInfo, spokes: &[Spoke]) {
         info.key()
     );
 }
+
+/// The values a client may pick for a list control, as the API offers them:
+/// its valid values when it has them, else every value from min to max.
+pub fn valid_values(info: &RadarInfo, id: &mayara::radar::settings::ControlId) -> Vec<i64> {
+    let control = info
+        .controls
+        .get(id)
+        .unwrap_or_else(|| panic!("{}: no {} control", info.key(), id));
+    let json = serde_json::to_value(&control).unwrap();
+    match json["validValues"].as_array() {
+        Some(values) => values.iter().map(|v| v.as_i64().unwrap()).collect(),
+        None => {
+            let bound = |name: &str| json[name].as_f64().unwrap() as i64;
+            (bound("minValue")..=bound("maxValue")).collect()
+        }
+    }
+}
