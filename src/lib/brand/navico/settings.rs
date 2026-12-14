@@ -14,6 +14,10 @@ use crate::{
     stream::SignalKDelta,
 };
 
+/// Sea State on a model with [`Model::has_sea_auto_modes`]: the automatic sea
+/// clutter setting, in the order of the radar's sea auto field.
+const SEA_AUTO_MODES: &[&str] = &["Harbor", "Offshore"];
+
 pub(crate) fn new(
     radar_id: String,
     sk_client_tx: tokio::sync::broadcast::Sender<SignalKDelta>,
@@ -173,6 +177,9 @@ pub(crate) fn update_when_model_known(
             new_auto(ControlId::Sea, 0., 100., HAS_AUTO_NOT_ADJUSTABLE)
                 .wire_scale_factor(2.55, false),
         );
+        if model.has_sea_auto_modes() {
+            controls.add(new_list(ControlId::SeaState, SEA_AUTO_MODES));
+        }
     }
 
     controls.add(new_list(
@@ -393,5 +400,35 @@ mod tests {
             assert!(announced.contains_key("targetBoost"), "{model}");
             assert_announced_as_they_stand(&controls, &announced);
         }
+    }
+
+    fn sea_states(model: Model) -> Option<Vec<String>> {
+        let controls = controls_for(model, None);
+        let descriptions = controls
+            .get(&ControlId::SeaState)?
+            .item()
+            .descriptions
+            .clone()?;
+        let mut states: Vec<_> = descriptions.into_iter().collect();
+        states.sort();
+        Some(states.into_iter().map(|(_, name)| name).collect())
+    }
+
+    /// Only a 4G is known to choose between Harbor and Offshore auto sea
+    /// clutter; a HALO keeps its own Sea State.
+    #[test]
+    fn sea_state_picks_the_automatic_sea_setting_on_a_4g_only() {
+        assert_eq!(
+            sea_states(Model::Gen4).unwrap(),
+            ["Harbor", "Offshore"],
+            "4G"
+        );
+        assert_eq!(sea_states(Model::BR24), None, "BR24");
+        assert_eq!(sea_states(Model::Gen3), None, "3G");
+        assert_eq!(
+            sea_states(Model::Halo24).unwrap(),
+            ["Calm", "Moderate", "Rough"],
+            "HALO24"
+        );
     }
 }

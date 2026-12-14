@@ -124,6 +124,13 @@ impl Model {
     pub(crate) fn has_doppler(&self) -> bool {
         self.is_halo() && *self != Model::Halo20
     }
+
+    /// Whether automatic sea clutter has a Harbor and an Offshore setting,
+    /// chosen through Sea State. Seen only on a 4G (#950); a HALO adjusts its
+    /// auto by an offset instead and has a Sea State of its own.
+    pub(crate) fn has_sea_auto_modes(&self) -> bool {
+        *self == Model::Gen4
+    }
 }
 
 #[derive(PartialEq, FromPrimitive, ToPrimitive, VariantNames)]

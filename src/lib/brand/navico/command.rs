@@ -16,7 +16,8 @@ use super::protocol::{
     CMD_SEA_STATE, CMD_TARGET_BOOST, CMD_TARGET_EXPANSION, CMD_TARGET_SEPARATION, CMD_TRANSMIT,
     CMD_USE_MODE, COMMAND_STAY_ON_A, GAIN_VARIANT_GAIN, GAIN_VARIANT_RAIN, GAIN_VARIANT_SEA,
     GAIN_VARIANT_SIDELOBE, INSTALL_TAG_ANTENNA_HEIGHT, INSTALL_TAG_ANTENNA_OFFSET,
-    REQUEST_STATE_BATCH, REQUEST_STATE_PROPERTIES, control_opcode,
+    REQUEST_STATE_BATCH, REQUEST_STATE_PROPERTIES, SEA_AUTO_HARBOR, SEA_AUTO_MANUAL,
+    control_opcode,
 };
 
 // Last byte of the HALO sea clutter command: which of the three things the
@@ -205,6 +206,20 @@ impl Command {
 
     fn mod_deci_degrees(a: i32) -> i32 {
         (a + 7200) % 3600
+    }
+
+    /// The BR24/3G/4G sea clutter command. On auto it carries the automatic
+    /// setting Sea State picks, where the model has a choice; Harbor otherwise.
+    fn sea_command(auto: bool, sea_state: Option<f64>, value: f64) -> ControlCommand {
+        let auto = if auto {
+            SEA_AUTO_HARBOR + sea_state.unwrap_or(0.) as u8
+        } else {
+            SEA_AUTO_MANUAL
+        };
+        ControlCommand::GainStyle(GainCommand::Sea {
+            auto: auto as u32,
+            value: Self::scale_100_to_byte(value) as u32,
+        })
     }
 
     /// The frames a HALO needs for one Sea request.
@@ -429,11 +444,12 @@ impl CommandSender for Command {
                     }
                     cmd = last.to_bytes()?;
                 } else {
-                    cmd = ControlCommand::GainStyle(GainCommand::Sea {
-                        auto: auto as u32,
-                        value: Self::scale_100_to_byte(value) as u32,
-                    })
-                    .to_bytes()?;
+                    let sea_state = if self.model.has_sea_auto_modes() {
+                        controls.get(&ControlId::SeaState).and_then(|c| c.as_f64())
+                    } else {
+                        None
+                    };
+                    cmd = Self::sea_command(auto != 0, sea_state, value).to_bytes()?;
                 }
             }
             ControlId::Rain => {
@@ -464,7 +480,17 @@ impl CommandSender for Command {
                 cmd = ControlCommand::TargetBoost { level: value as u8 }.to_bytes()?;
             }
             ControlId::SeaState => {
-                cmd = ControlCommand::SeaState { level: value as u8 }.to_bytes()?;
+                cmd = if self.model.is_halo() {
+                    ControlCommand::SeaState { level: value as u8 }.to_bytes()?
+                } else {
+                    // The automatic setting rides in the sea command, so
+                    // choosing one also turns Sea's Auto on.
+                    let sea = controls
+                        .get(&ControlId::Sea)
+                        .and_then(|c| c.as_f64())
+                        .unwrap_or(0.);
+                    Self::sea_command(true, Some(value), sea).to_bytes()?
+                };
             }
             ControlId::NoTransmitSector1
             | ControlId::NoTransmitSector2
@@ -788,6 +814,44 @@ mod tests {
         assert_eq!(
             encoded(&Command::power_frames(Some(Power::Transmit), false)),
             vec![POWER_ON.to_vec(), STANDBY.to_vec()]
+        );
+    }
+
+    /// What a B&G Zeus3 was captured sending a 4G for each sea clutter
+    /// setting (#950), the radar reporting 2 and 1 in its sea auto byte after.
+    #[test]
+    fn sea_command_matches_zeus3_captures() {
+        let bytes = |auto, sea_state, value| {
+            Command::sea_command(auto, sea_state, value)
+                .to_bytes()
+                .unwrap()
+        };
+        const LEVEL_70: f64 = 70.; // 0xb3 on the wire
+
+        assert_eq!(
+            bytes(true, Some(1.), LEVEL_70),
+            [0x06, 0xc1, 0x02, 0, 0, 0, 0x02, 0, 0, 0, 0xb3],
+            "offshore"
+        );
+        assert_eq!(
+            bytes(true, Some(0.), LEVEL_70),
+            [0x06, 0xc1, 0x02, 0, 0, 0, 0x01, 0, 0, 0, 0xb3],
+            "harbor"
+        );
+        assert_eq!(
+            bytes(false, Some(1.), LEVEL_70),
+            [0x06, 0xc1, 0x02, 0, 0, 0, 0x00, 0, 0, 0, 0xb3],
+            "manual keeps its level and ignores the automatic setting"
+        );
+    }
+
+    /// A model without a choice of automatic settings goes to Harbor, the
+    /// one auto it has.
+    #[test]
+    fn sea_command_without_sea_state_is_harbor() {
+        assert_eq!(
+            Command::sea_command(true, None, 0.).to_bytes().unwrap(),
+            [0x06, 0xc1, 0x02, 0, 0, 0, 0x01, 0, 0, 0, 0x00]
         );
     }
 
