@@ -4,12 +4,14 @@
 //! that are sent to the GUI via Signal K, as well as blob detection for
 //! identifying potential targets, and target tracking with IMM filtering.
 
+mod availability;
 mod blob;
 mod kalman;
 mod manager;
 mod motion;
 mod tracker;
 
+pub use availability::MissingInputs;
 pub use blob::{BlobDetector, CompletedBlob, MAX_TARGET_SIZE_M, MIN_TARGET_SIZE_M};
 pub use manager::{
     BlobMessage, MarpaRequest, SpokeContext, TrackerCommand, TrackerInput, TrackerManager,

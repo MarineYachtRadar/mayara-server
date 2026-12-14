@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use chrono::{DateTime, Utc};
 use tokio::sync::{broadcast, mpsc};
 
+use super::availability::MissingInputs;
 use super::blob::CompletedBlob;
 use super::tracker::{
     CandidateSource, ProcessResult, TargetCandidate, TargetStatus, TargetTracker,
@@ -98,6 +99,8 @@ pub enum TrackerInput {
     Revolution {
         radar_key: String,
         radar_position: Option<GeoPosition>,
+        /// What the revolution lacked for tracking.
+        missing: MissingInputs,
     },
 }
 
@@ -165,6 +168,8 @@ pub struct TrackerManager {
     /// deleted. That mirrors the GUI's audible alert, which is likewise
     /// driven by acquisition.
     guard_zone_alarm: HashMap<String, [bool; GUARD_ZONE_COUNT as usize]>,
+    /// What each radar's last revolution lacked for tracking.
+    missing_inputs: HashMap<String, MissingInputs>,
 }
 
 impl TrackerManager {
@@ -189,6 +194,7 @@ impl TrackerManager {
             command_rx,
             merged_clock: None,
             guard_zone_alarm: HashMap::new(),
+            missing_inputs: HashMap::new(),
         };
 
         (manager, command_tx)
@@ -287,15 +293,47 @@ impl TrackerManager {
             NotificationState::Normal => Vec::new(),
             _ => vec![NotificationMethod::Visual, NotificationMethod::Sound],
         };
+        self.emit_notification(&path, state, method, message);
+    }
+
+    /// Tell the user whether `radar_key` can track targets, and if not, what
+    /// it lacks. Sent every revolution while something is missing, so a
+    /// client that connects or switches radar later learns of it too; the
+    /// all-clear is sent once, when the inputs come back.
+    fn report_missing_inputs(&mut self, radar_key: &str, missing: MissingInputs) {
+        let previous = self
+            .missing_inputs
+            .insert(radar_key.to_string(), missing)
+            .unwrap_or_default();
+        let path = format!("notifications.radar.{}.targetTracking", radar_key);
+        if let Some((state, method, message)) = missing.notification(radar_key) {
+            self.emit_notification(&path, state, method, message);
+        } else if !previous.is_empty() {
+            self.emit_notification(
+                &path,
+                NotificationState::Normal,
+                Vec::new(),
+                format!("Radar {}: target tracking available", radar_key),
+            );
+        }
+    }
+
+    fn emit_notification(
+        &self,
+        path: &str,
+        state: NotificationState,
+        method: Vec<NotificationMethod>,
+        message: String,
+    ) {
         let value = NotificationValue {
             state,
             method,
             message,
         };
         let mut delta = SignalKDelta::new();
-        delta.add_notification_update(&path, value, "mayara");
+        delta.add_notification_update(path, value, "mayara");
         if let Err(e) = self.sk_client_tx.send(delta) {
-            log::trace!("Failed to broadcast guard-zone notification: {}", e);
+            log::trace!("Failed to broadcast notification {}: {}", path, e);
         }
     }
 
@@ -679,7 +717,8 @@ impl TrackerManager {
                 Some(input) = tracker_rx.recv() => {
                     match input {
                         TrackerInput::Blob(msg) => self.process_blob(msg),
-                        TrackerInput::Revolution { radar_key, radar_position } => {
+                        TrackerInput::Revolution { radar_key, radar_position, missing } => {
+                            self.report_missing_inputs(&radar_key, missing);
                             self.process_revolution(&radar_key, radar_position);
                         }
                     }
@@ -2419,6 +2458,60 @@ mod tests {
              the Kalman state must filter the noise spike",
             raw.cpa,
             smoothed.cpa
+        );
+    }
+
+    const TRACKING: &str = "notifications.radar.nav1.targetTracking";
+
+    fn without_heading() -> MissingInputs {
+        MissingInputs::of(true, false, true, false)
+    }
+
+    #[test]
+    fn missing_heading_raises_an_alarm_every_revolution() {
+        let (mut manager, rx) = make_test_manager_with_rx();
+        manager.report_missing_inputs("nav1", without_heading());
+        manager.report_missing_inputs("nav1", without_heading());
+        // Repeated, so a client that subscribes later still learns of it.
+        assert_eq!(
+            notifications(&drain_sk_deltas(rx)),
+            vec![
+                (TRACKING.to_string(), "alarm".to_string()),
+                (TRACKING.to_string(), "alarm".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn returning_inputs_clear_the_alarm_once() {
+        let (mut manager, rx) = make_test_manager_with_rx();
+        manager.report_missing_inputs("nav1", without_heading());
+        manager.report_missing_inputs("nav1", MissingInputs::default());
+        manager.report_missing_inputs("nav1", MissingInputs::default());
+        assert_eq!(
+            notifications(&drain_sk_deltas(rx)),
+            vec![
+                (TRACKING.to_string(), "alarm".to_string()),
+                (TRACKING.to_string(), "normal".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_radar_with_every_input_stays_quiet() {
+        let (mut manager, rx) = make_test_manager_with_rx();
+        manager.report_missing_inputs("nav1", MissingInputs::default());
+        assert!(notifications(&drain_sk_deltas(rx)).is_empty());
+    }
+
+    #[test]
+    fn each_radar_reports_its_own_inputs() {
+        let (mut manager, rx) = make_test_manager_with_rx_mode(true);
+        manager.report_missing_inputs("nav1", without_heading());
+        manager.report_missing_inputs("nav2", MissingInputs::default());
+        assert_eq!(
+            notifications(&drain_sk_deltas(rx)),
+            vec![(TRACKING.to_string(), "alarm".to_string())]
         );
     }
 }

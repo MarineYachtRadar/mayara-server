@@ -41,7 +41,9 @@ use crate::radar::settings::{
     ControlDestination, ControlError, ControlId, ControlUpdate, ControlValue, SharedControls,
 };
 use crate::radar::spoke::{GenericSpoke, to_protobuf_spoke};
-use crate::radar::target::{BlobDetector, BlobMessage, SpokeContext, TrackerCommand, TrackerInput};
+use crate::radar::target::{
+    BlobDetector, BlobMessage, MissingInputs, SpokeContext, TrackerCommand, TrackerInput,
+};
 use crate::radar::trail::TrailBuffer;
 use crate::stream::SignalKDelta;
 use crate::{Brand, Cli, TargetMode};
@@ -1998,6 +2000,9 @@ pub(crate) struct CommonRadar {
     prev_angle: SpokeBearing,
     spoke_count: u32,
     max_spoke_length: u32,
+    /// Whether the last spoke had a true bearing, which the tracker needs to
+    /// place its echoes.
+    last_spoke_had_bearing: bool,
 
     /// Minimum spoke count before `send_spoke_message` actually broadcasts
     /// the accumulated batch. `0` disables batching (the default) so brands
@@ -2087,6 +2092,7 @@ impl CommonRadar {
             prev_angle: 0,
             spoke_count: 0,
             max_spoke_length: 0,
+            last_spoke_had_bearing: false,
             spoke_batch_threshold: 0,
             batch_range: None,
             exclusion_zones,
@@ -2483,12 +2489,21 @@ impl CommonRadar {
                 && let Some(ref arpa_tx) = self.arpa_tx
             {
                 let (lat, lon) = spoke::own_ship_position();
+                let radar_position = match (lat, lon) {
+                    (Some(lat), Some(lon)) => Some(GeoPosition::new(lat, lon)),
+                    _ => None,
+                };
+                let has_motion =
+                    crate::navdata::get_sog().is_some() && crate::navdata::get_cog().is_some();
                 let tick = TrackerInput::Revolution {
                     radar_key: self.key.clone(),
-                    radar_position: match (lat, lon) {
-                        (Some(lat), Some(lon)) => Some(GeoPosition::new(lat, lon)),
-                        _ => None,
-                    },
+                    radar_position,
+                    missing: MissingInputs::of(
+                        radar_position.is_some(),
+                        self.last_spoke_had_bearing,
+                        has_motion,
+                        self.info.stationary,
+                    ),
                 };
                 // A dropped blob costs one echo; a dropped tick slows the
                 // clock itself, so say so rather than losing it silently.
@@ -2555,6 +2570,7 @@ impl CommonRadar {
             );
             self.spoke_count += 1;
             self.max_spoke_length = max(self.max_spoke_length, spoke.data.len() as u32);
+            self.last_spoke_had_bearing = spoke.bearing.is_some();
 
             // Feed spoke to blob detector for target tracking
             if let Some(ref mut detector) = self.blob_detector {
