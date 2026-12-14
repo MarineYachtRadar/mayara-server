@@ -127,6 +127,21 @@ fn main() {
         1500,
     );
 
+    // Garmin GMR 18 HD behind a GPSMAP 4008: CDM heartbeat (239.254.2.2:50050)
+    // + reports and spokes, which an HD sends on one group (239.254.2.0:50100).
+    // Capture from MarineYachtRadar/mayara-server#929, the radar that sends a
+    // V1 heartbeat without a unique id. The window ends after the first of its
+    // two short bursts of spokes.
+    generate_fixture(
+        &base.join("garmin/gmr18hd/gmr18hd.pcap.gz"),
+        &fixture_dir.join("garmin-gmr18hd.pcap.gz"),
+        &|p| {
+            let port = p.dst_addr.port();
+            port == 50050 || port == 50100
+        },
+        GMR18HD_PACKETS,
+    );
+
     // Furuno: beacons (172.31.255.255:10010) + multicast data (239.255.0.2:10024) +
     // status reports (172.31.255.255:10034)
     generate_fixture(
@@ -237,6 +252,9 @@ const KODEN_RADAR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 168, 0, 1
 /// The radar's 115 s warm-up and status replies take under 100 packets; the
 /// rest is a little over one revolution of 1024 image frames.
 const KODEN_PACKETS: usize = 1300;
+
+/// The GMR 18 HD capture's first burst of spokes ends 375 packets in.
+const GMR18HD_PACKETS: usize = 380;
 
 fn generate_fixture(
     src: &Path,

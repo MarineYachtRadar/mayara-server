@@ -370,9 +370,14 @@ impl GarminLocator {
         // product_id changes: registration may happen on the very first
         // one, and a radar keyed before its identity is known could never
         // be re-keyed.
-        let identity_is_new = hb
-            .unique_id
-            .is_some_and(|id| state.unique_ids.insert(*from.ip(), id).is_none());
+        // A V1 heartbeat has no identifier, so the address is all there is:
+        // the radar firmware keys V1 sources by address too.
+        let identity = match hb.version {
+            discovery::CDM_VERSION_V1 => Some(u32::from(*from.ip())),
+            _ => hb.unique_id,
+        };
+        let identity_is_new =
+            identity.is_some_and(|id| state.unique_ids.insert(*from.ip(), id).is_none());
 
         if already != Some(hb.product_id) {
             log::info!(
@@ -849,6 +854,32 @@ mod tests {
 
         assert!(!locator.handle_cdm_heartbeat(&cdm_heartbeat::build(0), &own));
         assert!(locator.state.lock().unwrap().product_ids.is_empty());
+    }
+
+    /// A GMR HD sends a V1 heartbeat, which carries no unique id; it must
+    /// still identify the radar, or the radar never registers (#929).
+    #[test]
+    fn a_v1_heartbeat_identifies_the_radar_by_address() {
+        let args = Cli::parse_from(["mayara-server"]);
+        let locator = GarminLocator::new(args);
+        let from = SocketAddrV4::new(*RADAR.ip(), CDM_HEARTBEAT_PORT);
+        let heartbeat = [
+            0x8e, 0x03, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, // GMN header, 16-byte body
+            0x01, 0x02, 0x63, 0x02, 0x00, 0x00, 0x02, 0x01, //
+            0x01, 0xe6, 0x83, 0x00, 0x01, 0x00, 0x02, 0x00,
+        ];
+
+        assert!(locator.handle_cdm_heartbeat(&heartbeat, &from));
+        assert!(
+            !locator.handle_cdm_heartbeat(&heartbeat, &from),
+            "only the first heartbeat is new"
+        );
+        let state = locator.state.lock().unwrap();
+        assert_eq!(
+            state.unique_ids.get(RADAR.ip()),
+            Some(&u32::from(*RADAR.ip()))
+        );
+        assert_eq!(state.product_ids.get(RADAR.ip()), Some(&0x0263));
     }
 
     #[test]

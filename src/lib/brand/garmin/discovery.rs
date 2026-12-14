@@ -15,6 +15,12 @@
 //! See `research/garmin/discovery-handshake.md` for the wire format
 //! Garmin calls this the "V2 heartbeat" internally.
 //!
+//! Older devices — the original GMR HD and the GPSMAP 4000 series it
+//! connects to — send a V1 heartbeat instead: the same layout up to the
+//! end of the service array, with `version_marker` 1 and nothing after
+//! the services, so no `unique_id`. The radar firmware keys a V1 source
+//! by its address for that reason.
+//!
 //! ## Wire format
 //!
 //! ```text
@@ -87,10 +93,16 @@ struct CdmHeartbeatWithId {
     unique_id: u32,
 }
 
+/// `version_marker` of a heartbeat that carries no `unique_id`.
+pub(crate) const CDM_VERSION_V1: u8 = 1;
+
+/// `version_marker` of a heartbeat with a `unique_id` past its services.
+pub(crate) const CDM_VERSION_V2: u8 = 2;
+
 /// Decoded fields from a `0x038e` CDM heartbeat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CdmHeartbeat {
-    /// `version_marker` byte. Should always be `2` for V2 heartbeats.
+    /// `version_marker` byte: [`CDM_VERSION_V1`] or [`CDM_VERSION_V2`].
     pub version: u8,
     /// 16-bit product identifier. Maps to a model via [`product_name`].
     pub product_id: u16,
@@ -104,8 +116,8 @@ pub(crate) struct CdmHeartbeat {
     pub syc_group_id: u8,
     /// Per-device identifier, the word following the service id array.
     /// Stable across power cycles and independent of the address, so it
-    /// is what distinguishes one Garmin radar from another. `None` if
-    /// the body is truncated before it.
+    /// is what distinguishes one Garmin radar from another. `None` for a
+    /// V1 heartbeat, which has none, or if the body is truncated before it.
     pub unique_id: Option<u32>,
 }
 
@@ -115,18 +127,18 @@ pub(crate) struct CdmHeartbeat {
 pub(crate) fn parse(payload: &[u8]) -> Option<CdmHeartbeat> {
     let CdmHeartbeatServices { prefix, .. } = decode_head(payload).ok()?;
 
-    // Garmin only emits version 2 heartbeats. We accept it
-    // strictly so a stray packet with the same multicast address but
-    // a different format doesn't poison our state.
-    if prefix.version != 2 {
-        return None;
-    }
-
-    // A body that stops right after its services still says who the device
-    // is, so the identifier is read separately and may be missing.
-    let unique_id = decode_head::<CdmHeartbeatWithId>(payload)
-        .ok()
-        .map(|body| body.unique_id);
+    // Only the two known versions are accepted, so a stray packet with the
+    // same multicast address but a different format doesn't poison our
+    // state.
+    let unique_id = match prefix.version {
+        CDM_VERSION_V1 => None,
+        // A body that stops right after its services still says who the
+        // device is, so the identifier is read separately and may be missing.
+        CDM_VERSION_V2 => decode_head::<CdmHeartbeatWithId>(payload)
+            .ok()
+            .map(|body| body.unique_id),
+        _ => return None,
+    };
 
     Some(CdmHeartbeat {
         version: prefix.version,
@@ -237,7 +249,7 @@ pub(crate) fn product_name(product_id: u16) -> Option<&'static str> {
         0x0195 => "GMR 24 HD",
         0x01fd => "GMR 18 HD",
         0x021d => "GMR (legacy)",
-        0x0263 => "GMR (legacy)",
+        0x0263 => "GMR 18 HD",
         0x06d0 => "GMR xHD",
         _ => return None,
     })
@@ -402,6 +414,30 @@ pub(super) mod tests {
         assert_eq!(product_name(hb.product_id), Some("GMR xHD"));
     }
 
+    /// CDM heartbeat body from a GMR 18 HD (firmware 3.60) behind a
+    /// GPSMAP 4008, MarineYachtRadar/mayara-server#929. A V1 heartbeat:
+    /// it ends with its single service.
+    const HD_BODY: [u8; 16] = [
+        0x01, 0x02, // version=1, unknown
+        0x63, 0x02, // product_id = 0x0263
+        0x00, // simulator_mode = 0
+        0x00, // product_subtype = 0
+        0x02, // syc_group_id = 2
+        0x01, // constant
+        0x01, 0xe6, 0x83, 0x00, // service_count, then three unknown bytes
+        0x01, 0x00, 0x02, 0x00, // service id
+    ];
+
+    #[test]
+    fn parse_captured_hd_v1_heartbeat() {
+        let hb = parse(&HD_BODY).expect("V1 heartbeat");
+        assert_eq!(hb.version, CDM_VERSION_V1);
+        assert_eq!(hb.product_id, 0x0263);
+        assert_eq!(hb.syc_group_id, 2);
+        assert_eq!(hb.unique_id, None, "a V1 heartbeat has no unique id");
+        assert_eq!(product_name(hb.product_id), Some("GMR 18 HD"));
+    }
+
     #[test]
     fn parse_returns_none_on_short_body() {
         assert!(parse(&[]).is_none());
@@ -411,7 +447,9 @@ pub(super) mod tests {
     #[test]
     fn parse_rejects_wrong_version() {
         let mut body = SAMPLE_BODY;
-        body[CDM_OFFSET_VERSION_MARKER] = 1;
+        body[CDM_OFFSET_VERSION_MARKER] = 0;
+        assert!(parse(&body).is_none());
+        body[CDM_OFFSET_VERSION_MARKER] = 3;
         assert!(parse(&body).is_none());
     }
 
