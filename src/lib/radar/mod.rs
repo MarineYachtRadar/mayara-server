@@ -2113,6 +2113,19 @@ impl CommonRadar {
                 .any(|id| controls.guard_zone(id).is_some_and(|zone| zone.enabled))
     }
 
+    /// Publish whether tracking has what it needs. Clients hear of a change
+    /// only: an unchanged value is not sent again.
+    fn set_target_tracking(&self, missing: MissingInputs) {
+        let value = missing.target_tracking().into();
+        if let Err(e) = self
+            .info
+            .controls
+            .set_value(&ControlId::TargetTracking, value)
+        {
+            log::warn!("{}: cannot set target tracking: {}", self.key, e);
+        }
+    }
+
     pub(crate) fn update(&mut self) {
         if let Some(ref mut detector) = self.blob_detector {
             let legend = &self.info.legend;
@@ -2505,15 +2518,19 @@ impl CommonRadar {
                 };
                 let has_motion =
                     crate::navdata::get_sog().is_some() && crate::navdata::get_cog().is_some();
+                let missing = MissingInputs::of(
+                    radar_position.is_some(),
+                    self.last_spoke_had_bearing,
+                    has_motion,
+                    self.info.stationary,
+                );
+                // Always, not only while tracking is in use: a client greys
+                // out what needs tracking before anyone tries it.
+                self.set_target_tracking(missing);
                 let tick = TrackerInput::Revolution {
                     radar_key: self.key.clone(),
                     radar_position,
-                    missing: MissingInputs::of(
-                        radar_position.is_some(),
-                        self.last_spoke_had_bearing,
-                        has_motion,
-                        self.info.stationary,
-                    ),
+                    missing,
                     tracking_requested: self.tracking_requested(),
                 };
                 // A dropped blob costs one echo; a dropped tick slows the
@@ -3572,6 +3589,43 @@ mod tests {
 
         assert!(!a.stand_down() && !b.stand_down());
         assert_eq!(b.unwatched_for_at(later), Duration::ZERO);
+    }
+
+    /// The control is set from the same inputs as the tick the tracker
+    /// gets, each revolution, whether or not anything asks for tracking.
+    #[test]
+    fn a_revolution_sets_target_tracking() {
+        let radars = SharedRadars::new();
+        let info = test_helpers::radar_info(&radars, "TRACK", None);
+        assert!(info.controls.get(&ControlId::TargetTracking).is_some());
+        let control_update_rx = info.controls.control_update_subscribe();
+        let controls = info.controls.clone();
+        let (arpa_tx, mut arpa_rx) = mpsc::channel(4);
+        let args = <Cli as clap::Parser>::parse_from(["mayara-server"]);
+        let mut common = CommonRadar::new(
+            &args,
+            info.key(),
+            info,
+            radars,
+            control_update_rx,
+            false,
+            Some(arpa_tx),
+        );
+        let target_tracking = || {
+            controls
+                .get(&ControlId::TargetTracking)
+                .and_then(|c| c.value)
+        };
+
+        common.add_spoke(1000, 0, None, vec![0; 16]);
+        common.add_spoke(1000, 100, None, vec![0; 16]);
+        assert_eq!(target_tracking(), None, "no value before a revolution");
+
+        common.add_spoke(1000, 0, None, vec![0; 16]);
+        let Ok(TrackerInput::Revolution { missing, .. }) = arpa_rx.try_recv() else {
+            panic!("the revolution reached the tracker");
+        };
+        assert_eq!(target_tracking(), Some(missing.target_tracking() as f64));
     }
 
     mod test_helpers {

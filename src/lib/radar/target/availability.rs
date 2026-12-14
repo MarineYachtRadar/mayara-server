@@ -1,7 +1,37 @@
 //! Whether a radar has the inputs target tracking needs, and what to tell the
 //! user when it does not.
 
+use std::collections::HashMap;
+
 use crate::stream::{NotificationMethod, NotificationState};
+
+/// The `targetTracking` control's values, by index. Every value from
+/// [`FIRST_UNAVAILABLE`] on means tracking cannot work at all.
+pub(crate) const TARGET_TRACKING_VALUES: [&str; 5] = [
+    "Available",
+    "CPA/TCPA unavailable: no speed and course over ground",
+    "Unavailable: no GPS position",
+    "Unavailable: no true heading",
+    "Unavailable: no GPS position or true heading",
+];
+const AVAILABLE: i32 = 0;
+const NO_MOTION: i32 = 1;
+const NO_POSITION: i32 = 2;
+const NO_HEADING: i32 = 3;
+const NO_POSITION_OR_HEADING: i32 = 4;
+pub(crate) const FIRST_UNAVAILABLE: i32 = NO_POSITION;
+/// What every value from [`FIRST_UNAVAILABLE`] on starts with; the rest is
+/// the reason.
+pub(crate) const UNAVAILABLE_PREFIX: &str = "Unavailable: ";
+
+/// The `targetTracking` control's descriptions, as `new_map` takes them.
+pub(crate) fn target_tracking_descriptions() -> HashMap<i32, String> {
+    TARGET_TRACKING_VALUES
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (i as i32, name.to_string()))
+        .collect()
+}
 
 /// The inputs target tracking needs that a radar's last revolution lacked.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,6 +58,17 @@ impl MissingInputs {
 
     pub fn is_empty(&self) -> bool {
         *self == MissingInputs::default()
+    }
+
+    /// The `targetTracking` control value for a radar lacking these inputs.
+    pub fn target_tracking(&self) -> i32 {
+        match (self.position, self.heading) {
+            (true, true) => NO_POSITION_OR_HEADING,
+            (true, false) => NO_POSITION,
+            (false, true) => NO_HEADING,
+            (false, false) if self.motion => NO_MOTION,
+            (false, false) => AVAILABLE,
+        }
     }
 
     /// The notification for a radar lacking these inputs, or `None` when it
@@ -122,5 +163,53 @@ mod tests {
     #[test]
     fn a_shore_radar_needs_no_motion() {
         assert!(MissingInputs::of(true, true, false, true).is_empty());
+    }
+
+    fn tracking(has_position: bool, has_heading: bool, has_motion: bool) -> &'static str {
+        let value =
+            MissingInputs::of(has_position, has_heading, has_motion, false).target_tracking();
+        TARGET_TRACKING_VALUES[value as usize]
+    }
+
+    #[test]
+    fn target_tracking_names_what_is_missing() {
+        assert_eq!(tracking(true, true, true), "Available");
+        assert_eq!(
+            tracking(true, true, false),
+            "CPA/TCPA unavailable: no speed and course over ground"
+        );
+        assert_eq!(tracking(false, true, true), "Unavailable: no GPS position");
+        assert_eq!(tracking(true, false, true), "Unavailable: no true heading");
+        assert_eq!(
+            tracking(false, false, true),
+            "Unavailable: no GPS position or true heading"
+        );
+    }
+
+    /// Without position or heading nothing is tracked, so the lack of
+    /// motion on top of it changes nothing worth saying.
+    #[test]
+    fn missing_motion_does_not_hide_a_worse_lack() {
+        assert_eq!(tracking(false, true, false), "Unavailable: no GPS position");
+        assert_eq!(tracking(true, false, false), "Unavailable: no true heading");
+    }
+
+    #[test]
+    fn only_missing_position_or_heading_makes_tracking_unavailable() {
+        let value = |p, h, m| MissingInputs::of(p, h, m, false).target_tracking();
+        assert!(value(true, true, true) < FIRST_UNAVAILABLE);
+        assert!(value(true, true, false) < FIRST_UNAVAILABLE);
+        assert!(value(false, true, true) >= FIRST_UNAVAILABLE);
+        assert!(value(true, false, true) >= FIRST_UNAVAILABLE);
+    }
+
+    #[test]
+    fn every_value_has_a_description() {
+        let descriptions = target_tracking_descriptions();
+        assert_eq!(descriptions.len(), TARGET_TRACKING_VALUES.len());
+        assert_eq!(
+            descriptions[&FIRST_UNAVAILABLE],
+            "Unavailable: no GPS position"
+        );
     }
 }

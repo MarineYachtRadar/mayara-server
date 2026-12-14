@@ -19,6 +19,7 @@ use utoipa::ToSchema;
 
 use super::NM;
 use super::range::Range;
+use super::target::{FIRST_UNAVAILABLE, UNAVAILABLE_PREFIX, target_tracking_descriptions};
 use super::units::Units;
 use crate::Cli;
 use crate::config::GuardZone;
@@ -178,6 +179,7 @@ pub enum ControlId {
     Supply5Voltage,
     // Added last, so the numeric ids above stay as they are
     ImageResolution,
+    TargetTracking,
 }
 
 impl Display for ControlId {
@@ -226,7 +228,8 @@ impl ControlId {
             | ControlId::ArpaDetectMaxSpeed
             | ControlId::ClearTargets
             | ControlId::GuardZone1
-            | ControlId::GuardZone2 => Category::Targets,
+            | ControlId::GuardZone2
+            | ControlId::TargetTracking => Category::Targets,
             ControlId::DopplerTrailsOnly
             | ControlId::TargetTrails
             | ControlId::ClearTrails
@@ -323,6 +326,9 @@ impl ControlId {
             ControlId::ClearTargets => "Clear all ARPA targets",
             ControlId::GuardZone1 => "First guard zone for target detection",
             ControlId::GuardZone2 => "Second guard zone for target detection",
+            ControlId::TargetTracking => {
+                "Whether target tracking has the GPS position and true heading it needs"
+            }
             ControlId::ExclusionZone1 => "First exclusion zone (stationary only)",
             ControlId::ExclusionZone2 => "Second exclusion zone (stationary only)",
             ControlId::ExclusionZone3 => "Third exclusion zone (stationary only)",
@@ -430,6 +436,7 @@ impl ControlId {
             ControlId::Gain => "Gain",
             ControlId::GuardZone1 => "Guard zone",
             ControlId::GuardZone2 => "Guard zone (2)",
+            ControlId::TargetTracking => "Target tracking",
             ControlId::ExclusionZone1 => "Exclusion zone",
             ControlId::ExclusionZone2 => "Exclusion zone (2)",
             ControlId::ExclusionZone3 => "Exclusion zone (3)",
@@ -521,6 +528,7 @@ impl ControlId {
             ControlId::Gain => ControlDestination::Command,
             ControlId::GuardZone1 => ControlDestination::Target,
             ControlId::GuardZone2 => ControlDestination::Target,
+            ControlId::TargetTracking => ControlDestination::ReadOnly,
             ControlId::ExclusionZone1 => ControlDestination::Target,
             ControlId::ExclusionZone2 => ControlDestination::Target,
             ControlId::ExclusionZone3 => ControlDestination::Target,
@@ -754,6 +762,18 @@ impl Controls {
                 .build(&mut controls);
 
             new_button(ControlId::ClearTargets).build(&mut controls);
+        }
+
+        // Only ARPA has a tracker whose inputs can be missing. The control
+        // has no value until the radar's first revolution tells it one.
+        if args.targets == TargetMode::Arpa {
+            let (id, mut control) =
+                new_map(ControlId::TargetTracking, target_tracking_descriptions())
+                    .read_only(true)
+                    .take();
+            control.value = None;
+            control.timestamp = None;
+            controls.insert(id, control);
         }
 
         let (all_clients_tx, _) = tokio::sync::broadcast::channel(32);
@@ -1133,6 +1153,10 @@ impl SharedControls {
                     }
                 }
 
+                if Self::starts_tracking(&cv, &c) {
+                    self.require_tracking()?;
+                }
+
                 // Handle zone controls specially - they have multiple values and are stored directly
                 // This applies to both Internal and Target destinations (guard zones are Target)
                 if c.item.data_type == ControlDataType::Zone {
@@ -1179,6 +1203,48 @@ impl SharedControls {
             }
             None => Err(RadarError::CannotSetControlId(control_value.id)),
         }
+    }
+
+    /// Whether a request would have the tracker start looking for targets:
+    /// a guard zone switched on, or Doppler auto-track turned on. Switching
+    /// them off, or reshaping a zone, asks nothing of the tracker.
+    fn starts_tracking(request: &ControlValue, control: &Control) -> bool {
+        match request.id {
+            ControlId::GuardZone1 | ControlId::GuardZone2 => {
+                request.enabled == Some(true) && control.enabled != Some(true)
+            }
+            ControlId::DopplerAutoTrack => request
+                .value
+                .as_ref()
+                .and_then(|v| v.as_f64())
+                .is_some_and(|v| v != 0.0),
+            _ => false,
+        }
+    }
+
+    /// Refuse what needs target tracking while the radar's `targetTracking`
+    /// control says tracking cannot work, naming why. Allowed while the
+    /// value is unknown: the radar may simply not have transmitted yet.
+    pub fn require_tracking(&self) -> Result<(), ControlError> {
+        match self.tracking_unavailable() {
+            Some(reason) => Err(ControlError::TrackingUnavailable(reason)),
+            None => Ok(()),
+        }
+    }
+
+    fn tracking_unavailable(&self) -> Option<String> {
+        let control = self.get(&ControlId::TargetTracking)?;
+        let value = control.value? as i32;
+        if value < FIRST_UNAVAILABLE {
+            return None;
+        }
+        let description = control.item.descriptions.as_ref()?.get(&value)?;
+        Some(
+            description
+                .strip_prefix(UNAVAILABLE_PREFIX)
+                .unwrap_or(description)
+                .to_string(),
+        )
     }
 
     pub fn control_update_subscribe(&self) -> tokio::sync::broadcast::Receiver<ControlUpdate> {
@@ -4070,6 +4136,8 @@ pub enum ControlError {
     NoHeading(ControlId, &'static str),
     #[error("Control {0} value '{1}' requires a GNSS position")]
     NoPosition(ControlId, &'static str),
+    #[error("Target tracking unavailable: {0}")]
+    TrackingUnavailable(String),
 }
 
 impl<'de> Deserialize<'de> for ControlId {
@@ -4363,6 +4431,193 @@ mod test {
         assert_eq!(
             value, 11112.,
             "the radar is asked for the nearest settable range, not 9888"
+        );
+    }
+
+    /// What a radar reports when its last revolution had no GPS position.
+    const NO_POSITION: i32 = FIRST_UNAVAILABLE;
+    const AVAILABLE: i32 = 0;
+    const NO_MOTION: i32 = 1;
+
+    fn controls_with_tracking(target_tracking: i32) -> SharedControls {
+        let mut controls = test_controls();
+        controls.add(new_list(ControlId::DopplerAutoTrack, &["Off", "On"]));
+        controls
+            .set_value(&ControlId::TargetTracking, target_tracking.into())
+            .unwrap();
+        controls
+    }
+
+    fn zone_request(id: ControlId, enabled: Option<bool>) -> ControlValue {
+        ControlValue {
+            end_value: Some(90.),
+            start_distance: Some(0.),
+            end_distance: Some(1000.),
+            enabled,
+            ..ControlValue::new(id, 0.into())
+        }
+    }
+
+    fn request(controls: &SharedControls, cv: ControlValue) -> Result<(), RadarError> {
+        let _sent = controls.control_update_subscribe();
+        let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(8);
+        controls.process_client_request(cv, reply_tx)
+    }
+
+    fn assert_refused(result: Result<(), RadarError>) {
+        match result {
+            Err(e @ RadarError::ControlError(ControlError::TrackingUnavailable(_))) => {
+                assert_eq!(
+                    e.to_string(),
+                    "Target tracking unavailable: no GPS position"
+                );
+            }
+            other => panic!("expected a refusal, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn target_tracking_is_offered_only_with_arpa() {
+        let (sk_tx, _) = tokio::sync::broadcast::channel(16);
+        let with = |targets: &str| {
+            SharedControls::new(
+                "test".to_string(),
+                sk_tx.clone(),
+                &Cli::parse_from(["mayara-server", "--targets", targets]),
+                HashMap::new(),
+            )
+            .get(&ControlId::TargetTracking)
+        };
+
+        let control = with("arpa").expect("ARPA has a tracker");
+        assert!(control.item().is_read_only());
+        assert_eq!(control.value, None, "unknown until the first revolution");
+        assert!(with("trails").is_none());
+        assert!(with("none").is_none());
+    }
+
+    /// It is set every revolution; only a change may reach the clients.
+    #[test]
+    fn an_unchanged_target_tracking_is_not_rebroadcast() {
+        let controls = controls_with_tracking(NO_POSITION);
+        let mut client = controls.new_client_subscription();
+
+        controls
+            .set_value(&ControlId::TargetTracking, NO_POSITION.into())
+            .unwrap();
+        assert!(client.try_recv().is_err(), "the same value was sent again");
+
+        controls
+            .set_value(&ControlId::TargetTracking, AVAILABLE.into())
+            .unwrap();
+        assert!(client.try_recv().is_ok(), "a change reaches the clients");
+    }
+
+    #[test]
+    fn target_tracking_cannot_be_set_by_a_client() {
+        let controls = controls_with_tracking(NO_POSITION);
+        let cv = ControlValue::new(ControlId::TargetTracking, AVAILABLE.into());
+        assert!(matches!(
+            request(&controls, cv),
+            Err(RadarError::CannotSetControlId(ControlId::TargetTracking))
+        ));
+    }
+
+    #[test]
+    fn enabling_a_guard_zone_is_refused_without_tracking() {
+        let controls = controls_with_tracking(NO_POSITION);
+        for id in [ControlId::GuardZone1, ControlId::GuardZone2] {
+            assert_refused(request(&controls, zone_request(id, Some(true))));
+            assert_eq!(
+                controls.guard_zone(&id).map(|z| z.enabled),
+                Some(false),
+                "a refused zone stays off"
+            );
+        }
+    }
+
+    #[test]
+    fn a_disabled_guard_zone_can_still_be_edited_without_tracking() {
+        let controls = controls_with_tracking(NO_POSITION);
+        request(&controls, zone_request(ControlId::GuardZone1, Some(false))).unwrap();
+        request(&controls, zone_request(ControlId::GuardZone1, None)).unwrap();
+        assert_eq!(
+            controls
+                .guard_zone(&ControlId::GuardZone1)
+                .map(|z| z.enabled),
+            Some(false)
+        );
+    }
+
+    /// A zone switched on while tracking worked can still be switched off,
+    /// and reshaped, once it no longer does.
+    #[test]
+    fn an_enabled_guard_zone_can_be_disabled_without_tracking() {
+        let controls = controls_with_tracking(AVAILABLE);
+        request(&controls, zone_request(ControlId::GuardZone1, Some(true))).unwrap();
+        controls
+            .set_value(&ControlId::TargetTracking, NO_POSITION.into())
+            .unwrap();
+
+        request(&controls, zone_request(ControlId::GuardZone1, Some(true))).unwrap();
+        request(&controls, zone_request(ControlId::GuardZone1, Some(false))).unwrap();
+        assert_eq!(
+            controls
+                .guard_zone(&ControlId::GuardZone1)
+                .map(|z| z.enabled),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn doppler_auto_track_cannot_be_turned_on_without_tracking() {
+        let controls = controls_with_tracking(NO_POSITION);
+        for on in [serde_json::json!(1), serde_json::json!("On")] {
+            let cv = ControlValue::new(ControlId::DopplerAutoTrack, on);
+            assert_refused(request(&controls, cv));
+        }
+        let off = ControlValue::new(ControlId::DopplerAutoTrack, 0.into());
+        request(&controls, off).unwrap();
+    }
+
+    /// Missing motion costs CPA/TCPA only, and an unknown state refuses
+    /// nothing: the radar may simply not have transmitted yet.
+    #[test]
+    fn tracking_actions_are_allowed_unless_tracking_is_unavailable() {
+        let mut unknown = test_controls();
+        unknown.add(new_list(ControlId::DopplerAutoTrack, &["Off", "On"]));
+        for controls in [
+            controls_with_tracking(AVAILABLE),
+            controls_with_tracking(NO_MOTION),
+            unknown,
+        ] {
+            assert_eq!(controls.tracking_unavailable(), None);
+            request(&controls, zone_request(ControlId::GuardZone1, Some(true))).unwrap();
+            let on = ControlValue::new(ControlId::DopplerAutoTrack, 1.into());
+            request(&controls, on).unwrap();
+        }
+    }
+
+    /// MARPA acquisition asks this directly, as it is no control.
+    #[test]
+    fn require_tracking_refuses_only_unavailable_tracking() {
+        assert_refused(
+            controls_with_tracking(NO_POSITION)
+                .require_tracking()
+                .map_err(RadarError::ControlError),
+        );
+        assert!(controls_with_tracking(NO_MOTION).require_tracking().is_ok());
+        assert!(test_controls().require_tracking().is_ok());
+    }
+
+    #[test]
+    fn tracking_unavailable_gives_the_reason() {
+        let reason = |value: i32| controls_with_tracking(value).tracking_unavailable();
+        assert_eq!(reason(2).as_deref(), Some("no GPS position"));
+        assert_eq!(reason(3).as_deref(), Some("no true heading"));
+        assert_eq!(
+            reason(4).as_deref(),
+            Some("no GPS position or true heading")
         );
     }
 

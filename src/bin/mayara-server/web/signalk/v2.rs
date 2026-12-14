@@ -839,7 +839,9 @@ struct RadarControlIdParam {
     summary = "Set a control value",
     description = "Sets the value of a specific radar control. The request body varies by control type: \
                    simple controls use 'value', controls with auto mode use 'value' and 'auto', \
-                   guard zones use 'value', 'endValue', 'startDistance', 'endDistance', and 'enabled'.",
+                   guard zones use 'value', 'endValue', 'startDistance', 'endDistance', and 'enabled'. \
+                   Enabling a guard zone or turning on 'dopplerAutoTrack' is refused while the \
+                   read-only 'targetTracking' control is 2 or more.",
     params(
         ("radar_id" = String, Path, description = "Radar identifier", example = "nav1034A"),
         ("control_id" = String, Path, description = "Control identifier (e.g., gain, range, sea, guardZone1, ...)", example = "gain")
@@ -851,7 +853,7 @@ struct RadarControlIdParam {
     ),
     responses(
         (status = 200, description = "Control value set successfully"),
-        (status = 400, description = "Value out of range or invalid"),
+        (status = 400, description = "Value out of range or invalid, or target tracking unavailable"),
         (status = 404, description = "Radar or control not found")
     ),
     tag = "Controls"
@@ -1014,7 +1016,9 @@ struct AcquireTargetResponse {
     summary = "Acquire a target at position",
     description = "Manually acquire an ARPA target at the specified geographic position. \
                    The target will be tracked and reported via the delta stream. \
-                   Use this for click-to-acquire functionality in the GUI.",
+                   Use this for click-to-acquire functionality in the GUI. \
+                   Refused while the radar's read-only `targetTracking` control is 2 or more, \
+                   with an error such as \"Target tracking unavailable: no GPS position\".",
     params(
         ("radar_id" = String, Path, description = "Radar identifier", example = "nav1034A")
     ),
@@ -1025,7 +1029,7 @@ struct AcquireTargetResponse {
     ),
     responses(
         (status = 200, body = AcquireTargetResponse, description = "Target acquired successfully"),
-        (status = 400, description = "Target tracking not enabled or invalid position"),
+        (status = 400, description = "Target tracking not enabled or unavailable, or invalid position"),
         (status = 404, description = "Radar not found")
     ),
     tag = "Targets"
@@ -1057,6 +1061,10 @@ async fn acquire_target(
             );
         }
     };
+
+    if let Err(e) = radar.controls.require_tracking() {
+        return SignalKResponse::failed(StatusCode::BAD_REQUEST, e.to_string());
+    }
 
     // Compute target position from either lat/lon or bearing/distance
     let position = match (
