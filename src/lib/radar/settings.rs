@@ -1874,6 +1874,7 @@ impl SharedControls {
             // Under the same lock as the change, so another client cannot
             // switch the zone off between this check and the change.
             let switches_on = enabled == Some(true)
+                && matches!(control_id, ControlId::GuardZone1 | ControlId::GuardZone2)
                 && locked
                     .controls
                     .get(control_id)
@@ -4604,6 +4605,24 @@ mod test {
             "a refused zone stays off"
         );
         zone(Some(false)).unwrap();
+    }
+
+    /// An exclusion zone masks echoes by spoke and distance alone, so it
+    /// needs no tracking input.
+    #[test]
+    fn an_exclusion_zone_is_enabled_without_tracking() {
+        let mut controls = controls_with_tracking(NO_POSITION);
+        controls.add(new_zone(ControlId::ExclusionZone1, -180., 180., 100000.));
+        controls
+            .set_zone(
+                &ControlId::ExclusionZone1,
+                None,
+                None,
+                None,
+                None,
+                Some(true),
+            )
+            .unwrap();
     }
 
     #[test]
