@@ -502,9 +502,10 @@ pub struct RadarInfo {
     /// Shared via `Arc` like `last_input`.
     last_revolution: Arc<AtomicU64>,
 
-    /// Whether the radar's spokes had a true bearing at its last revolution.
+    /// Whether the radar sent its own heading with its spokes at its last
+    /// revolution, as opposed to a bearing made from navdata's heading.
     /// Kept through standby, where no spoke shows the radar's own heading.
-    last_sweep_had_bearing: Arc<AtomicBool>,
+    last_sweep_had_radar_heading: Arc<AtomicBool>,
 
     /// The subsystems started for this radar; see [`track_task`](Self::track_task).
     tasks: RadarTasks,
@@ -699,7 +700,7 @@ impl RadarInfo {
             last_watched: Arc::new(AtomicU64::new(now_millis())),
             stand_down: Arc::new(AtomicBool::new(false)),
             last_revolution: Arc::new(AtomicU64::new(NO_REVOLUTION)),
-            last_sweep_had_bearing: Arc::new(AtomicBool::new(false)),
+            last_sweep_had_radar_heading: Arc::new(AtomicBool::new(false)),
             tasks: RadarTasks::default(),
         };
 
@@ -792,9 +793,9 @@ impl RadarInfo {
         self.stand_down.store(stand_down, Ordering::Relaxed);
     }
 
-    fn mark_revolution_at(&self, now: u64, had_bearing: bool) {
-        self.last_sweep_had_bearing
-            .store(had_bearing, Ordering::Relaxed);
+    fn mark_revolution_at(&self, now: u64, had_radar_heading: bool) {
+        self.last_sweep_had_radar_heading
+            .store(had_radar_heading, Ordering::Relaxed);
         self.last_revolution.store(now, Ordering::Relaxed);
     }
 
@@ -814,7 +815,7 @@ impl RadarInfo {
         };
         let has_heading = has_true_heading(
             crate::navdata::get_heading_true().is_some(),
-            self.last_sweep_had_bearing.load(Ordering::Relaxed),
+            self.last_sweep_had_radar_heading.load(Ordering::Relaxed),
         );
         let has_motion = crate::navdata::get_sog().is_some() && crate::navdata::get_cog().is_some();
         let missing = MissingInputs::of(
@@ -2107,9 +2108,8 @@ pub(crate) struct CommonRadar {
     prev_angle: SpokeBearing,
     spoke_count: u32,
     max_spoke_length: u32,
-    /// Whether the last spoke had a true bearing, which the tracker needs to
-    /// place its echoes.
-    last_spoke_had_bearing: bool,
+    /// Whether the last spoke came with the radar's own heading.
+    last_spoke_had_radar_heading: bool,
 
     /// Minimum spoke count before `send_spoke_message` actually broadcasts
     /// the accumulated batch. `0` disables batching (the default) so brands
@@ -2199,7 +2199,7 @@ impl CommonRadar {
             prev_angle: 0,
             spoke_count: 0,
             max_spoke_length: 0,
-            last_spoke_had_bearing: false,
+            last_spoke_had_radar_heading: false,
             spoke_batch_threshold: 0,
             batch_range: None,
             exclusion_zones,
@@ -2593,7 +2593,7 @@ impl CommonRadar {
             // revolutions, and in open water a whole sweep can pass without
             // a single echo to carry the count forward.
             self.info
-                .mark_revolution_at(now_millis(), self.last_spoke_had_bearing);
+                .mark_revolution_at(now_millis(), self.last_spoke_had_radar_heading);
             if self.blob_detector.is_some()
                 && let Some(ref arpa_tx) = self.arpa_tx
             {
@@ -2672,7 +2672,7 @@ impl CommonRadar {
             );
             self.spoke_count += 1;
             self.max_spoke_length = max(self.max_spoke_length, spoke.data.len() as u32);
-            self.last_spoke_had_bearing = spoke.bearing.is_some();
+            self.last_spoke_had_radar_heading = heading.is_some();
 
             // Feed spoke to blob detector for target tracking
             if let Some(ref mut detector) = self.blob_detector {
@@ -3748,7 +3748,7 @@ mod tests {
             panic!("the inputs reached the tracker");
         };
         assert_eq!(radar_key, info.key());
-        assert!(!missing.heading, "the last sweep had a bearing");
+        assert!(!missing.heading, "the last sweep had the radar's heading");
         assert_eq!(
             target_tracking_of(&info),
             Some(missing.target_tracking() as f64)
@@ -3767,6 +3767,36 @@ mod tests {
             Ok(TrackerInput::Inputs { .. })
         ));
         assert!(target_tracking_of(&info).is_some());
+    }
+
+    /// Only the radar's own heading outlasts the sweep. A bearing made from
+    /// navdata's heading is not the radar's, and once that heading expires
+    /// in standby, nothing is left to give echoes a true bearing.
+    #[test]
+    fn standby_keeps_only_a_heading_the_radar_sent() {
+        let sweep = |heading| {
+            let radars = SharedRadars::new();
+            let info = test_helpers::radar_info(&radars, "HDG", None);
+            let shared = info.clone();
+            let control_update_rx = info.controls.control_update_subscribe();
+            let args = <Cli as clap::Parser>::parse_from(["mayara-server"]);
+            let mut common = CommonRadar::new(
+                &args,
+                info.key(),
+                info,
+                radars,
+                control_update_rx,
+                false,
+                None,
+            );
+            for angle in [0, 100, 0] {
+                common.add_spoke(1000, angle, heading, vec![0; 16]);
+            }
+            shared.last_sweep_had_radar_heading.load(Ordering::Relaxed)
+        };
+
+        assert!(sweep(Some(0)), "the radar sent its heading");
+        assert!(!sweep(None), "the radar sent no heading");
     }
 
     mod test_helpers {

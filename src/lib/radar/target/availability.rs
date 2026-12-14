@@ -37,8 +37,8 @@ pub(crate) fn target_tracking_descriptions() -> HashMap<i32, String> {
 /// radar's own spokes carried one the last time it swept. In standby there
 /// are no spokes to show the radar's own heading, which on many radars
 /// (Navico from NMEA 2000, for one) is the only heading there is.
-pub(crate) fn has_true_heading(navdata_heading: bool, last_sweep_had_bearing: bool) -> bool {
-    navdata_heading || last_sweep_had_bearing
+pub(crate) fn has_true_heading(navdata_heading: bool, last_sweep_had_radar_heading: bool) -> bool {
+    navdata_heading || last_sweep_had_radar_heading
 }
 
 /// The inputs target tracking needs that a radar lacks.
@@ -211,8 +211,8 @@ mod tests {
         assert!(value(true, false, true) >= FIRST_UNAVAILABLE);
     }
 
-    fn standby_tracking(navdata_heading: bool, last_sweep_had_bearing: bool) -> &'static str {
-        let has_heading = has_true_heading(navdata_heading, last_sweep_had_bearing);
+    fn standby_tracking(navdata_heading: bool, last_sweep_had_radar_heading: bool) -> &'static str {
+        let has_heading = has_true_heading(navdata_heading, last_sweep_had_radar_heading);
         let value = MissingInputs::of(true, has_heading, true, false).target_tracking();
         TARGET_TRACKING_VALUES[value as usize]
     }
@@ -225,7 +225,7 @@ mod tests {
     /// A radar whose heading reaches it only with its spokes keeps it in
     /// standby, where it sends none.
     #[test]
-    fn the_last_sweep_bearing_is_a_true_heading() {
+    fn the_last_sweep_radar_heading_is_a_true_heading() {
         assert_eq!(standby_tracking(false, true), "Available");
     }
 
