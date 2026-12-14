@@ -4,12 +4,28 @@ use std::fmt;
 use std::sync::LazyLock;
 
 /// The roots mayara carries itself, for hosts without a certificate store.
+/// A root Mozilla limits to some names is left out: its certificate does not
+/// carry that limit, so trusting it would accept it for any name.
 static BUNDLED_ROOTS: LazyLock<Vec<reqwest::Certificate>> = LazyLock::new(|| {
-    webpki_root_certs::TLS_SERVER_ROOT_CERTS
-        .iter()
+    unconstrained_roots()
         .filter_map(|der| reqwest::Certificate::from_der(der).ok())
         .collect()
 });
+
+fn unconstrained_roots() -> impl Iterator<Item = &'static [u8]> {
+    let constrained: Vec<&[u8]> = webpki_roots::TLS_SERVER_ROOTS
+        .iter()
+        .filter(|anchor| anchor.name_constraints.is_some())
+        .map(|anchor| anchor.subject.as_ref())
+        .collect();
+    webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .filter(move |der| {
+            webpki::anchor_from_trusted_cert(der)
+                .is_ok_and(|anchor| !constrained.contains(&anchor.subject.as_ref()))
+        })
+        .map(|der| der.as_ref())
+}
 
 /// A builder for every outgoing HTTP client. reqwest trusts the system's
 /// certificate store and refuses to build a client, even for plain HTTP, on a
@@ -241,5 +257,20 @@ mod tests {
         assert!(parse(r#"{"n": []}"#).is_err());
         assert!(parse(r#"{"n": "NaN"}"#).is_err());
         assert!(parse(r#"{"n": "inf"}"#).is_err());
+    }
+
+    #[test]
+    fn the_bundle_leaves_out_exactly_the_constrained_roots() {
+        let constrained = webpki_roots::TLS_SERVER_ROOTS
+            .iter()
+            .filter(|anchor| anchor.name_constraints.is_some())
+            .count();
+        assert!(constrained > 0);
+        assert_eq!(
+            unconstrained_roots().count(),
+            webpki_root_certs::TLS_SERVER_ROOT_CERTS.len() - constrained,
+            "webpki-roots and webpki-root-certs list different roots"
+        );
+        assert_eq!(BUNDLED_ROOTS.len(), unconstrained_roots().count());
     }
 }

@@ -107,8 +107,11 @@ wildmatch = "2.6.1"
 utoipa-swagger-ui = { version = "10.0.1", features = ["url", "axum"] }
 tokio-tungstenite = { version = "0.26.2", features = [ "handshake", "deflate", "rustls-tls-native-roots" ] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
-# Root certificates for hosts without a system certificate store.
+# Root certificates for hosts without a system certificate store. webpki-roots
+# names the roots Mozilla constrains, which the bundle leaves out.
 webpki-root-certs = "1"
+webpki-roots = "1"
+rustls-webpki = "0.103"
 
 [patch.crates-io]
 tokio-tungstenite = { git = "https://github.com/keesverruijt/tokio-tungstenite", tag = "v0.26.2-signalapp-v0.27.0"}
