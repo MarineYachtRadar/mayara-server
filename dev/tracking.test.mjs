@@ -2,7 +2,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { blockedTrackingActions, trackingUnavailableReason } from "../web/gui/tracking.js";
+import { blockedTrackingActions, trackingUnavailableReason, zoneEnabledChecked } from "../web/gui/tracking.js";
 
 const CONTROL = {
   descriptions: {
@@ -58,4 +58,15 @@ test("What is already on can still be switched off", () => {
   assert.equal(blocked.guardZone2, true);
   assert.equal(blocked.dopplerAutoTrack, false);
   assert.equal(blocked.acquire, true);
+});
+
+test("A tick given to a zone that is off is withdrawn when tracking goes", () => {
+  const values = {
+    guardZone1: { enabled: false },
+    guardZone2: { enabled: true },
+  };
+  const blocked = blockedTrackingActions(values, "Unavailable: no GPS position");
+  assert.equal(zoneEnabledChecked(blocked.guardZone1, true), false, "not saved as enabled");
+  assert.equal(zoneEnabledChecked(blocked.guardZone2, true), true, "still on, so it can be switched off");
+  assert.equal(zoneEnabledChecked(false, false), false);
 });

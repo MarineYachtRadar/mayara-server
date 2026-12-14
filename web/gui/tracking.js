@@ -1,7 +1,7 @@
 // Which target-tracking actions the server would refuse, from the read-only
 // targetTracking control. No DOM access, so node tests can import it.
 
-export { TRACKING_CONTROLS, trackingUnavailableReason, blockedTrackingActions };
+export { TRACKING_CONTROLS, trackingUnavailableReason, blockedTrackingActions, zoneEnabledChecked };
 
 // From this value of targetTracking on, the server refuses guard zones,
 // Doppler auto-track and MARPA acquisition.
@@ -37,4 +37,14 @@ function blockedTrackingActions(values, reason) {
     dopplerAutoTrack: unavailable && (values.dopplerAutoTrack?.value ?? 0) === 0,
     acquire: unavailable,
   };
+}
+
+/**
+ * Whether a guard zone's Enabled checkbox stays ticked once its block is
+ * applied. A blocked zone is off at the radar, so a tick given before the
+ * block arrived is withdrawn rather than saved; a zone that is on keeps its
+ * tick, so it can still be switched off.
+ */
+function zoneEnabledChecked(blocked, checked) {
+  return checked && !blocked;
 }

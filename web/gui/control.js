@@ -43,7 +43,7 @@ import {
 import { setZoneEditMode, setZoneCreateMode, setRectCreateMode, setSectorEditMode, updateZoneForEditing, updateRectForEditing } from "./viewer.js";
 import { SpokeProcessingMode } from "./spoke_processor.js";
 import { localView, refusesChanges } from "./local-view.js";
-import { TRACKING_CONTROLS, blockedTrackingActions, trackingUnavailableReason } from "./tracking.js";
+import { TRACKING_CONTROLS, blockedTrackingActions, trackingUnavailableReason, zoneEnabledChecked } from "./tracking.js";
 
 const { div, label, input, button, select, option, span } = van.tags;
 
@@ -1583,6 +1583,7 @@ function updateTrackingActions() {
   for (const id of ["guardZone1", "guardZone2"]) {
     const checkbox = document.getElementById(`${control_prefix}${id}_edit_enabled`);
     block(checkbox, checkbox?.parentNode, blocked[id]);
+    if (checkbox) checkbox.checked = zoneEnabledChecked(blocked[id], checkbox.checked);
   }
 
   const autoTrack = get_element_by_server_id("dopplerAutoTrack");
