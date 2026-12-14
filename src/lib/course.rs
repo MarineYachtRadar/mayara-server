@@ -176,7 +176,7 @@ fn route_client(accept_invalid_certs: bool) -> Result<&'static reqwest::Client, 
     if let Some(client) = slot.get() {
         return Ok(client);
     }
-    let client = reqwest::Client::builder()
+    let client = crate::util::http_client()
         .danger_accept_invalid_certs(accept_invalid_certs)
         .timeout(ROUTE_FETCH_TIMEOUT)
         .build()
