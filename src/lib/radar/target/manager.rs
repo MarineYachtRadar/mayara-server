@@ -634,29 +634,28 @@ impl TrackerManager {
         }
     }
 
-    /// Get all active targets as API objects
-    pub fn get_targets_api(&self, radar_position: Option<GeoPosition>) -> Vec<ArpaTargetApi> {
-        let mut targets = Vec::new();
-
-        if self.merge_mode {
-            if let Some(ref tracker) = self.shared_tracker {
-                for target in tracker.get_active_targets() {
-                    if target.is_shown() {
-                        targets.push(active_target_to_api(target, radar_position.as_ref()));
-                    }
-                }
-            }
+    /// The active targets of `radar_key` as API objects, or of every radar
+    /// when it is `None`. Merged targets belong to every radar alike.
+    pub fn get_targets_api(
+        &self,
+        radar_key: Option<&str>,
+        radar_position: Option<GeoPosition>,
+    ) -> Vec<ArpaTargetApi> {
+        let trackers: Vec<&TargetTracker> = if self.merge_mode {
+            self.shared_tracker.iter().collect()
         } else {
-            for tracker in self.per_radar_trackers.values() {
-                for target in tracker.get_active_targets() {
-                    if target.is_shown() {
-                        targets.push(active_target_to_api(target, radar_position.as_ref()));
-                    }
-                }
-            }
-        }
-
-        targets
+            self.per_radar_trackers
+                .iter()
+                .filter(|(key, _)| radar_key.is_none_or(|wanted| wanted == key.as_str()))
+                .map(|(_, tracker)| tracker)
+                .collect()
+        };
+        trackers
+            .into_iter()
+            .flat_map(|tracker| tracker.get_active_targets())
+            .filter(|target| target.is_shown())
+            .map(|target| active_target_to_api(target, radar_position.as_ref()))
+            .collect()
     }
 
     /// Process a MARPA request (manual target acquisition from user click)
@@ -783,16 +782,7 @@ impl TrackerManager {
                             self.clear_all_targets(&radar_key);
                         }
                         TrackerCommand::GetTargets { radar_key, radar_position, response_tx } => {
-                            let targets = self.get_targets_api(radar_position);
-                            // Filter by radar_key if specified (only relevant in non-merged mode)
-                            let targets = if let Some(_key) = radar_key {
-                                // In merged mode, all targets are shared so we return all
-                                // In per-radar mode, get_targets_api already returns all,
-                                // but we could filter here if needed in the future
-                                targets
-                            } else {
-                                targets
-                            };
+                            let targets = self.get_targets_api(radar_key.as_deref(), radar_position);
                             let _ = response_tx.send(targets);
                         }
                     }
@@ -1342,7 +1332,7 @@ mod tests {
             time: 1000,
             size_meters: 30.0,
         });
-        assert_eq!(manager.get_targets_api(None).len(), 1);
+        assert_eq!(manager.get_targets_api(None, None).len(), 1);
     }
 
     /// A candidate that is lost before it was confirmed was never shown, so
@@ -1620,7 +1610,7 @@ mod tests {
     #[test]
     fn test_get_targets_api_empty() {
         let manager = make_test_manager(false);
-        let targets = manager.get_targets_api(None);
+        let targets = manager.get_targets_api(None, None);
         assert!(targets.is_empty());
     }
 
@@ -1628,7 +1618,7 @@ mod tests {
     fn test_get_targets_api_merged() {
         let manager = make_test_manager(true);
         let radar_pos = GeoPosition::new(52.0, 4.0);
-        let targets = manager.get_targets_api(Some(radar_pos));
+        let targets = manager.get_targets_api(None, Some(radar_pos));
         assert!(targets.is_empty()); // No blobs processed yet
     }
 
@@ -2618,5 +2608,48 @@ mod tests {
             ]
         );
         assert_eq!(manager.per_radar_trackers["nav1"].revolution_count(), 1);
+    }
+
+    /// One MARPA target on each of `nav1` and `nav2`, as in #933.
+    fn one_target_per_radar(merge_mode: bool) -> (TrackerManager, [u64; 2]) {
+        let (mut manager, _rx) = make_test_manager_with_rx_mode(merge_mode);
+        let ids = ["nav1", "nav2"].map(|radar_key| {
+            manager.process_marpa(MarpaRequest {
+                radar_key: radar_key.to_string(),
+                position: GeoPosition::new(52.001, 4.001),
+                radar_position: Some(GeoPosition::new(52.0, 4.0)),
+                time: 1000,
+                size_meters: 30.0,
+            })
+        });
+        (manager, ids)
+    }
+
+    fn listed(manager: &TrackerManager, radar_key: Option<&str>) -> Vec<u64> {
+        let mut ids: Vec<u64> = manager
+            .get_targets_api(radar_key, None)
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    #[test]
+    fn a_radar_lists_only_its_own_targets() {
+        let (manager, [nav1, nav2]) = one_target_per_radar(false);
+        assert_eq!(listed(&manager, Some("nav1")), vec![nav1]);
+        assert_eq!(listed(&manager, Some("nav2")), vec![nav2]);
+        assert_eq!(listed(&manager, Some("nav3")), Vec::<u64>::new());
+        assert_eq!(listed(&manager, None), vec![nav1, nav2]);
+    }
+
+    #[test]
+    fn merged_targets_are_listed_for_every_radar() {
+        let (manager, ids) = one_target_per_radar(true);
+        let mut all = ids.to_vec();
+        all.sort_unstable();
+        assert_eq!(listed(&manager, Some("nav1")), all);
+        assert_eq!(listed(&manager, Some("nav2")), all);
     }
 }
