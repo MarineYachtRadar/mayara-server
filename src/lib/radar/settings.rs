@@ -1555,6 +1555,42 @@ impl SharedControls {
             .and_then(|control| control.wire_value(value))
     }
 
+    /// Keep a setting as a client asked for it. A request reaches a command
+    /// sender in the control's wire units but not yet on its wire scale,
+    /// which `set` takes off again; this puts it on. For a radar that has no
+    /// hardware to report the value back, such as the emulator.
+    pub(crate) fn set_requested(
+        &self,
+        control_id: &ControlId,
+        value: Option<f64>,
+        auto_value: Option<f64>,
+        auto: Option<bool>,
+        enabled: Option<bool>,
+    ) -> Result<(), ControlError> {
+        let control = {
+            let mut locked = self.controls.write().unwrap();
+            let Some(control) = locked.controls.get_mut(control_id) else {
+                return Err(ControlError::NotSupported(*control_id));
+            };
+            let scale = control.item.wire_scale_factor.unwrap_or(1.);
+            // As `set` takes it off: only a positive offset shifts, a negative one is a marker
+            let offset = control.item.wire_offset.unwrap_or(0.).max(0.);
+            let on_wire = |v: f64| v * scale + offset;
+            // Auto switched on or off carries no number: the one there stays
+            let kept = |v: f64| control.item.wire_units.map_or(v, |u| u.from_si(v));
+            match value.or_else(|| control.value.map(kept)) {
+                Some(value) => control
+                    .set(on_wire(value), auto_value.map(on_wire), auto, enabled)?
+                    .map(|_| control.clone()),
+                None => control.set_flags(auto, enabled)?.map(|_| control.clone()),
+            }
+        };
+        if let Some(control) = control {
+            self.send_to_all_clients(&control);
+        }
+        Ok(())
+    }
+
     /// Add `value` to a control's set of valid values if it is not already
     /// present, keeping the list sorted. Used to widen a control beyond the
     /// generic default for a brand that supports the extra value — e.g. the
@@ -3543,6 +3579,25 @@ impl Control {
         } else {
             Ok(None)
         }
+    }
+
+    /// Switch auto or enabled on a control that has no number yet, which `set` would give it one.
+    fn set_flags(
+        &mut self,
+        auto: Option<bool>,
+        enabled: Option<bool>,
+    ) -> Result<Option<()>, ControlError> {
+        if auto.is_some() && self.item.automatic.is_none() {
+            return Err(ControlError::NoAuto(self.item.control_id));
+        }
+        if auto.is_none() && enabled.is_none() {
+            return Ok(None);
+        }
+        self.auto = auto.or(self.auto);
+        self.enabled = enabled.or(self.enabled);
+        self.needs_refresh = false;
+        self.timestamp = Some(Utc::now());
+        Ok(Some(()))
     }
 
     /// Set a sector control with start and end values
