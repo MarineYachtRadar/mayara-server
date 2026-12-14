@@ -22,13 +22,20 @@ so a client can show them as they are.
 
 #### When it updates
 
-The radar sets the value once per antenna revolution, from the inputs that
-revolution had, whether or not anything uses tracking at the time. It arrives
-on the delta stream like any control value, as
+While the radar transmits, it sets the value once per antenna revolution,
+from the inputs that revolution had. While it does not (in standby, or with no
+revolution for 3 seconds), the server rechecks the inputs every 5 seconds
+instead, so a GPS fix that returns in standby is seen without transmitting.
+Either way the value is set whether or not anything uses tracking at the time.
+It arrives on the delta stream like any control value, as
 `radars.{id}.controls.targetTracking`, and only when it changes.
 
-The control has no value until the radar first transmits: a radar in standby
-has no revolutions to judge by. Clients should treat a missing value as
+In standby the radar's own heading cannot be seen, as it comes with the
+spokes. The server counts a true heading as present when the navigation data
+has one, or when the radar's spokes had one the last time it transmitted.
+
+The control has a value within about 5 seconds of the radar being found,
+whether or not it ever transmits. Clients should treat a missing value as
 unknown, not as unavailable; the server does too.
 
 #### What the server refuses
@@ -62,7 +69,8 @@ Separately, the notification `notifications.radar.{id}.targetTracking` warns
 the user that tracking lacks inputs, but only while tracking is in use: while a
 guard zone is enabled, Doppler auto-track is on, or the radar has a target. Its
 state is `alarm` when position or heading is missing and `warn` when only
-speed and course over ground are. It is repeated every revolution while inputs
-are missing, so a client that connects later sees it too, and returns to
+speed and course over ground are. It is repeated every revolution (every 5
+seconds while the radar does not transmit) while inputs are missing, so a
+client that connects later sees it too, and returns to
 `normal` once the inputs are back or tracking is no longer in use. The control, by contrast, always
 reports the state, whether or not tracking is in use.
