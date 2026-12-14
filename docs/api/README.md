@@ -170,6 +170,7 @@ condition holds and `normal` when it clears, and `message` is human-readable.
 | `notifications.radar.{id}.error.{code}`        | A fault **the radar reported about itself**; `code` is the vendor's code  |
 | `notifications.radar.{id}.unreachable`         | The radar cannot be commanded from this host — see below                  |
 | `notifications.radar.{id}.guardZone.{n}`       | A guard zone alarm                                                        |
+| `notifications.radar.{id}.targetTracking`      | Target tracking in use lacks a GPS position or true heading (`alarm`), or speed and course over ground (`warn`) — see [Target tracking](controls/target-tracking.md) |
 
 `unreachable` is raised when a radar's command address is on a subnet this host
 has no address on. The radar's picture and status still arrive, because those
@@ -204,6 +205,10 @@ For guard zones, include additional fields:
   "enabled": true
 }
 ```
+
+Enabling a guard zone, turning on `dopplerAutoTrack` and acquiring a target are
+refused while the read-only `targetTracking` control is 2 or more; see
+[Target tracking](controls/target-tracking.md).
 
 ### Client → Server: Subscribe
 
@@ -274,3 +279,4 @@ the terms it names; a path no subscription mentions is left to the
 - [Signal K Radar API Specification](https://github.com/SignalK/signalk-server/blob/master/docs/develop/rest-api/radar_api.md) — full API specification
 - [Power Control](controls/power.md) — power/transmit control details
 - [Range Control](controls/range.md) — range control details
+- [Target Tracking Control](controls/target-tracking.md) — whether target tracking can work, and what the server refuses when it cannot
