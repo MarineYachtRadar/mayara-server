@@ -317,7 +317,14 @@ impl Telemetry {
         let endpoint = self.endpoint.clone();
 
         tokio::spawn(async move {
-            let result = reqwest::Client::new()
+            let client = match crate::util::http_client().build() {
+                Ok(client) => client,
+                Err(e) => {
+                    debug!("Usage stats '{}' not sent: {}", event, e);
+                    return;
+                }
+            };
+            let result = client
                 .post(&endpoint)
                 .timeout(SEND_TIMEOUT)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")

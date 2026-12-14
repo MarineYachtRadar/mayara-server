@@ -1641,6 +1641,7 @@ dependencies = [
  "utoipa-swagger-ui",
  "uuid",
  "w32-error",
+ "webpki-root-certs",
  "wildmatch",
  "windows",
 ]

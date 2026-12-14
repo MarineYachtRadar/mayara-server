@@ -1,6 +1,22 @@
 // Various common functions
 
 use std::fmt;
+use std::sync::LazyLock;
+
+/// The roots mayara carries itself, for hosts without a certificate store.
+static BUNDLED_ROOTS: LazyLock<Vec<reqwest::Certificate>> = LazyLock::new(|| {
+    webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .filter_map(|der| reqwest::Certificate::from_der(der).ok())
+        .collect()
+});
+
+/// A builder for every outgoing HTTP client. reqwest trusts the system's
+/// certificate store and refuses to build a client, even for plain HTTP, on a
+/// host that has none; the bundled roots keep such hosts working.
+pub fn http_client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().tls_certs_merge(BUNDLED_ROOTS.iter().cloned())
+}
 
 /// Decode a packet that must fill `bytes` exactly. A packet of any other
 /// length has a layout we do not know, so it is rejected rather than

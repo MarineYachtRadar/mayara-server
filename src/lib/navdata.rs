@@ -306,7 +306,7 @@ pub(crate) async fn seed_ais_from_upstream(base: &str, accept_invalid_certs: boo
     };
     log::info!("Seeding AIS store from {}", url);
 
-    let client = match reqwest::Client::builder()
+    let client = match crate::util::http_client()
         .danger_accept_invalid_certs(accept_invalid_certs)
         .timeout(std::time::Duration::from_secs(20))
         .build()
