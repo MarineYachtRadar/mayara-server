@@ -5,6 +5,9 @@
 //! Verifies that replaying the fixture through the full pipeline
 //! detects the radar with the correct brand, model, and capabilities.
 
+mod common;
+
+use mayara::radar::settings::ControlId;
 use mayara::{Cli, replay};
 use std::path::Path;
 use std::time::Duration;
@@ -89,6 +92,11 @@ async fn replay_navico_halo24() {
                             assert_eq!(info.brand, mayara::Brand::Navico);
                             assert_eq!(info.controls.model_name().unwrap(), "HALO24");
                             assert!(info.doppler, "HALO24 should support Doppler");
+                            // Custom, Harbor, Offshore, Weather and Bird
+                            assert_eq!(
+                                common::valid_values(&info, &ControlId::Mode),
+                                [0, 1, 2, 4, 5]
+                            );
                             assert_eq!(info.spokes_per_revolution, 2048);
                             // halo24-with-mayara.pcap.gz carries no spoke datagrams — the
                             // capture holds reports only, so there is nothing to decode here.

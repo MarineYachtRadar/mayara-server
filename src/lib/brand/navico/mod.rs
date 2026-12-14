@@ -118,6 +118,12 @@ impl Model {
         let v = *self as u32;
         (14..=23).contains(&v)
     }
+
+    /// Whether the radar has Doppler (VelocityTrack). No report says so: the
+    /// MFD decides by model, and of the HALOs only the HALO20 lacks it.
+    pub(crate) fn has_doppler(&self) -> bool {
+        self.is_halo() && *self != Model::Halo20
+    }
 }
 
 #[derive(PartialEq, FromPrimitive, ToPrimitive, VariantNames)]
@@ -501,6 +507,18 @@ const BLANKING_SECTORS: [(usize, ControlId); 4] = [
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, SocketAddrV4};
+
+    #[test]
+    fn every_halo_but_the_halo20_has_doppler() {
+        use strum::IntoEnumIterator;
+
+        let with_doppler: Vec<Model> = Model::iter().filter(Model::has_doppler).collect();
+        assert!(!with_doppler.contains(&Model::Halo20));
+        assert!(with_doppler.contains(&Model::Halo20Plus));
+        assert!(with_doppler.contains(&Model::Halo24));
+        assert!(with_doppler.contains(&Model::Halo3000));
+        assert!(!with_doppler.contains(&Model::Gen4));
+    }
 
     // Real 4G dual-range beacon (222 bytes) — serial 1403302452, IP 169.254.24.199
     const BEACON_4G: [u8; 222] = [

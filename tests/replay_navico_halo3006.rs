@@ -7,6 +7,7 @@
 
 mod common;
 
+use mayara::radar::settings::ControlId;
 use mayara::{Cli, replay};
 use std::path::Path;
 use std::time::Duration;
@@ -90,6 +91,11 @@ async fn replay_navico_halo3006() {
                             assert_eq!(info.brand, mayara::Brand::Navico);
                             assert_eq!(info.controls.model_name().unwrap(), "HALO3000");
                             assert!(info.doppler, "HALO3000 should support Doppler");
+                            // Custom, Harbor, Offshore, Weather, Bird and Bird+
+                            assert_eq!(
+                                common::valid_values(&info, &ControlId::Mode),
+                                [0, 1, 2, 4, 5, 6]
+                            );
                             assert_eq!(info.spokes_per_revolution, 2048);
                             let spokes = common::collect_spokes(
                                 &info,
