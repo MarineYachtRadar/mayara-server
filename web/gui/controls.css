@@ -16,6 +16,12 @@ div.myr_readonly {
   color: rgb(124, 124, 237);
 }
 
+/* Needs target tracking, which the radar cannot do right now */
+.myr_unavailable {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 div.myr_description {
   z-index: 10;
   display: block;

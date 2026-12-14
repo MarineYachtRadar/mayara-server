@@ -43,6 +43,7 @@ import {
 import { setZoneEditMode, setZoneCreateMode, setRectCreateMode, setSectorEditMode, updateZoneForEditing, updateRectForEditing } from "./viewer.js";
 import { SpokeProcessingMode } from "./spoke_processor.js";
 import { localView, refusesChanges } from "./local-view.js";
+import { TRACKING_CONTROLS, blockedTrackingActions, trackingUnavailableReason } from "./tracking.js";
 
 const { div, label, input, button, select, option, span } = van.tags;
 
@@ -653,8 +654,9 @@ const ZoneValue = (id, name, control) => {
     // Exit create mode, enter regular edit mode for adjustments
     setZoneCreateMode(id, false);
     setZoneEditMode(id, true, onDragEnd, onDragMove);
-    // Enable the zone checkbox since user drew it
-    document.getElementById(`${prefix}_edit_enabled`).checked = true;
+    // Enable the zone checkbox since user drew it, unless tracking is unavailable
+    const enabled = document.getElementById(`${prefix}_edit_enabled`);
+    if (!enabled.disabled) enabled.checked = true;
   }
 
   function startDrawMode() {
@@ -1301,6 +1303,7 @@ function buildControls() {
       van.add(section, buildAcquireTargetControl());
     }
   }
+  updateTrackingActions();
 }
 
 /**
@@ -1441,7 +1444,7 @@ function setControlValue(cv) {
     // For read-only controls, update the element directly (it's a span with myr_info_value)
     if (control.isReadOnly || control.readOnly) {
       // showUnsetControl already wrote the placeholder here.
-      if (!unset) i.innerHTML = html;
+      if (!unset) i.innerHTML = control.descriptions?.[value] ?? html;
     } else if (control && control.dataType === "sector") {
       updateSectorUI(cv.id, control, cv);
     } else if (control && control.dataType === "zone") {
@@ -1549,10 +1552,47 @@ function setControlValue(cv) {
     }
   }
 
+  if (TRACKING_CONTROLS.includes(cv.id)) {
+    updateTrackingActions();
+  }
+
   // Always notify control callbacks (even if no DOM element exists)
   controlCallbacks.forEach((cb) => {
     cb(cv.id, cv);
   });
+}
+
+/**
+ * Grey out, but keep showing, what the server would refuse while target
+ * tracking is unavailable, with the reason as tooltip.
+ */
+function updateTrackingActions() {
+  const reason = trackingUnavailableReason(
+    myr_control_values,
+    myr_capabilities?.controls?.targetTracking
+  );
+  const blocked = blockedTrackingActions(myr_control_values, reason);
+  const block = (el, greyed, off) => {
+    if (!el) return;
+    el.disabled = off;
+    el.title = off ? reason : "";
+    greyed.classList.toggle("myr_unavailable", off);
+    greyed.title = el.title;
+  };
+
+  for (const id of ["guardZone1", "guardZone2"]) {
+    const checkbox = document.getElementById(`${control_prefix}${id}_edit_enabled`);
+    block(checkbox, checkbox?.parentNode, blocked[id]);
+  }
+
+  const autoTrack = get_element_by_server_id("dopplerAutoTrack");
+  block(autoTrack, autoTrack?.closest(".myr_control"), blocked.dopplerAutoTrack);
+
+  const acquire = document.getElementById("myr_acquire_target_btn");
+  block(acquire, acquire, blocked.acquire);
+  if (blocked.acquire && acquireTargetMode) {
+    setAcquireTargetMode(false);
+  }
 }
 
 // ============================================================================
