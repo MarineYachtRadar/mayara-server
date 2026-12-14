@@ -1153,7 +1153,7 @@ impl SharedControls {
                     }
                 }
 
-                if Self::starts_tracking(&cv, &c) {
+                if Self::starts_auto_track(&cv) {
                     self.require_tracking()?;
                 }
 
@@ -1205,21 +1205,16 @@ impl SharedControls {
         }
     }
 
-    /// Whether a request would have the tracker start looking for targets:
-    /// a guard zone switched on, or Doppler auto-track turned on. Switching
-    /// them off, or reshaping a zone, asks nothing of the tracker.
-    fn starts_tracking(request: &ControlValue, control: &Control) -> bool {
-        match request.id {
-            ControlId::GuardZone1 | ControlId::GuardZone2 => {
-                request.enabled == Some(true) && control.enabled != Some(true)
-            }
-            ControlId::DopplerAutoTrack => request
+    /// Whether a request turns Doppler auto-track on, which has the tracker
+    /// start looking for targets. Turning it off asks nothing of it. A guard
+    /// zone is checked in [`Self::set_zone`], against its live state.
+    fn starts_auto_track(request: &ControlValue) -> bool {
+        request.id == ControlId::DopplerAutoTrack
+            && request
                 .value
                 .as_ref()
                 .and_then(|v| v.as_f64())
-                .is_some_and(|v| v != 0.0),
-            _ => false,
-        }
+                .is_some_and(|v| v != 0.0)
     }
 
     /// Refuse what needs target tracking while the radar's `targetTracking`
@@ -1233,7 +1228,13 @@ impl SharedControls {
     }
 
     fn tracking_unavailable(&self) -> Option<String> {
-        let control = self.get(&ControlId::TargetTracking)?;
+        Self::unavailable_reason(self.get(&ControlId::TargetTracking).as_ref())
+    }
+
+    /// Why the given `targetTracking` control says tracking cannot work, or
+    /// `None` when it can or nothing is known yet.
+    fn unavailable_reason(control: Option<&Control>) -> Option<String> {
+        let control = control?;
         let value = control.value? as i32;
         if value < FIRST_UNAVAILABLE {
             return None;
@@ -1857,7 +1858,8 @@ impl SharedControls {
     /// Apply a (possibly partial) zone update. Fields left `None` keep
     /// their stored value; the merge happens under the write lock so two
     /// concurrent partial updates cannot each merge from the same stale
-    /// snapshot and clobber one another.
+    /// snapshot and clobber one another. Switching a zone on is refused
+    /// while target tracking is unavailable.
     pub fn set_zone(
         &self,
         control_id: &ControlId,
@@ -1869,6 +1871,19 @@ impl SharedControls {
     ) -> Result<Option<()>, ControlError> {
         let control = {
             let mut locked = self.controls.write().unwrap();
+            // Under the same lock as the change, so another client cannot
+            // switch the zone off between this check and the change.
+            let switches_on = enabled == Some(true)
+                && locked
+                    .controls
+                    .get(control_id)
+                    .is_some_and(|c| c.enabled != Some(true));
+            if switches_on
+                && let Some(reason) =
+                    Self::unavailable_reason(locked.controls.get(&ControlId::TargetTracking))
+            {
+                return Err(ControlError::TrackingUnavailable(reason));
+            }
             if let Some(control) = locked.controls.get_mut(control_id) {
                 Ok(control
                     .set_zone(
@@ -4567,6 +4582,28 @@ mod test {
                 .map(|z| z.enabled),
             Some(false)
         );
+    }
+
+    /// The check reads the zone as it is when it changes, not a copy taken
+    /// earlier: a zone another client has just switched off is off.
+    #[test]
+    fn set_zone_checks_the_live_zone() {
+        let controls = controls_with_tracking(NO_POSITION);
+        let zone = |enabled| {
+            controls
+                .set_zone(&ControlId::GuardZone1, None, None, None, None, enabled)
+                .map_err(RadarError::ControlError)
+        };
+
+        assert_refused(zone(Some(true)).map(|_| ()));
+        assert_eq!(
+            controls
+                .guard_zone(&ControlId::GuardZone1)
+                .map(|z| z.enabled),
+            Some(false),
+            "a refused zone stays off"
+        );
+        zone(Some(false)).unwrap();
     }
 
     #[test]
