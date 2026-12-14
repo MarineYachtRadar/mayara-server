@@ -667,14 +667,9 @@ impl KodenReportReceiver {
             .set(&ControlId::Range, range_meters as f64, None);
         self.settings_from_image_header(data);
 
-        // Get heading from navdata if available
-        let heading: Option<u16> = {
-            crate::navdata::get_heading_true().map(|h| {
-                let normalized = h.rem_euclid(std::f64::consts::TAU);
-                ((normalized * SPOKES as f64 / std::f64::consts::TAU).floor() as u16)
-                    .min(SPOKES as u16 - 1)
-            })
-        };
+        // A Koden sends no heading of its own: the spoke takes navdata's,
+        // and standby must not mistake it for the radar's.
+        let heading: Option<u16> = None;
 
         // Process each spoke in this frame
         let stride = spoke_stride(samples_per_spoke);
