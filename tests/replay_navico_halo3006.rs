@@ -7,6 +7,7 @@
 
 mod common;
 
+use mayara::radar::settings::ControlId;
 use mayara::{Cli, replay};
 use std::path::Path;
 use std::time::Duration;
@@ -89,6 +90,13 @@ async fn replay_navico_halo3006() {
                             assert!(key.starts_with("nav"), "expected Navico key, got: {}", key);
                             assert_eq!(info.brand, mayara::Brand::Navico);
                             assert_eq!(info.controls.model_name().unwrap(), "HALO3000");
+                            // Its capability report flags both as unavailable
+                            for id in [
+                                ControlId::TargetBoost,
+                                ControlId::LocalInterferenceRejection,
+                            ] {
+                                assert!(!info.controls.contains_key(&id), "{id} is offered");
+                            }
                             assert!(info.doppler, "HALO3000 should support Doppler");
                             assert_eq!(info.spokes_per_revolution, 2048);
                             let spokes = common::collect_spokes(

@@ -88,6 +88,13 @@ async fn replay_navico_halo24() {
                             assert!(key.starts_with("nav"), "expected Navico key, got: {}", key);
                             assert_eq!(info.brand, mayara::Brand::Navico);
                             assert_eq!(info.controls.model_name().unwrap(), "HALO24");
+                            // Its capability report flags both as unavailable
+                            for id in [
+                                mayara::radar::settings::ControlId::TargetBoost,
+                                mayara::radar::settings::ControlId::LocalInterferenceRejection,
+                            ] {
+                                assert!(!info.controls.contains_key(&id), "{id} is offered");
+                            }
                             assert!(info.doppler, "HALO24 should support Doppler");
                             assert_eq!(info.spokes_per_revolution, 2048);
                             // halo24-with-mayara.pcap.gz carries no spoke datagrams — the

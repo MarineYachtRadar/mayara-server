@@ -955,8 +955,15 @@ impl NavicoReportReceiver {
         );
         self.common
             .set_value(&ControlId::TargetExpansion, target_expansion as f64);
-        self.common
-            .set_value(&ControlId::TargetBoost, target_boost as f64);
+        if self
+            .common
+            .info
+            .controls
+            .contains_key(&ControlId::TargetBoost)
+        {
+            self.common
+                .set_value(&ControlId::TargetBoost, target_boost as f64);
+        }
 
         Ok(())
     }
@@ -1310,10 +1317,17 @@ impl NavicoReportReceiver {
                 auto_sea_clutter as f64,
             );
         }
-        self.common.set_value(
-            &ControlId::LocalInterferenceRejection,
-            local_interference_rejection as f64,
-        );
+        if self
+            .common
+            .info
+            .controls
+            .contains_key(&ControlId::LocalInterferenceRejection)
+        {
+            self.common.set_value(
+                &ControlId::LocalInterferenceRejection,
+                local_interference_rejection as f64,
+            );
+        }
         self.common
             .set_value(&ControlId::ScanSpeed, scan_speed as f64);
         self.common.set_value_auto(
