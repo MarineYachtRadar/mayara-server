@@ -88,45 +88,6 @@ const OTHER_BRANDS = [
 
 const brandName = (brand) => brand[0].toUpperCase() + brand.slice(1);
 
-// Detect operating system
-function detectOS() {
-  const ua = navigator.userAgent.toLowerCase();
-  const platform = navigator.platform?.toLowerCase() || "";
-
-  // Check mobile/tablet FIRST (iPadOS reports as macOS in Safari)
-  if (ua.includes("iphone") || ua.includes("ipad")) return "ios";
-  // Also detect iPad via touch + macOS combination (iPadOS 13+ desktop mode)
-  if (
-    navigator.maxTouchPoints > 1 &&
-    (ua.includes("mac") || platform.includes("mac"))
-  )
-    return "ios";
-  if (ua.includes("android")) return "android";
-
-  // Desktop OS detection
-  if (ua.includes("win") || platform.includes("win")) return "windows";
-  if (ua.includes("mac") || platform.includes("mac")) return "macos";
-  if (ua.includes("linux") || platform.includes("linux")) return "linux";
-  return "unknown";
-}
-
-// Detect browser
-function detectBrowser() {
-  const ua = navigator.userAgent.toLowerCase();
-
-  if (ua.includes("edg/")) return "edge";
-  if (ua.includes("chrome")) return "chrome";
-  if (ua.includes("firefox")) return "firefox";
-  if (ua.includes("safari") && !ua.includes("chrome")) return "safari";
-  return "unknown";
-}
-
-// Check if using a secure context
-// Note: localhost and 127.0.0.1 are treated as secure contexts by browsers
-function isSecureContext() {
-  return window.isSecureContext;
-}
-
 // Check WebGPU support and update global flag
 async function checkWebGPUSupport() {
   const hasWebGPUApi = !!navigator.gpu;
@@ -147,107 +108,17 @@ async function checkWebGPUSupport() {
   return false;
 }
 
-// Tell the user the display uses WebGL. That works well, so it is shown as
-// information, with how to get WebGPU folded away for whoever wants it.
-function showWebGPUWarning() {
-  const warningDiv = document.getElementById("webgpu_warning");
-  if (!warningDiv) return;
-
-  const os = detectOS();
-  const browser = detectBrowser();
-  const isSecure = isSecureContext();
-
-  warningDiv.style.display = "block";
-  warningDiv.className = "myr_rendering_info";
-  warningDiv.innerHTML = "";
-
-  van.add(warningDiv, div({ class: "myr_info_title" }, "Radar display uses WebGL"));
-  van.add(
-    warningDiv,
-    p(
-      "WebGPU is not available in this browser, so the radar display uses WebGL, which works fine. WebGPU can lower CPU use on some devices."
-    )
-  );
-
-  const content = div({ class: "myr_warning_content" });
-  van.add(warningDiv, details(summary("How to enable WebGPU"), content));
-
-  // Secure context warning (if not secure)
-  if (!isSecure) {
-    const hostname = window.location.hostname;
-    const port = window.location.port || "80";
-    const isMobile = os === "ios" || os === "android";
-
-    van.add(
-      content,
-      div(
-        { class: "myr_warning_item myr_warning_https" },
-        strong("Use a secure address"),
-        p(
-          'Browsers only offer WebGPU on HTTPS or localhost. This page is on HTTP at "',
-          hostname,
-          '".'
-        ),
-        p("Options:"),
-        div(
-          { class: "myr_warning_options" },
-          // Only show localhost option for desktop (SignalK won't run on mobile)
-          !isMobile
-            ? div(
-                { class: "myr_warning_option" },
-                strong("Option 1 (easiest): "),
-                "Access via localhost instead:",
-                div(
-                  { class: "myr_code_block" },
-                  p(
-                    code("http://localhost:" + port),
-                    " or ",
-                    code("http://127.0.0.1:" + port)
-                  ),
-                  p(
-                    { class: "myr_note" },
-                    "Browsers treat localhost as a secure context"
-                  )
-                )
-              )
-            : null,
-          div(
-            { class: "myr_warning_option" },
-            strong(isMobile ? "Option 1: " : "Option 2: "),
-            "Add this site to browser exceptions:",
-            getInsecureOriginInstructions(browser, os)
-          ),
-          div(
-            { class: "myr_warning_option" },
-            strong(isMobile ? "Option 2: " : "Option 3: "),
-            "Use HTTPS (requires server configuration)"
-          )
-        )
-      )
-    );
-  }
-
-  // Always show browser-specific WebGPU/hardware acceleration instructions
-  van.add(
-    content,
-    div(
-      { class: "myr_warning_item" },
-      strong("Enable WebGPU / Hardware Acceleration"),
-      getBrowserInstructions(browser, os)
-    )
-  );
-}
-
-// Show info about rendering methods when WebGPU is available
+// Explain the two display links a radar gets when this browser offers WebGPU.
+// Without WebGPU the display uses WebGL and there is only one link, so there
+// is nothing to explain.
 function showRenderingInfo() {
-  const infoDiv = document.getElementById("webgpu_warning");
+  const infoDiv = document.getElementById("rendering_info");
   if (!infoDiv) return;
 
-  infoDiv.style.display = "block";
-  infoDiv.className = "myr_rendering_info";
+  infoDiv.hidden = false;
   infoDiv.innerHTML = "";
 
-  van.add(infoDiv, div({ class: "myr_info_title" }, "Rendering Options"));
+  van.add(infoDiv, div({ class: "myr_info_title" }, "Display Options"));
   van.add(
     infoDiv,
     div(
@@ -255,219 +126,17 @@ function showRenderingInfo() {
       div(
         { class: "myr_render_option" },
         strong("Open Radar Display"),
-        " (Recommended)",
-        p(
-          "Uses WebGPU for GPU-accelerated rendering. More efficient, lower CPU usage, smoother display."
-        )
+        p("Draws the radar with WebGPU.")
       ),
       div(
         { class: "myr_render_option" },
-        strong("Alternate Radar Display"),
+        strong("Alternate Display"),
         p(
-          "Uses WebGL for rendering. Compatible fallback for systems without WebGPU support."
+          "Draws the radar with WebGL. Both show the same picture; try this one if the display does not work well on this device."
         )
       )
     )
   );
-}
-
-function getInsecureOriginInstructions(browser, os) {
-  const origin = window.location.origin;
-
-  // iOS Safari has no way to add insecure origin exceptions
-  if (os === "ios") {
-    return div(
-      { class: "myr_code_block" },
-      p("Safari on iOS/iPadOS does not support insecure origin exceptions."),
-      p("Alternatives:"),
-      p("• Configure HTTPS on your SignalK server"),
-      p("• Use a tunneling service (e.g., ngrok) to get an HTTPS URL"),
-      p("• Access from a desktop browser where you can set the flag")
-    );
-  }
-
-  // Android Chrome
-  if (os === "android" && browser === "chrome") {
-    return div(
-      { class: "myr_code_block" },
-      p("1. Open Chrome on your Android device"),
-      p(
-        "2. Go to: ",
-        code("chrome://flags/#unsafely-treat-insecure-origin-as-secure")
-      ),
-      p("3. Add: ", code(origin)),
-      p('4. Set to "Enabled"'),
-      p('5. Tap "Relaunch"')
-    );
-  }
-
-  switch (browser) {
-    case "chrome":
-    case "edge":
-      const flagPrefix = browser === "edge" ? "edge" : "chrome";
-      const flagUrl = `${flagPrefix}://flags/#unsafely-treat-insecure-origin-as-secure`;
-      return div(
-        { class: "myr_code_block" },
-        p("1. Copy and paste this into your address bar:"),
-        p(a({ href: flagUrl, class: "myr_flag_link" }, code(flagUrl))),
-        p("2. In the text field, add: ", code(origin)),
-        p('3. Set dropdown to "Enabled"'),
-        p('4. Click "Relaunch" at the bottom')
-      );
-    case "firefox":
-      return div(
-        { class: "myr_code_block" },
-        p(
-          "1. Open: ",
-          a(
-            { href: "about:config", class: "myr_flag_link" },
-            code("about:config")
-          )
-        ),
-        p('2. Click "Accept the Risk and Continue"'),
-        p("3. Search for: ", code("dom.securecontext.allowlist")),
-        p("4. Click the + button to add: ", code(window.location.hostname)),
-        p("5. Restart Firefox")
-      );
-    default:
-      return div(
-        { class: "myr_code_block" },
-        p("Check your browser settings for allowing insecure origins.")
-      );
-  }
-}
-
-function getBrowserInstructions(browser, os) {
-  // iOS/iPadOS Safari
-  if (browser === "safari" && os === "ios") {
-    return div(
-      { class: "myr_code_block" },
-      p("Safari on iOS/iPadOS 17+:"),
-      p("1. Open ", strong("Settings"), " app"),
-      p("2. Scroll down and tap ", strong("Safari")),
-      p("3. Scroll down and tap ", strong("Advanced")),
-      p("4. Tap ", strong("Feature Flags")),
-      p("5. Enable ", strong("WebGPU")),
-      p("6. Return to Safari and reload this page"),
-      p({ class: "myr_note" }, "Note: Requires iOS/iPadOS 17 or later.")
-    );
-  }
-
-  switch (browser) {
-    case "chrome":
-      return div(
-        { class: "myr_code_block" },
-        p("Chrome should have WebGPU enabled by default (v113+)."),
-        p("If not working, try:"),
-        p("1. Open: ", code("chrome://flags/#enable-unsafe-webgpu")),
-        p('2. Set to "Enabled"'),
-        p("3. Relaunch Chrome"),
-        os === "linux"
-          ? p(
-              { class: "myr_note" },
-              "Note: On Linux, you may need Vulkan drivers installed."
-            )
-          : null
-      );
-    case "edge":
-      return div(
-        { class: "myr_code_block" },
-        p("Edge should have WebGPU enabled by default."),
-        p("If not working, try:"),
-        p("1. Open: ", code("edge://flags/#enable-unsafe-webgpu")),
-        p('2. Set to "Enabled"'),
-        p("3. Relaunch Edge")
-      );
-    case "firefox":
-      return div(
-        { class: "myr_code_block" },
-        p("Firefox WebGPU is experimental:"),
-        p("1. Open: ", code("about:config")),
-        p("2. Search for: ", code("dom.webgpu.enabled")),
-        p("3. Set to: ", code("true")),
-        p("4. Restart Firefox"),
-        p(
-          { class: "myr_note" },
-          "Note: Firefox WebGPU support is still in development."
-        )
-      );
-    case "safari":
-      return div(
-        { class: "myr_code_block" },
-        p("Safari WebGPU (macOS 14+):"),
-        p("1. Open Safari menu > Settings"),
-        p("2. Go to Advanced tab"),
-        p('3. Check "Show features for web developers"'),
-        p("4. Go to Feature Flags tab"),
-        p('5. Enable "WebGPU"'),
-        p("6. Restart Safari")
-      );
-    default:
-      return div(
-        { class: "myr_code_block" },
-        p("WebGPU requires a modern browser:"),
-        p("- Chrome 113+ (recommended)"),
-        p("- Edge 113+"),
-        p("- Safari 17+ (macOS/iOS)"),
-        p("- Firefox Nightly (experimental)")
-      );
-  }
-}
-
-function getHardwareAccelerationInstructions(browser, os) {
-  // iOS/iPadOS - no hardware acceleration toggle
-  if (os === "ios") {
-    return div(
-      { class: "myr_code_block" },
-      p("On iOS/iPadOS, hardware acceleration cannot be disabled."),
-      p("If WebGPU is not working:"),
-      p("• Ensure you have iOS/iPadOS 17 or later"),
-      p("• Try closing and reopening Safari"),
-      p("• Restart your device")
-    );
-  }
-
-  switch (browser) {
-    case "chrome":
-      return div(
-        { class: "myr_code_block" },
-        p("1. Open: ", code("chrome://settings/system")),
-        p('2. Enable "Use graphics acceleration when available"'),
-        p("3. Relaunch Chrome")
-      );
-    case "edge":
-      return div(
-        { class: "myr_code_block" },
-        p("1. Open: ", code("edge://settings/system")),
-        p('2. Enable "Use graphics acceleration when available"'),
-        p("3. Relaunch Edge")
-      );
-    case "firefox":
-      return div(
-        { class: "myr_code_block" },
-        p("1. Open: ", code("about:preferences")),
-        p('2. Scroll to "Performance"'),
-        p('3. Uncheck "Use recommended performance settings"'),
-        p('4. Check "Use hardware acceleration when available"'),
-        p("5. Restart Firefox")
-      );
-    case "safari":
-      return div(
-        { class: "myr_code_block" },
-        p("Safari uses hardware acceleration by default on macOS."),
-        p("If WebGPU is not working:"),
-        p("• Ensure you have macOS 14 (Sonoma) or later"),
-        p("• Check that WebGPU is enabled in Feature Flags"),
-        p("• Try restarting Safari")
-      );
-    default:
-      return div(
-        { class: "myr_code_block" },
-        p('Check your browser settings for "Hardware acceleration"'),
-        p('or "Use GPU" and ensure it is enabled.'),
-        p("Then restart the browser.")
-      );
-  }
 }
 
 const RadarEntry = (radar) => {
@@ -1054,11 +723,8 @@ window.onload = async function () {
   // Check WebGPU support first
   const hasWebGPU = await checkWebGPUSupport();
 
-  // Show appropriate info/warning based on WebGPU availability
   if (hasWebGPU) {
     showRenderingInfo();
-  } else {
-    showWebGPUWarning();
   }
 
   // Detect mode

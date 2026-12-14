@@ -1947,7 +1947,6 @@ function showRendererError(rendererName) {
           <p>- Use a modern browser (Chrome, Firefox, Edge, Safari)</p>
           <p>- Enable hardware acceleration in browser settings</p>
           <p>- Update your graphics drivers</p>
-          <p>- See the <a href="index.html" class="myr_flag_link">radar list page</a> for detailed setup instructions</p>
         </div>
       </div>
 
