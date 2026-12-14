@@ -550,6 +550,7 @@ impl RaymarineLocator {
                         }
                     }
                     protocol::beacon56::RD
+                    | protocol::beacon56::RD_ANALOG_ALT
                     | protocol::beacon56::RD_DOME
                     | protocol::beacon56::RD_HD => {
                         let model = BaseModel::RD;
@@ -557,13 +558,14 @@ impl RaymarineLocator {
                         // ("Ethernet Dome", "Digital Radar"); the analog RD
                         // beacon's model field holds other data that may
                         // happen to decode as a string.
-                        let model_name = Some(if subtype != protocol::beacon56::RD {
-                            c_string(&data.model_name)
+                        let model_name = Some(match subtype {
+                            protocol::beacon56::RD | protocol::beacon56::RD_ANALOG_ALT => {
+                                model.to_string()
+                            }
+                            _ => c_string(&data.model_name)
                                 .filter(|s| !s.is_empty())
                                 .map(String::from)
-                                .unwrap_or_else(|| model.to_string())
-                        } else {
-                            model.to_string()
+                                .unwrap_or_else(|| model.to_string()),
                         });
 
                         if self
@@ -1479,22 +1481,31 @@ mod tests {
         // The model field of an analog RD identity beacon holds other data;
         // even when its bytes happen to decode as a string they must not
         // become the model name — only RD_DOME carries a real model string.
-        let args = Cli::parse_from(["mayara-server"]);
-        let mut locator = RaymarineLocator::new(args);
+        // An E120 Classic sends the analog identity with either subtype
+        // (#579, #926).
+        for subtype in [protocol::beacon56::RD, protocol::beacon56::RD_ANALOG_ALT] {
+            let args = Cli::parse_from(["mayara-server"]);
+            let mut locator = RaymarineLocator::new(args);
 
-        let mut beacon = [0u8; protocol::beacon56::LEN];
-        beacon[0..4].copy_from_slice(&protocol::beacon56::TYPE_IDENTITY.to_le_bytes());
-        beacon[4..8].copy_from_slice(&protocol::beacon56::RD.to_le_bytes());
-        beacon[8..12].copy_from_slice(&0x11223344u32.to_le_bytes());
-        beacon[20..26].copy_from_slice(b"133742");
+            let mut beacon = [0u8; protocol::beacon56::LEN];
+            beacon[0..4].copy_from_slice(&protocol::beacon56::TYPE_IDENTITY.to_le_bytes());
+            beacon[4..8].copy_from_slice(&subtype.to_le_bytes());
+            beacon[8..12].copy_from_slice(&0x11223344u32.to_le_bytes());
+            beacon[20..26].copy_from_slice(b"133742");
 
-        let src = Ipv4Addr::new(10, 0, 234, 47);
-        locator.process_beacon_56_report(&beacon, &src).unwrap();
-        let state = locator
-            .ids
-            .get(&0x11223344)
-            .expect("RD identity beacon must register its link_id");
-        assert_eq!(state.model_name.as_deref(), Some("RD"));
+            let src = Ipv4Addr::new(10, 0, 234, 47);
+            locator.process_beacon_56_report(&beacon, &src).unwrap();
+            let state = locator
+                .ids
+                .get(&0x11223344)
+                .unwrap_or_else(|| panic!("subtype {subtype:#x} must register its link_id"));
+            assert_eq!(state.model, BaseModel::RD);
+            assert_eq!(
+                state.model_name.as_deref(),
+                Some("RD"),
+                "subtype {subtype:#x}"
+            );
+        }
     }
 
     #[test]

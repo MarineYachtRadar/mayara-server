@@ -12,6 +12,7 @@
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
+use std::time::Duration;
 
 use mayara::pcap::{PcapPacket, parse_file, write_file_if_changed};
 
@@ -91,6 +92,18 @@ fn main() {
         &fixture_dir.join("raymarine-e120-classic.pcap.gz"),
         &|p| p.dst_addr.port() == 5800 || p.dst_addr.port() == 2562,
         500,
+    );
+
+    // Raymarine E120 Classic publishing a cabled analogue RD424 radome over
+    // SeaTalkHS: beacons (224.0.0.1:5800) + the radar service
+    // (224.29.148.101:2564). Capture from MarineYachtRadar/mayara-server#926;
+    // this MFD's identity beacon has subtype 0x00. The radar sits in standby
+    // for the first 20 s, so the window opens once it transmits.
+    generate_fixture(
+        &base.join("raymarine/Raymarine_E-120_Analogue/spidgrou/e120-rd424.pcap.gz"),
+        &fixture_dir.join("raymarine-e120-rd424.pcap.gz"),
+        &|p| E120_RD424_WINDOW.contains(&p.timestamp) && matches!(p.dst_addr.port(), 5800 | 2564),
+        usize::MAX,
     );
 
     // Navico: discovery beacons (236.6.7.5:6878 or 236.6.7.4:6768) +
@@ -230,6 +243,12 @@ fn navico_filter(p: &PcapPacket) -> bool {
     // plus 239.238.55.x (HALO heading info)
     (ip[0] == 236 && ip[1] == 6) || (ip[0] == 239 && ip[1] == 238 && ip[2] == 55)
 }
+
+/// The part of the #926 capture kept: from shortly after the E120 starts
+/// transmitting, long enough for a beacon cycle, a report cycle and a
+/// revolution of spokes.
+const E120_RD424_WINDOW: std::ops::Range<Duration> =
+    Duration::from_secs(22)..Duration::from_secs(25);
 
 /// The MDS-51R in the lab, at the address every Koden radar has.
 const KODEN_RADAR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 168, 0, 1), 10001);
