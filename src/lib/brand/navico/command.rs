@@ -223,17 +223,20 @@ impl Command {
     }
 
     /// The sea command choosing automatic setting `choice` on a model with
-    /// a choice of them, which also turns Sea's Auto on. The choice is kept
-    /// at once: a Sea request made before the radar reports it reads it
-    /// back, and must not revert to the old one. The radar's next report
-    /// overwrites it either way.
+    /// a choice of them, which also turns Sea's Auto on.
     fn choose_sea_auto(controls: &SharedControls, choice: f64) -> ControlCommand {
         let sea = controls
             .get(&ControlId::Sea)
             .and_then(|c| c.as_f64())
             .unwrap_or(0.);
-        let _ = controls.set_value(&ControlId::SeaState, choice.into());
         Self::sea_command(true, Some(choice), sea)
+    }
+
+    /// Keep a sent automatic sea setting at once: a Sea request made before
+    /// the radar reports it reads it back, and must not revert to the old
+    /// one. The radar's next report overwrites it either way.
+    fn keep_sea_auto_choice(controls: &SharedControls, choice: f64) {
+        let _ = controls.set_value(&ControlId::SeaState, choice.into());
     }
 
     /// The automatic sea setting a Sea request with Auto on carries.
@@ -604,6 +607,9 @@ impl CommandSender for Command {
 
         log::debug!("{}: Send command {:02X?}", self.info.key(), cmd);
         self.send(&cmd).await?;
+        if cv.id == ControlId::SeaState && !self.model.is_halo() {
+            Self::keep_sea_auto_choice(controls, value);
+        }
 
         if self.fake_errors && cv.id == ControlId::Rain && value > 10. {
             return Self::generate_fake_error(value as i32);
@@ -910,6 +916,7 @@ mod tests {
         let controls = gen4_controls();
         const OFFSHORE: f64 = 1.;
         Command::choose_sea_auto(&controls, OFFSHORE);
+        Command::keep_sea_auto_choice(&controls, OFFSHORE);
 
         let sea = Command::sea_command(true, Command::sea_auto_mode(&controls), 70.);
         assert_eq!(
