@@ -22,6 +22,9 @@ pub(crate) struct Voyage {
     pub own_ship: &'static str,
     /// Every AIS report: `t_ms,mmsi,lat,lon,cog_deg,sog_ms`.
     pub ais: &'static str,
+    /// Reports to leave out, as `(mmsi, t_ms)`: ones that arrived so late
+    /// that their position is no longer the vessel's.
+    pub late_ais: &'static [(u32, u64)],
     pub brand: mayara::Brand,
     /// How much of the capture's start is replayed to discover the radars.
     pub discovery: Duration,
@@ -39,12 +42,20 @@ pub(crate) struct Voyage {
     pub land_m: f64,
     /// A vessel counts as in view out to this range on the scored radar.
     pub in_view_m: f64,
+    /// True bearings between which the radar sees, clockwise; all round when
+    /// `None`.
+    pub in_view_deg: Option<(f64, f64)>,
+    /// The bow's true bearing on a radar that stands still and sends no
+    /// heading with its spokes.
+    pub fixed_heading_deg: Option<f64>,
 }
 
 /// How far an AIS track is extrapolated past its last report.
 const AIS_COAST_MS: u64 = 120_000;
-/// A track's speed is judged once it has had this long to settle.
+/// A track's speed and course are judged once it has had this long to settle.
 const SETTLED_MS: u64 = 60_000;
+/// A vessel slower than this has no course worth scoring.
+const UNDER_WAY_MS: f64 = 0.5;
 /// Coverage is counted in bins of this length.
 const COVERAGE_BIN_MS: u64 = 10_000;
 /// A track this close to the antenna is on own ship, or on a boat alongside.
@@ -66,7 +77,7 @@ fn recordings(voyage: &Voyage) -> Option<PathBuf> {
     None
 }
 
-fn test_args(pcap: &Path, brand: mayara::Brand) -> Cli {
+fn test_args(pcap: &Path, voyage: &Voyage, own: &[NavFix]) -> Cli {
     Cli {
         verbose: <clap_verbosity_flag::Verbosity<clap_verbosity_flag::InfoLevel>>::default(),
         port: 0,
@@ -74,7 +85,7 @@ fn test_args(pcap: &Path, brand: mayara::Brand) -> Cli {
         tls_key: None,
         parent: None,
         interface: None,
-        brand: Some(brand),
+        brand: Some(voyage.brand),
         targets: TargetMode::Arpa,
         navigation_address: None,
         nmea0183: false,
@@ -85,7 +96,9 @@ fn test_args(pcap: &Path, brand: mayara::Brand) -> Cli {
         fake_errors: false,
         allow_wifi: false,
         stationary: false,
-        static_position: None,
+        static_position: voyage
+            .fixed_heading_deg
+            .map(|heading| vec![own[0].lat, own[0].lon, heading]),
         multiple_radar: false,
         openapi: false,
         transmit: false,
@@ -151,16 +164,18 @@ struct Fix {
 fn ais(dir: &Path, voyage: &Voyage) -> BTreeMap<u32, Vec<Fix>> {
     let mut vessels: BTreeMap<u32, Vec<Fix>> = BTreeMap::new();
     for r in csv_rows(&dir.join(voyage.ais)) {
-        vessels
-            .entry(num(&r, "mmsi") as u32)
-            .or_default()
-            .push(Fix {
-                t: num(&r, "t_ms") as u64,
-                lat: num(&r, "lat"),
-                lon: num(&r, "lon"),
-                cog: num(&r, "cog_deg").to_radians(),
-                sog: num(&r, "sog_ms"),
-            });
+        let mmsi = num(&r, "mmsi") as u32;
+        let t = num(&r, "t_ms") as u64;
+        if voyage.late_ais.contains(&(mmsi, t)) {
+            continue;
+        }
+        vessels.entry(mmsi).or_default().push(Fix {
+            t,
+            lat: num(&r, "lat"),
+            lon: num(&r, "lon"),
+            cog: num(&r, "cog_deg").to_radians(),
+            sog: num(&r, "sog_ms"),
+        });
     }
     for fixes in vessels.values_mut() {
         fixes.sort_by_key(|f| f.t);
@@ -201,9 +216,25 @@ fn position_at(fixes: &[Fix], t: u64) -> Option<(f64, f64)> {
     }
 }
 
-fn speed_at(fixes: &[Fix], t: u64) -> Option<f64> {
+fn last_report(fixes: &[Fix], t: u64) -> Option<&Fix> {
     let i = fixes.partition_point(|f| f.t <= t);
-    fixes.get(i.saturating_sub(1)).map(|f| f.sog)
+    fixes.get(i.saturating_sub(1))
+}
+
+/// Whether a position `north` and `east` metres from the radar is within its
+/// range and the sector it sees.
+fn is_in_view(voyage: &Voyage, (north, east): (f64, f64)) -> bool {
+    let bearing = east.atan2(north).to_degrees();
+    north.hypot(east) <= voyage.in_view_m
+        && voyage.in_view_deg.is_none_or(|(from, to)| {
+            (bearing - from).rem_euclid(360.0) <= (to - from).rem_euclid(360.0)
+        })
+}
+
+/// The angle between two courses, in degrees.
+fn course_error_deg(a: f64, b: f64) -> f64 {
+    let d = (a - b).to_degrees().rem_euclid(360.0);
+    d.min(360.0 - d)
 }
 
 /// One report of one track, as mayara broadcast it.
@@ -215,6 +246,7 @@ struct Sample {
     lat: f64,
     lon: f64,
     sog: Option<f64>,
+    cog: Option<f64>,
 }
 
 fn samples_from(delta: &Value, radar: &str, out: &mut Vec<Sample>) {
@@ -245,15 +277,13 @@ fn samples_from(delta: &Value, radar: &str, out: &mut Vec<Sample>) {
                 lat,
                 lon,
                 sog: t["motion"]["speed"].as_f64(),
+                cog: t["motion"]["course"].as_f64(),
             });
         }
     }
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
-    if v.is_empty() {
-        return f64::NAN;
-    }
     v.sort_by(f64::total_cmp);
     v[v.len() / 2]
 }
@@ -322,63 +352,71 @@ fn score(
                 s.tracking && ids.contains(&s.id) && m.is_some_and(|m| group.contains(&m.0))
             })
             .collect();
-        // In view: AIS puts the vessel within range of the radar.
-        let start = ours.iter().map(|(s, _)| s.t).min().unwrap_or(u64::MAX);
+        let in_view = |t: u64| {
+            group.iter().any(|m| {
+                position_at(&vessels[m], t)
+                    .is_some_and(|p| is_in_view(voyage, offset_m(own_at(t), p)))
+            })
+        };
         let end = own.last().unwrap().time_ms;
-        let mut bins = 0;
-        let mut covered = 0;
-        let mut t = start;
-        while t < end {
-            let in_view = group.iter().any(|m| {
-                position_at(&vessels[m], t).is_some_and(|p| {
-                    let (n, e) = offset_m(own_at(t), p);
-                    n.hypot(e) <= voyage.in_view_m
-                })
-            });
-            if in_view {
-                bins += 1;
-                if ours
-                    .iter()
-                    .any(|(s, _)| s.t >= t && s.t < t + COVERAGE_BIN_MS)
-                {
-                    covered += 1;
-                }
-            }
-            t += COVERAGE_BIN_MS;
-        }
-        let truth_speed = |s: &Sample| speed_at(&vessels[&group[0]], s.t);
-        let settled_sog: Vec<f64> = ours
+        let bins = |from: u64| (from..end).step_by(COVERAGE_BIN_MS as usize);
+        let first_tracked = ours.iter().map(|(s, _)| s.t).min();
+        let tracked_bins: Vec<u64> = bins(first_tracked.unwrap_or(end))
+            .filter(|t| in_view(*t))
+            .collect();
+        let covered = tracked_bins
             .iter()
-            .filter(|(s, _)| s.t >= first_seen[&s.id] + SETTLED_MS)
-            .filter_map(|(s, _)| Some((s.sog? - truth_speed(s)?).abs()))
+            .filter(|t| {
+                ours.iter()
+                    .any(|(s, _)| (**t..**t + COVERAGE_BIN_MS).contains(&s.t))
+            })
+            .count();
+        let truth = |s: &Sample| last_report(&vessels[&group[0]], s.t);
+        let sog_error = |s: &Sample| Some((s.sog? - truth(s)?.sog).abs());
+        let settled = || {
+            ours.iter()
+                .map(|(s, _)| *s)
+                .filter(|s| s.t >= first_seen[&s.id] + SETTLED_MS)
+        };
+        let settled_sog: Vec<f64> = settled().filter_map(sog_error).collect();
+        let settled_cog: Vec<f64> = settled()
+            .filter_map(|s| {
+                let truth = truth(s).filter(|f| f.sog >= UNDER_WAY_MS)?;
+                Some(course_error_deg(s.cog?, truth.cog))
+            })
             .collect();
         let promoted_sog: Vec<f64> = ids
             .iter()
-            .filter_map(|id| {
-                let s = ours.iter().find(|(s, _)| s.id == *id)?.0;
-                Some((s.sog? - truth_speed(s)?).abs())
-            })
+            .filter_map(|id| sog_error(ours.iter().find(|(s, _)| s.id == *id)?.0))
             .collect();
         scores.insert(format!("{name}.track_ids"), (ids.len() as f64, lower));
         scores.insert(
             format!("{name}.coverage"),
-            (covered as f64 / bins.max(1) as f64, higher),
+            (covered as f64 / tracked_bins.len().max(1) as f64, higher),
         );
-        scores.insert(
-            format!("{name}.position_error_m"),
+        if let Some(tracked) = first_tracked {
+            let entered = bins(own[0].time_ms)
+                .find(|t| in_view(*t))
+                .unwrap_or(tracked);
+            let delay = tracked.saturating_sub(entered) as f64 / 1000.0;
+            scores.insert(format!("{name}.delay_s"), (delay, lower));
+        }
+        // Only what was measured is a score: a vessel never tracked has no
+        // errors, a track that was lost too soon no settled ones, and a
+        // vessel lying still no course.
+        for (score, errors) in [
             (
-                median(ours.iter().map(|(_, m)| m.unwrap().1).collect()),
-                lower,
+                "position_error_m",
+                ours.iter().map(|(_, m)| m.unwrap().1).collect(),
             ),
-        );
-        scores.insert(
-            format!("{name}.settled_sog_error_ms"),
-            (median(settled_sog), lower),
-        );
-        scores.insert(
-            format!("{name}.sog_error_at_promotion_ms"),
-            (median(promoted_sog), lower),
-        );
+            ("settled_sog_error_ms", settled_sog),
+            ("settled_cog_error_deg", settled_cog),
+            ("sog_error_at_promotion_ms", promoted_sog),
+        ] {
+            if !errors.is_empty() {
+                scores.insert(format!("{name}.{score}"), (median(errors), lower));
+            }
+        }
     }
     let false_ids: Vec<u64> = label
         .iter()
@@ -440,6 +478,8 @@ fn tolerance(name: &str) -> f64 {
     match name.rsplit('.').next().unwrap() {
         "coverage" => 0.02,
         "position_error_m" => 10.0,
+        "delay_s" => 5.0,
+        "settled_cog_error_deg" => 2.0,
         "settled_sog_error_ms" | "sog_error_at_promotion_ms" | "max_sog_ms" => 0.2,
         "track_seconds" => 30.0,
         _ => 0.0,
@@ -532,7 +572,7 @@ pub(crate) async fn run(
     replay::init(&dir.join(voyage.pcap)).expect("init replay");
     replay::set_instant_timing();
     replay::use_capture_clock(own.clone(), voyage.discovery);
-    let args = test_args(&dir.join(voyage.pcap), voyage.brand);
+    let args = test_args(&dir.join(voyage.pcap), voyage, &own);
 
     Toplevel::new(async move |s: &mut SubsystemHandle| {
         let (radars, _) = mayara::start_session(s, args).await;
@@ -548,6 +588,9 @@ pub(crate) async fn run(
                         radars.get_by_key(voyage.radar_b),
                         radars.get_by_key(voyage.scored),
                     ) && scored.controls.model_name().is_some()
+                        // A radar is shown to clients once it has ranges;
+                        // before that it may still gain controls.
+                        && !scored.ranges.all.is_empty()
                     {
                         break (a, b);
                     }

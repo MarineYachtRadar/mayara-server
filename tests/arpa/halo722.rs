@@ -14,6 +14,7 @@ const VOYAGE: rig::Voyage = rig::Voyage {
     pcap: "halo20plus-722.pcap.gz",
     own_ship: "halo20plus-722-own-ship.csv",
     ais: "halo20plus-722-ais.csv",
+    late_ais: &[],
     brand: mayara::Brand::Navico,
     // The radar was in standby for the first 15 s of the capture: reports,
     // no spokes.
@@ -34,6 +35,8 @@ const VOYAGE: rig::Voyage = rig::Voyage {
     // On this voyage, a track that far from every vessel is the coast.
     land_m: 2000.0,
     in_view_m: 7000.0,
+    in_view_deg: None,
+    fixed_heading_deg: None,
 };
 
 /// Plays the voyage with `configure` applied to ranges A and B once they are
