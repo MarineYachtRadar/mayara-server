@@ -476,6 +476,11 @@ impl TargetTracker {
     /// must not be driven by blob arrivals: in open water a whole sweep can
     /// pass without a single echo, and every revolution-based timeout —
     /// lost, delete, deduplication — would stall with it.
+    #[cfg(test)]
+    pub(super) fn revolution_count(&self) -> u64 {
+        self.revolution_count
+    }
+
     pub fn complete_revolution(&mut self) {
         self.revolution_count += 1;
 

@@ -376,6 +376,11 @@
       "description": "Makes separation between targets more prominent"
     },
     {
+      "id": "targetTracking",
+      "name": "Target tracking",
+      "description": "Whether target tracking has the GPS position and true heading it needs"
+    },
+    {
       "id": "targetTrails",
       "name": "Target trails",
       "description": "Whether target trails are shown"
@@ -664,6 +669,16 @@
         "Low",
         "Medium",
         "Off"
+      ]
+    },
+    {
+      "control": "targetTracking",
+      "labels": [
+        "Available",
+        "CPA/TCPA unavailable: no speed and course over ground",
+        "Unavailable: no GPS position",
+        "Unavailable: no GPS position or true heading",
+        "Unavailable: no true heading"
       ]
     },
     {

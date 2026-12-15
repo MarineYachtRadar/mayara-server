@@ -480,10 +480,8 @@ pub(crate) struct NotificationValue {
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, ToSchema)]
 #[serde(rename_all = "lowercase")]
-// Warn / Alarm / Emergency exist to match the Signal K spec ordering
-// (Normal < Alert < Warn < Alarm < Emergency); they aren't constructed
-// yet but follow-up notification types (e.g. radar connection lost,
-// CPA/TCPA breach) will need them.
+// Emergency exists to match the Signal K spec ordering
+// (Normal < Alert < Warn < Alarm < Emergency); nothing raises it yet.
 #[allow(dead_code)]
 pub(crate) enum NotificationState {
     Normal,

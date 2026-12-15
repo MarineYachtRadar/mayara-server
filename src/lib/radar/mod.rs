@@ -41,7 +41,10 @@ use crate::radar::settings::{
     ControlDestination, ControlError, ControlId, ControlUpdate, ControlValue, SharedControls,
 };
 use crate::radar::spoke::{GenericSpoke, to_protobuf_spoke};
-use crate::radar::target::{BlobDetector, BlobMessage, SpokeContext, TrackerCommand, TrackerInput};
+use crate::radar::target::{
+    BlobDetector, BlobMessage, MissingInputs, SpokeContext, TrackerCommand, TrackerInput,
+    has_true_heading,
+};
 use crate::radar::trail::TrailBuffer;
 use crate::stream::SignalKDelta;
 use crate::{Brand, Cli, TargetMode};
@@ -378,6 +381,15 @@ fn now_millis() -> u64 {
     RADAR_EPOCH.elapsed().as_millis() as u64
 }
 
+/// `RadarInfo::last_revolution` of a radar that has not swept yet.
+const NO_REVOLUTION: u64 = u64::MAX;
+
+/// A radar that has not completed a revolution for this long is taken to be
+/// not sweeping, so the watchdog keeps its `targetTracking` current. Longer
+/// than a revolution at the usual 24 rpm and up; an even slower antenna only
+/// gets an extra check from the same computation, which cannot disagree.
+const SWEEP_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// The subsystems serving one radar, so that forgetting the radar stops them
 /// too. Shared via `Arc` so every clone of a `RadarInfo` sees the same list.
 #[derive(Clone, Default)]
@@ -483,6 +495,17 @@ pub struct RadarInfo {
     /// of every range. Decided per antenna by the watchdog
     /// (`SharedRadars::refresh_stand_down`), read via `stand_down()`.
     stand_down: Arc<AtomicBool>,
+
+    /// Milliseconds since [`RADAR_EPOCH`] of this radar's last antenna
+    /// revolution, [`NO_REVOLUTION`] before its first. Tells the watchdog
+    /// whether revolutions keep `targetTracking` current or it has to.
+    /// Shared via `Arc` like `last_input`.
+    last_revolution: Arc<AtomicU64>,
+
+    /// Whether the radar sent its own heading with its spokes at its last
+    /// revolution, as opposed to a bearing made from navdata's heading.
+    /// Kept through standby, where no spoke shows the radar's own heading.
+    last_sweep_had_radar_heading: Arc<AtomicBool>,
 
     /// The subsystems started for this radar; see [`track_task`](Self::track_task).
     tasks: RadarTasks,
@@ -676,6 +699,8 @@ impl RadarInfo {
             // auto-standby period after discovery, not at once.
             last_watched: Arc::new(AtomicU64::new(now_millis())),
             stand_down: Arc::new(AtomicBool::new(false)),
+            last_revolution: Arc::new(AtomicU64::new(NO_REVOLUTION)),
+            last_sweep_had_radar_heading: Arc::new(AtomicBool::new(false)),
             tasks: RadarTasks::default(),
         };
 
@@ -766,6 +791,59 @@ impl RadarInfo {
 
     fn set_stand_down(&self, stand_down: bool) {
         self.stand_down.store(stand_down, Ordering::Relaxed);
+    }
+
+    fn mark_revolution_at(&self, now: u64, had_radar_heading: bool) {
+        self.last_sweep_had_radar_heading
+            .store(had_radar_heading, Ordering::Relaxed);
+        self.last_revolution.store(now, Ordering::Relaxed);
+    }
+
+    /// Whether the antenna completed a revolution within [`SWEEP_TIMEOUT`].
+    fn sweeping_at(&self, now: u64) -> bool {
+        let last = self.last_revolution.load(Ordering::Relaxed);
+        last != NO_REVOLUTION && Duration::from_millis(now.saturating_sub(last)) < SWEEP_TIMEOUT
+    }
+
+    /// Own-ship position and what target tracking lacks right now. The one
+    /// computation behind `targetTracking`, whether a revolution or the
+    /// watchdog asks.
+    fn tracking_inputs(&self) -> (Option<GeoPosition>, MissingInputs) {
+        let radar_position = match spoke::own_ship_position() {
+            (Some(lat), Some(lon)) => Some(GeoPosition::new(lat, lon)),
+            _ => None,
+        };
+        let has_heading = has_true_heading(
+            crate::navdata::get_heading_true().is_some(),
+            self.last_sweep_had_radar_heading.load(Ordering::Relaxed),
+        );
+        let has_motion = crate::navdata::get_sog().is_some() && crate::navdata::get_cog().is_some();
+        let missing = MissingInputs::of(
+            radar_position.is_some(),
+            has_heading,
+            has_motion,
+            self.stationary,
+        );
+        (radar_position, missing)
+    }
+
+    /// Whether a guard zone or Doppler auto-track asks this radar for
+    /// targets, so that missing inputs matter.
+    fn tracking_requested(&self) -> bool {
+        let controls = &self.controls;
+        controls.doppler_auto_track()
+            || [ControlId::GuardZone1, ControlId::GuardZone2]
+                .iter()
+                .any(|id| controls.guard_zone(id).is_some_and(|zone| zone.enabled))
+    }
+
+    /// Publish whether tracking has what it needs. Clients hear of a change
+    /// only: an unchanged value is not sent again.
+    fn set_target_tracking(&self, missing: MissingInputs) {
+        let value = missing.target_tracking().into();
+        if let Err(e) = self.controls.set_value(&ControlId::TargetTracking, value) {
+            log::warn!("{}: cannot set target tracking: {}", self.key, e);
+        }
     }
 
     /// The key shared by every range of one antenna: a dual-range radar's
@@ -1294,6 +1372,38 @@ impl SharedRadars {
     fn note_client_request_at(&self, key: &str, cv: &ControlValue, now: u64) {
         if asks_to_transmit(cv) {
             self.hold_up_antenna_at(key, now);
+        }
+    }
+
+    /// Keep `targetTracking` and its notification current on every ARPA
+    /// radar that is not sweeping: without revolutions nothing else would,
+    /// and a GPS fix that returns in standby would go unnoticed until the
+    /// radar next transmits. A sweeping radar is left to its revolutions, so
+    /// the two never disagree. Called on a fixed cadence by the watchdog.
+    pub(crate) fn refresh_idle_target_tracking(&self) {
+        self.refresh_idle_target_tracking_at(now_millis());
+    }
+
+    fn refresh_idle_target_tracking_at(&self, now: u64) {
+        let radars = self.radars.read().unwrap();
+        let Some(arpa_tx) = radars.arpa_tx.as_ref() else {
+            return;
+        };
+        for info in radars
+            .info
+            .values()
+            .filter(|info| info.targets == TargetMode::Arpa && !info.sweeping_at(now))
+        {
+            let (_, missing) = info.tracking_inputs();
+            info.set_target_tracking(missing);
+            let inputs = TrackerInput::Inputs {
+                radar_key: info.key.clone(),
+                missing,
+                tracking_requested: info.tracking_requested(),
+            };
+            if arpa_tx.try_send(inputs).is_err() {
+                log::debug!("{}: tracker busy, inputs not reported", info.key);
+            }
         }
     }
 
@@ -1998,6 +2108,8 @@ pub(crate) struct CommonRadar {
     prev_angle: SpokeBearing,
     spoke_count: u32,
     max_spoke_length: u32,
+    /// Whether the last spoke came with the radar's own heading.
+    last_spoke_had_radar_heading: bool,
 
     /// Minimum spoke count before `send_spoke_message` actually broadcasts
     /// the accumulated batch. `0` disables batching (the default) so brands
@@ -2087,6 +2199,7 @@ impl CommonRadar {
             prev_angle: 0,
             spoke_count: 0,
             max_spoke_length: 0,
+            last_spoke_had_radar_heading: false,
             spoke_batch_threshold: 0,
             batch_range: None,
             exclusion_zones,
@@ -2479,16 +2592,20 @@ impl CommonRadar {
             // lost, delete and deduplication timeouts are all counted in
             // revolutions, and in open water a whole sweep can pass without
             // a single echo to carry the count forward.
+            self.info
+                .mark_revolution_at(now_millis(), self.last_spoke_had_radar_heading);
             if self.blob_detector.is_some()
                 && let Some(ref arpa_tx) = self.arpa_tx
             {
-                let (lat, lon) = spoke::own_ship_position();
+                let (radar_position, missing) = self.info.tracking_inputs();
+                // Always, not only while tracking is in use: a client greys
+                // out what needs tracking before anyone tries it.
+                self.info.set_target_tracking(missing);
                 let tick = TrackerInput::Revolution {
                     radar_key: self.key.clone(),
-                    radar_position: match (lat, lon) {
-                        (Some(lat), Some(lon)) => Some(GeoPosition::new(lat, lon)),
-                        _ => None,
-                    },
+                    radar_position,
+                    missing,
+                    tracking_requested: self.info.tracking_requested(),
                 };
                 // A dropped blob costs one echo; a dropped tick slows the
                 // clock itself, so say so rather than losing it silently.
@@ -2555,6 +2672,7 @@ impl CommonRadar {
             );
             self.spoke_count += 1;
             self.max_spoke_length = max(self.max_spoke_length, spoke.data.len() as u32);
+            self.last_spoke_had_radar_heading = heading.is_some();
 
             // Feed spoke to blob detector for target tracking
             if let Some(ref mut detector) = self.blob_detector {
@@ -3545,6 +3663,140 @@ mod tests {
 
         assert!(!a.stand_down() && !b.stand_down());
         assert_eq!(b.unwatched_for_at(later), Duration::ZERO);
+    }
+
+    /// The control is set from the same inputs as the tick the tracker
+    /// gets, each revolution, whether or not anything asks for tracking.
+    #[test]
+    fn a_revolution_sets_target_tracking() {
+        let radars = SharedRadars::new();
+        let info = test_helpers::radar_info(&radars, "TRACK", None);
+        assert!(info.controls.get(&ControlId::TargetTracking).is_some());
+        let control_update_rx = info.controls.control_update_subscribe();
+        let controls = info.controls.clone();
+        let (arpa_tx, mut arpa_rx) = mpsc::channel(4);
+        let args = <Cli as clap::Parser>::parse_from(["mayara-server"]);
+        let mut common = CommonRadar::new(
+            &args,
+            info.key(),
+            info,
+            radars,
+            control_update_rx,
+            false,
+            Some(arpa_tx),
+        );
+        let target_tracking = || {
+            controls
+                .get(&ControlId::TargetTracking)
+                .and_then(|c| c.value)
+        };
+
+        common.add_spoke(1000, 0, None, vec![0; 16]);
+        common.add_spoke(1000, 100, None, vec![0; 16]);
+        assert_eq!(target_tracking(), None, "no value before a revolution");
+
+        common.add_spoke(1000, 0, None, vec![0; 16]);
+        let Ok(TrackerInput::Revolution { missing, .. }) = arpa_rx.try_recv() else {
+            panic!("the revolution reached the tracker");
+        };
+        assert_eq!(target_tracking(), Some(missing.target_tracking() as f64));
+    }
+
+    fn idle_tracking_rig() -> (SharedRadars, RadarInfo, mpsc::Receiver<TrackerInput>) {
+        let radars = SharedRadars::new();
+        let (arpa_tx, arpa_rx) = mpsc::channel(4);
+        radars.set_arpa_tx(arpa_tx);
+        let info = radars
+            .add(test_helpers::radar_info(&radars, "IDLE", None))
+            .unwrap();
+        (radars, info, arpa_rx)
+    }
+
+    fn target_tracking_of(info: &RadarInfo) -> Option<f64> {
+        info.controls
+            .get(&ControlId::TargetTracking)
+            .and_then(|c| c.value)
+    }
+
+    /// Revolutions are the only source while the antenna sweeps, so the
+    /// watchdog never contradicts them.
+    #[test]
+    fn idle_target_tracking_leaves_a_sweeping_radar_alone() {
+        let (radars, info, mut arpa_rx) = idle_tracking_rig();
+        info.mark_revolution_at(1000, true);
+
+        let soon = 1000 + SWEEP_TIMEOUT.as_millis() as u64 - 1;
+        radars.refresh_idle_target_tracking_at(soon);
+
+        assert!(arpa_rx.try_recv().is_err());
+        assert_eq!(target_tracking_of(&info), None);
+    }
+
+    /// Once revolutions stop, the watchdog sets the control and tells the
+    /// tracker, without a revolution that would age its targets.
+    #[test]
+    fn idle_target_tracking_rechecks_a_radar_that_stopped_sweeping() {
+        let (radars, info, mut arpa_rx) = idle_tracking_rig();
+        info.mark_revolution_at(1000, true);
+
+        radars.refresh_idle_target_tracking_at(1000 + SWEEP_TIMEOUT.as_millis() as u64);
+
+        let Ok(TrackerInput::Inputs {
+            radar_key, missing, ..
+        }) = arpa_rx.try_recv()
+        else {
+            panic!("the inputs reached the tracker");
+        };
+        assert_eq!(radar_key, info.key());
+        assert!(!missing.heading, "the last sweep had the radar's heading");
+        assert_eq!(
+            target_tracking_of(&info),
+            Some(missing.target_tracking() as f64)
+        );
+    }
+
+    /// A radar found in standby gets a value without ever transmitting.
+    #[test]
+    fn idle_target_tracking_covers_a_radar_that_never_swept() {
+        let (radars, info, mut arpa_rx) = idle_tracking_rig();
+
+        radars.refresh_idle_target_tracking_at(0);
+
+        assert!(matches!(
+            arpa_rx.try_recv(),
+            Ok(TrackerInput::Inputs { .. })
+        ));
+        assert!(target_tracking_of(&info).is_some());
+    }
+
+    /// Only the radar's own heading outlasts the sweep. A bearing made from
+    /// navdata's heading is not the radar's, and once that heading expires
+    /// in standby, nothing is left to give echoes a true bearing.
+    #[test]
+    fn standby_keeps_only_a_heading_the_radar_sent() {
+        let sweep = |heading| {
+            let radars = SharedRadars::new();
+            let info = test_helpers::radar_info(&radars, "HDG", None);
+            let shared = info.clone();
+            let control_update_rx = info.controls.control_update_subscribe();
+            let args = <Cli as clap::Parser>::parse_from(["mayara-server"]);
+            let mut common = CommonRadar::new(
+                &args,
+                info.key(),
+                info,
+                radars,
+                control_update_rx,
+                false,
+                None,
+            );
+            for angle in [0, 100, 0] {
+                common.add_spoke(1000, angle, heading, vec![0; 16]);
+            }
+            shared.last_sweep_had_radar_heading.load(Ordering::Relaxed)
+        };
+
+        assert!(sweep(Some(0)), "the radar sent its heading");
+        assert!(!sweep(None), "the radar sent no heading");
     }
 
     mod test_helpers {

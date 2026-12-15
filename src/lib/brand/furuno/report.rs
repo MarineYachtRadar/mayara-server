@@ -1,6 +1,5 @@
 use anyhow::{Context, Error, bail};
 use num_traits::FromPrimitive;
-use std::f64::consts::TAU;
 use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -15,8 +14,8 @@ use super::protocol::{
     CommandId, DATA_BROADCAST_ADDRESS, ECHO_FLOOR, ENCODING_1_REPEAT_DEFAULT,
     ENCODING_3_REPEAT_DEFAULT, FurunoImoFrameHeader, FurunoTileFrameHeader,
     HEADING_ADJUST_FULL_TURN, HEADING_STATE_VALID, KEEP_ALIVE, PIXEL_VALUES, RadarModel,
-    SPOKE_ALIGNMENT_MASK, SPOKE_ANGLE_HIGH_MASK, SPOKE_LEN, SPOKES, TILE_MAGIC,
-    TILE_REPEAT_DEFAULT, TILE_SCALE, TX_CHANNEL_AUTO, WIRE_UNIT_KM, WIRE_UNIT_KYD, WIRE_UNIT_SM,
+    SPOKE_ALIGNMENT_MASK, SPOKE_ANGLE_HIGH_MASK, SPOKE_LEN, TILE_MAGIC, TILE_REPEAT_DEFAULT,
+    TILE_SCALE, TX_CHANNEL_AUTO, WIRE_UNIT_KM, WIRE_UNIT_KYD, WIRE_UNIT_SM,
     wire_index_to_meters_for_unit,
 };
 use super::settings;
@@ -2334,12 +2333,9 @@ impl FurunoReportReceiver {
                     .set(&ControlId::Power, Power::Transmit as u32 as f64, None);
         }
 
-        let heading: Option<u16> = if metadata.have_heading {
-            Some(heading)
-        } else {
-            let heading = crate::navdata::get_heading_true();
-            heading.map(|h| (h * SPOKES as f64 / TAU) as u16)
-        };
+        // Only the radar's own heading: the spoke falls back to navdata's
+        // itself, and standby must know which of the two it was.
+        let heading: Option<u16> = metadata.have_heading.then_some(heading);
 
         let mut data = vec![0; sweep.len()];
 
@@ -2545,6 +2541,7 @@ fn model_and_version<'a>(values: &[&'a str]) -> Option<(RadarModel, &'a str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::brand::furuno::SPOKES;
     use crate::radar::Legend;
     use clap::Parser;
     use std::net::{Ipv4Addr, SocketAddrV4};
