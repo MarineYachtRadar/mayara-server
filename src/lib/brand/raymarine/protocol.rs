@@ -165,7 +165,8 @@ pub(crate) const MSG_QUANTUM_FEATURES: u32 = 0x280007;
 /// Quantum parameters (per-range-channel tuning).
 pub(crate) const MSG_QUANTUM_PARAMETERS: u32 = 0x280008;
 
-/// Quantum Doppler status.
+/// Quantum Doppler status: the Doppler mode of each range channel (bytes 4
+/// and 5), then the auto-acquire mode (byte 6).
 pub(crate) const MSG_QUANTUM_DOPPLER_STATUS: u32 = 0x280030;
 
 // =============================================================================
@@ -359,6 +360,15 @@ pub(crate) const RLE_MARKER: u8 = 0x5c;
 // =============================================================================
 // Doppler pixel encoding
 // =============================================================================
+
+/// Doppler mode: mark approaching echoes only.
+pub(crate) const DOPPLER_MODE_APPROACHING: u8 = 0x01;
+
+/// Doppler mode: mark receding echoes only.
+pub(crate) const DOPPLER_MODE_RECEDING: u8 = 0x02;
+
+/// Doppler mode: mark both.
+pub(crate) const DOPPLER_MODE_BOTH: u8 = DOPPLER_MODE_APPROACHING | DOPPLER_MODE_RECEDING;
 
 /// Spoke pixel value for Doppler receding targets.
 pub(crate) const DOPPLER_RECEDING: u8 = 0xfe;

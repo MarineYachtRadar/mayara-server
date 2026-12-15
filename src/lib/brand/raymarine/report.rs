@@ -1121,6 +1121,39 @@ mod tests {
         );
     }
 
+    /// An MFD can have the radar mark only approaching or only receding
+    /// echoes. Doppler is on then too, and the radar's marked pixels must be
+    /// read as such rather than as its strongest echo.
+    #[test]
+    fn doppler_marking_one_direction_is_on() {
+        use crate::radar::settings::ControlId;
+
+        let mut receiver = test_receiver(/*doppler=*/ true);
+        crate::brand::raymarine::settings::offer_doppler_control(
+            &mut receiver.common.info.controls,
+            crate::brand::raymarine::BaseModel::Quantum,
+            true,
+        );
+
+        for (mode, on) in [(0x00, false), (0x01, true), (0x02, true), (0x03, true)] {
+            let mut report = doppler_status_report(false);
+            report[4] = mode;
+            super::quantum::process_doppler_report(&mut receiver, &report);
+            assert_eq!(receiver.doppler, on, "pixels, mode {mode}");
+            assert_eq!(
+                receiver
+                    .common
+                    .info
+                    .controls
+                    .get(&ControlId::Doppler)
+                    .and_then(|c| c.value())
+                    .and_then(|v| v.as_f64()),
+                Some(f64::from(on)),
+                "control, mode {mode}"
+            );
+        }
+    }
+
     /// After a restart a Quantum's ranges come from saved settings, so it is
     /// visible before it has said what it can do. Its control set must still
     /// wait for the features report, and get the Doppler control the radar
