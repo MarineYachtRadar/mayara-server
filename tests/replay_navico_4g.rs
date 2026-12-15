@@ -7,6 +7,7 @@
 
 mod common;
 
+use mayara::radar::settings::ControlId;
 use mayara::{Cli, replay};
 use std::path::Path;
 use std::time::Duration;
@@ -90,6 +91,12 @@ async fn replay_navico_4g() {
                             assert!(key.starts_with("nav"), "expected Navico key, got: {}", key);
                             assert_eq!(info.brand, mayara::Brand::Navico);
                             assert_eq!(info.controls.model_name().unwrap(), "4G");
+                            for id in [
+                                ControlId::TargetBoost,
+                                ControlId::LocalInterferenceRejection,
+                            ] {
+                                assert!(info.controls.contains_key(&id), "a 4G has {id}");
+                            }
                             assert!(!info.doppler, "4G should not support Doppler");
                             assert_eq!(info.spokes_per_revolution, 2048);
                             let spokes = common::collect_spokes(

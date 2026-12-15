@@ -7,8 +7,8 @@ use crate::{
     Cli,
     radar::RadarInfo,
     radar::settings::{
-        AutomaticValue, ControlId, HAS_AUTO_NOT_ADJUSTABLE, SharedControls, new_auto,
-        new_auto_standby, new_list, new_numeric, new_sector, new_string,
+        AutomaticValue, ControlBuilder, ControlId, HAS_AUTO_NOT_ADJUSTABLE, SharedControls,
+        new_auto, new_auto_standby, new_list, new_numeric, new_sector, new_string,
     },
     radar::units::Units,
     stream::SignalKDelta,
@@ -56,15 +56,9 @@ pub(crate) fn new(
         &["Off", "Low", "Medium", "High"],
     )
     .build(&mut controls);
-    new_list(
-        ControlId::LocalInterferenceRejection,
-        &["Off", "Low", "Medium", "High"],
-    )
-    .build(&mut controls);
     new_numeric(ControlId::Rain, 0., 100.)
         .wire_scale_factor(2.55, false)
         .build(&mut controls);
-    new_list(ControlId::TargetBoost, &["Off", "Low", "High"]).build(&mut controls);
     new_numeric(ControlId::TransmitTime, 0., 999999.)
         .read_only(true)
         .wire_units(Units::Hours)
@@ -88,6 +82,17 @@ pub(crate) fn new(
     new_auto_standby().build(&mut controls);
 
     SharedControls::new(radar_id, sk_client_tx, args, controls)
+}
+
+fn new_target_boost() -> ControlBuilder {
+    new_list(ControlId::TargetBoost, &["Off", "Low", "High"])
+}
+
+fn new_local_interference_rejection() -> ControlBuilder {
+    new_list(
+        ControlId::LocalInterferenceRejection,
+        &["Off", "Low", "Medium", "High"],
+    )
 }
 
 pub(crate) fn update_when_model_known(
@@ -122,6 +127,12 @@ pub(crate) fn update_when_model_known(
             user_name.push_str(dual);
         }
         controls.set_user_name(user_name);
+    }
+
+    // A HALO declares whether it has these in its capability report
+    if !model.is_halo() {
+        controls.add(new_target_boost());
+        controls.add(new_local_interference_rejection());
     }
 
     if model.is_halo() {
@@ -235,10 +246,16 @@ pub(crate) fn update_from_capabilities(
         &ControlId::InterferenceRejection,
         caps.interference_reject_mask,
     );
-    controls.set_valid_values_bitmask(
-        &ControlId::LocalInterferenceRejection,
-        caps.local_interference_mask,
-    );
+    if caps.has_target_boost {
+        controls.add(new_target_boost());
+    }
+    if caps.has_local_interference_rejection {
+        controls.add(new_local_interference_rejection());
+        controls.set_valid_values_bitmask(
+            &ControlId::LocalInterferenceRejection,
+            caps.local_interference_mask,
+        );
+    }
 
     log::debug!("update_from_capabilities: refined controls from TLV");
 }
@@ -276,5 +293,59 @@ mod tests {
         let tx = tokio::sync::broadcast::Sender::new(1);
         let controls = new("nav1234".to_string(), tx, &args, None);
         assert_eq!(controls.auto_standby(), Some(Duration::from_secs(60)));
+    }
+
+    fn controls_for(model: Model, caps: Option<&[u8]>) -> SharedControls {
+        let args = Cli::parse_from(["mayara-server"]);
+        let info = crate::radar::ui_strings::radar_info(crate::Brand::Navico, &args, |id, tx| {
+            new(id, tx, &args, None)
+        });
+        let mut controls = info.controls.clone();
+        update_when_model_known(&mut controls, model, &info);
+        if let Some(caps) = caps {
+            let caps = super::super::capabilities::NavicoCapabilities::parse(caps);
+            update_from_capabilities(&mut controls, &caps);
+        }
+        controls
+    }
+
+    const BOOST_AND_LOCAL_IR: [ControlId; 2] = [
+        ControlId::TargetBoost,
+        ControlId::LocalInterferenceRejection,
+    ];
+
+    #[test]
+    fn broadband_radars_offer_boost_and_local_ir() {
+        for model in [Model::BR24, Model::Gen3, Model::Gen4] {
+            let controls = controls_for(model, None);
+            for id in BOOST_AND_LOCAL_IR {
+                assert!(controls.contains_key(&id), "{model} has {id}");
+            }
+        }
+    }
+
+    /// TLV types 5 and 12 as a HALO20+ sends them, flagged unavailable.
+    #[test]
+    fn halo_without_boost_and_local_ir_does_not_offer_them() {
+        let caps = [
+            0x05, 0x00, 0x05, 0x07, 0x00, 0x00, 0x02, 0x20, // target boost
+            0x0c, 0x00, 0x05, 0x0f, 0x00, 0x00, 0x03, 0x20, // local IR
+        ];
+        let controls = controls_for(Model::Halo20Plus, Some(&caps));
+        for id in BOOST_AND_LOCAL_IR {
+            assert!(!controls.contains_key(&id), "{id} is offered");
+        }
+    }
+
+    #[test]
+    fn halo_with_boost_and_local_ir_offers_them() {
+        let caps = [
+            0x05, 0x00, 0x05, 0x07, 0x00, 0x00, 0x82, 0x80, // target boost
+            0x0c, 0x00, 0x05, 0x0f, 0x00, 0x00, 0x83, 0x80, // local IR
+        ];
+        let controls = controls_for(Model::Halo20Plus, Some(&caps));
+        for id in BOOST_AND_LOCAL_IR {
+            assert!(controls.contains_key(&id), "{id} is not offered");
+        }
     }
 }

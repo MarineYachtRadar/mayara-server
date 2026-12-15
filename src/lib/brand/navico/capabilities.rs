@@ -38,8 +38,27 @@ pub(crate) struct NavicoCapabilities {
     pub instrumented_range_max_dm: u32,
     /// Bitmask of supported local interference rejection levels (TLV type 12).
     pub local_interference_mask: u8,
+    /// False when TLV type 5 flags target boost as unavailable.
+    pub has_target_boost: bool,
+    /// False when TLV type 12 flags local interference rejection as unavailable.
+    pub has_local_interference_rejection: bool,
     /// True if the radar is a dome (vs open array) (TLV type 10).
     pub is_dome: bool,
+}
+
+/// Offset of the flags byte in a level feature, `[mask:u8][_:3B][flags:u8]`.
+const LEVEL_FLAGS_OFFSET: usize = 4;
+/// Level feature flag of a control the radar does not have. Every HALO
+/// recorded sets it on target boost and local interference rejection, the
+/// two controls that a HALO20+ ignores; a HALO20 also sets it on beam
+/// sharpening and fast scan. The controls that the radar has carry 0x80
+/// instead while they are adjustable and nothing while a use mode locks them.
+const LEVEL_UNAVAILABLE: u8 = 0x20;
+
+fn level_available(payload: &[u8]) -> bool {
+    payload
+        .get(LEVEL_FLAGS_OFFSET)
+        .is_none_or(|flags| flags & LEVEL_UNAVAILABLE == 0)
 }
 
 impl NavicoCapabilities {
@@ -57,6 +76,8 @@ impl NavicoCapabilities {
             instrumented_range_min_dm: 0,
             instrumented_range_max_dm: 0,
             local_interference_mask: 0,
+            has_target_boost: true,
+            has_local_interference_rejection: true,
             is_dome: true,
         };
 
@@ -88,6 +109,7 @@ impl NavicoCapabilities {
                 }
                 tlv::TARGET_BOOST if !payload.is_empty() => {
                     caps.target_boost_mask = payload[0];
+                    caps.has_target_boost = level_available(payload);
                 }
                 tlv::BEAM_SHARPENING if !payload.is_empty() => {
                     caps.beam_sharpening_mask = payload[0];
@@ -111,6 +133,7 @@ impl NavicoCapabilities {
                 }
                 tlv::LOCAL_INTERFERENCE_REJECT if !payload.is_empty() => {
                     caps.local_interference_mask = payload[0];
+                    caps.has_local_interference_rejection = level_available(payload);
                 }
                 tlv::STC_CURVE => {
                     // Parsed but not currently used for control gating
@@ -240,6 +263,34 @@ mod tests {
         assert_eq!(caps.interference_reject_mask, 0x0F);
         assert_eq!(caps.noise_reject_mask, 0x07);
         assert_eq!(caps.scan_speed_mask, 0x0F);
+    }
+
+    /// Target boost and local interference rejection as every HALO recorded
+    /// declares them, flagged unavailable, next to an interference rejection
+    /// that the radar has.
+    #[test]
+    fn level_flagged_unavailable_is_not_offered() {
+        let data = [
+            0x03, 0x00, 0x05, 0x0f, 0x00, 0x00, 0x83, 0x80, // IR
+            0x05, 0x00, 0x05, 0x07, 0x00, 0x00, 0x02, 0x20, // target boost
+            0x0c, 0x00, 0x05, 0x0f, 0x00, 0x00, 0x03, 0x20, // local IR
+        ];
+        let caps = NavicoCapabilities::parse(&data);
+        assert!(!caps.has_target_boost);
+        assert!(!caps.has_local_interference_rejection);
+        assert_eq!(caps.interference_reject_mask, 0x0f);
+    }
+
+    /// A level that a use mode locks, flags 0x00, is still there.
+    #[test]
+    fn level_locked_by_mode_is_offered() {
+        let data = [
+            0x05, 0x00, 0x05, 0x07, 0x00, 0x00, 0x02, 0x00, // target boost
+            0x0c, 0x00, 0x05, 0x0f, 0x00, 0x00, 0x83, 0x80, // local IR
+        ];
+        let caps = NavicoCapabilities::parse(&data);
+        assert!(caps.has_target_boost);
+        assert!(caps.has_local_interference_rejection);
     }
 
     #[test]
