@@ -3,8 +3,10 @@
 //! This module tracks detected blobs across radar sweeps, maintaining
 //! active (confirmed) and acquiring (potential) target lists.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::f64::consts::{FRAC_PI_2, TAU};
+
+use nalgebra::{Matrix2, Matrix2x4, Matrix4, Vector2, Vector4};
 
 use super::manager::GUARD_ZONE_COUNT;
 use super::motion::{ImmMotionModel, MotionModel};
@@ -48,6 +50,18 @@ const DUPLICATE_MERGE_DISTANCE_M: f64 = 100.0;
 /// goes through, for a start two sweeps later. Younger targets are the ones
 /// the duplicate and merge passes may remove.
 pub(super) const MIN_UPDATES_FOR_TRACKING: u32 = 6;
+
+/// How far a target's last [`MIN_UPDATES_FOR_TRACKING`] fixes may stray from
+/// steady motion before it is confirmed, as their RMS distance from the best
+/// straight track in standard deviations of measurement error.
+///
+/// A vessel strays by measurement error alone, so by about 1, and by more
+/// than this in one window out of ten. A track that hops between the echoes
+/// of a reef or of moored boats, and so shows 20-50 knots where nothing
+/// moves (#849), mostly strays by 2 to 4. Scored on the recordings in
+/// `tests/arpa`: a higher limit lets more of those through, a lower one
+/// starts to delay real vessels.
+const MAX_MISFIT_SIGMAS: f64 = 1.3;
 
 /// Minimum number of updates before a target can be considered stationary.
 ///
@@ -188,6 +202,68 @@ pub struct TargetCandidate {
     pub source: CandidateSource,
 }
 
+/// One measured position of a target
+struct Fix {
+    time: u64,
+    position: GeoPosition,
+    covariance: PositionCovariance,
+}
+
+impl Fix {
+    fn new(candidate: &TargetCandidate) -> Self {
+        Fix {
+            time: candidate.time,
+            position: candidate.position,
+            covariance: candidate.position_covariance,
+        }
+    }
+}
+
+/// RMS distance of `fixes` from the straight, constant-speed track that fits
+/// them best, in standard deviations of their measurement error. Takes three
+/// fixes or more, since two always lie on a line, and is infinite for fixes
+/// that no one track fits best because they were all made at once.
+fn steady_motion_misfit(fixes: &VecDeque<Fix>) -> f64 {
+    let origin = &fixes[0];
+    // Each fix as its position in metres from the first, how a track's
+    // position and velocity (north, east) give it, and its weight
+    let measurements: Vec<(Vector2<f64>, Matrix2x4<f64>, Matrix2<f64>)> = fixes
+        .iter()
+        .map(|fix| {
+            let (north, east) = resolve_offset(&origin.position, &fix.position, 0.0);
+            let t = (fix.time as f64 - origin.time as f64) / 1000.0;
+            let PositionCovariance { nn, ee, ne } = fix.covariance;
+            (
+                Vector2::new(north, east),
+                Matrix2x4::new(1.0, 0.0, t, 0.0, 0.0, 1.0, 0.0, t),
+                // The inverse of the covariance
+                Matrix2::new(ee, -ne, -ne, nn) / (nn * ee - ne * ne),
+            )
+        })
+        .collect();
+
+    let mut information = Matrix4::zeros();
+    let mut weighted = Vector4::zeros();
+    for (position, model, weight) in &measurements {
+        information += model.transpose() * weight * model;
+        weighted += model.transpose() * weight * position;
+    }
+    let Some(track) = information.try_inverse().map(|inverse| inverse * weighted) else {
+        return f64::INFINITY;
+    };
+
+    let chi_squared: f64 = measurements
+        .iter()
+        .map(|(position, model, weight)| {
+            let error = position - model * track;
+            error.dot(&(weight * error))
+        })
+        .sum();
+    // Two coordinates per fix, less the position and velocity fitted to them
+    let degrees_of_freedom = (2 * fixes.len() - 4) as f64;
+    (chi_squared / degrees_of_freedom).sqrt()
+}
+
 /// A confirmed target being actively tracked
 pub struct ActiveTarget {
     /// Unique target ID
@@ -196,6 +272,9 @@ pub struct ActiveTarget {
     pub position: GeoPosition,
     /// Previous position (for initial COG calculation)
     prev_position: Option<GeoPosition>,
+    /// The last [`MIN_UPDATES_FOR_TRACKING`] fixes until the target is
+    /// confirmed, to tell a vessel from a track hopping between echoes
+    fixes: VecDeque<Fix>,
     /// Current size estimate
     pub size_meters: f64,
     /// Speed over ground (m/s), None until first update
@@ -265,6 +344,7 @@ impl ActiveTarget {
             id,
             position: candidate.position,
             prev_position: Some(candidate.position), // Store for first COG calculation
+            fixes: VecDeque::from([Fix::new(candidate)]),
             size_meters: candidate.size_meters,
             sog: None, // No speed until first update
             cog: None, // No course until first update
@@ -357,14 +437,28 @@ impl ActiveTarget {
         self.last_radar_key = candidate.radar_key.clone();
         self.last_radar_position = candidate.radar_position;
 
-        if self.update_count >= MIN_UPDATES_FOR_TRACKING && self.cog.is_some() {
+        if !self.confirmed {
+            self.fixes.push_back(Fix::new(candidate));
+            if self.fixes.len() > MIN_UPDATES_FOR_TRACKING as usize {
+                self.fixes.pop_front();
+            }
+        }
+
+        if self.update_count >= MIN_UPDATES_FOR_TRACKING && self.moves_steadily() {
             self.status = TargetStatus::Tracking;
             self.confirmed = true;
+            self.fixes.clear();
         } else if self.status == TargetStatus::Lost {
             self.status = TargetStatus::Acquiring;
         }
 
         true
+    }
+
+    /// Whether the target moves like one object. A confirmed target has shown
+    /// that it does, and may turn; a manual one is the user's own choice.
+    fn moves_steadily(&self) -> bool {
+        self.confirmed || self.is_manual || steady_motion_misfit(&self.fixes) <= MAX_MISFIT_SIGMAS
     }
 
     /// Predict position at given time using motion model
@@ -1069,6 +1163,118 @@ mod tests {
             "Bearing east was {} (expected {})",
             bearing.to_degrees(),
             expected.to_degrees()
+        );
+    }
+
+    const SWEEP_MS: u64 = 2500;
+
+    /// Feeds one echo per sweep, at these metres north and east of a point
+    /// 1.1 km north of the radar, and returns each result.
+    fn feed_sweeps(
+        tracker: &mut TargetTracker,
+        first_sweep: u64,
+        echoes: &[(f64, f64)],
+    ) -> Vec<ProcessResult> {
+        let (lat, lon) = (52.01, 4.0);
+        (first_sweep..)
+            .zip(echoes)
+            .map(|(sweep, (north, east))| {
+                let result = tracker.process_candidate(make_candidate(
+                    lat + north / METERS_PER_DEGREE_LATITUDE,
+                    lon + east / meters_per_degree_longitude(&lat),
+                    1000 + sweep * SWEEP_MS,
+                ));
+                tracker.complete_revolution();
+                result
+            })
+            .collect()
+    }
+
+    /// A reef seen from a boat at anchor: the track takes another echo every
+    /// sweep, always further along the reef but never in step (#849).
+    const REEF: [(f64, f64); 8] = [
+        (0.0, 0.0),
+        (25.0, 60.0),
+        (-20.0, 85.0),
+        (30.0, 150.0),
+        (-25.0, 175.0),
+        (20.0, 240.0),
+        (-30.0, 265.0),
+        (25.0, 330.0),
+    ];
+
+    #[test]
+    fn a_track_hopping_along_a_reef_is_not_confirmed() {
+        let mut tracker = TargetTracker::new_merged();
+        let results = feed_sweeps(&mut tracker, 0, &REEF);
+        assert!(
+            results[1..]
+                .iter()
+                .all(|r| matches!(r, ProcessResult::Updated(1))),
+            "one track takes every echo, unconfirmed: {results:?}"
+        );
+        assert!(!tracker.get_target(1).unwrap().is_shown());
+    }
+
+    #[test]
+    fn a_track_that_settles_on_one_echo_is_confirmed() {
+        let mut tracker = TargetTracker::new_merged();
+        feed_sweeps(&mut tracker, 0, &REEF);
+        let results = feed_sweeps(&mut tracker, REEF.len() as u64, &[(25.0, 330.0); 6]);
+        assert!(
+            results
+                .iter()
+                .any(|r| matches!(r, ProcessResult::Promoted(1))),
+            "{results:?}"
+        );
+    }
+
+    #[test]
+    fn a_fast_vessel_is_confirmed_on_its_sixth_update() {
+        let mut tracker = TargetTracker::new_merged();
+        // 40 knots, its fixes 4 m to either side of its track
+        let echoes: Vec<(f64, f64)> = (0..6)
+            .map(|i| (if i % 2 == 0 { 4.0 } else { -4.0 }, f64::from(i) * 51.4))
+            .collect();
+        let results = feed_sweeps(&mut tracker, 0, &echoes);
+        assert!(
+            matches!(results.last(), Some(ProcessResult::Promoted(1))),
+            "{results:?}"
+        );
+    }
+
+    #[test]
+    fn a_poor_fix_counts_for_less_in_the_track() {
+        let sigma = |metres: f64| PositionCovariance::isotropic(metres * metres);
+        let fixes = |last: PositionCovariance| -> VecDeque<Fix> {
+            (0..6)
+                .map(|i| Fix {
+                    time: i * SWEEP_MS,
+                    position: GeoPosition::new(
+                        52.01 + if i == 5 { 60.0 } else { 0.0 } / METERS_PER_DEGREE_LATITUDE,
+                        4.0,
+                    ),
+                    covariance: if i == 5 { last } else { sigma(5.0) },
+                })
+                .collect()
+        };
+        assert!(steady_motion_misfit(&fixes(sigma(100.0))) < 1.0);
+        assert!(steady_motion_misfit(&fixes(sigma(5.0))) > MAX_MISFIT_SIGMAS);
+    }
+
+    #[test]
+    fn a_manual_target_is_confirmed_however_it_moves() {
+        let mut tracker = TargetTracker::new_merged();
+        tracker.add_active_target(&make_candidate_with_source(
+            52.01,
+            4.0,
+            0,
+            CandidateSource::GuardZone(0),
+        ));
+        feed_sweeps(&mut tracker, 0, &REEF);
+        assert_eq!(
+            tracker.get_target(1).unwrap().status,
+            TargetStatus::Tracking
         );
     }
 
