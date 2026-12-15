@@ -21,6 +21,7 @@ const VOYAGE: rig::Voyage = rig::Voyage {
     pcap: "drs4dnxt-anchor-approaching.pcap.gz",
     own_ship: "drs4dnxt-anchor-approaching-own-ship.csv",
     ais: "drs4dnxt-anchor-approaching-ais.csv",
+    late_ais: &[],
     brand: mayara::Brand::Furuno,
     // The radar transmits from the first packet, so discovery replays spokes
     // too; it lasts until the radar has answered mayara's beacon request,
@@ -45,6 +46,8 @@ const VOYAGE: rig::Voyage = rig::Voyage {
     land_m: 1000.0,
     // Range A shows 2,778 m.
     in_view_m: 2700.0,
+    in_view_deg: None,
+    fixed_heading_deg: None,
 };
 
 /// Plays the recording with `configure` applied to ranges A and B once they
