@@ -167,9 +167,14 @@ jobs:
         name: mayara-server-windows
         path: mayara-server-${{ github.ref_name }}-x86_64-pc-windows.zip
 
+  # GitHub cancels a job that finds no macOS runner within 15 minutes, which
+  # happens often enough that a release must not wait for one: the other
+  # binaries and the Docker image go out without it, and attach-macos adds the
+  # macOS binary. If its build was cancelled, `gh run rerun <run> --failed`
+  # runs only those two again.
   release:
     name: Attach binaries
-    needs: [build-linux, build-macos, build-windows]
+    needs: [build-linux, build-windows]
     runs-on: ubuntu-latest
     permissions:
       # release-please has created the release, with its notes; this only
@@ -194,8 +199,27 @@ jobs:
           artifacts/mayara-server-x86_64-unknown-linux-musl/*.tar.gz \
           artifacts/mayara-server-aarch64-unknown-linux-musl/*.tar.gz \
           artifacts/mayara-server-mipsel-unknown-linux-musl/*.tar.gz \
-          artifacts/mayara-server-macos/*.tar.gz \
           artifacts/mayara-server-windows/*.zip
+
+  attach-macos:
+    name: Attach macOS binary
+    needs: build-macos
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+    - name: Download the macOS artifact
+      uses: actions/download-artifact@v8
+      with:
+        name: mayara-server-macos
+
+    - name: Attach to the release
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
+          mayara-server-"$GITHUB_REF_NAME"-universal-apple-darwin.tar.gz
 
   docker:
     name: Publish Docker Image
