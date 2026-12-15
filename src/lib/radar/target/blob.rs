@@ -23,11 +23,19 @@ use crate::radar::{spoke_in_arc, zone_is_full_circle};
 /// This is overridden by legend.strong_return which varies per radar brand.
 const DEFAULT_BLOB_THRESHOLD: u8 = 10;
 
-/// Minimum number of strong-return pixels a blob must contain to be considered a valid target.
+/// Minimum number of strong-return pixels a blob must contain to be considered a valid target,
+/// on a radar whose beam is many spokes wide; see [`min_target_pixels`].
 /// At 25km range each pixel is ~25m, so 25 pixels is the minimum for a plausible vessel return.
 /// Thin streaks (wave crests, clutter arcs) typically have < 20 strong pixels despite large
 /// bounding-box sizes; real vessels at this range produce dense clusters of 50+ pixels.
 const MIN_TARGET_PIXELS: usize = 25;
+
+/// Horizontal beam width, in degrees, of a typical small-craft radar. Even a
+/// point target is smeared over this much bearing.
+const BEAM_WIDTH_DEGREES: f64 = 5.0;
+
+/// Least depth, in range samples, of a vessel's echo across its beam width.
+const MIN_TARGET_SAMPLES: usize = 3;
 
 /// Hard cap on the pixels retained by one in-progress blob. A blob that is
 /// extended on every spoke (e.g. a saturated clutter disk around own ship)
@@ -254,9 +262,22 @@ fn inclusive(band: Option<(u8, u8)>) -> Option<(u8, u8)> {
     band.and_then(|(start, count)| Some((start, start.checked_add(count.checked_sub(1)?)?)))
 }
 
+/// Fewest pixels a vessel's echo has on a radar with this many spokes.
+///
+/// A small vessel is as wide as the beam, so how many pixels it gets depends
+/// on how many whole spokes divide that beam. Most radars have a dozen or more, and
+/// [`MIN_TARGET_PIXELS`] holds. A Raymarine Quantum has 250 spokes in all,
+/// three or four to a beam: whole ships there are 5 to 15 pixels (#973).
+fn min_target_pixels(spokes_per_revolution: u16) -> usize {
+    let spokes_per_beam = (spokes_per_revolution as f64 * BEAM_WIDTH_DEGREES / 360.0) as usize;
+    (spokes_per_beam * MIN_TARGET_SAMPLES).min(MIN_TARGET_PIXELS)
+}
+
 /// Blob detector that processes spokes and identifies targets
 pub struct BlobDetector {
     spokes_per_revolution: u16,
+    /// From [`min_target_pixels`]
+    min_target_pixels: usize,
     /// Minimum pixel intensity to be considered part of a blob (from legend.strong_return)
     threshold: u8,
     /// Pixel intensity range for Doppler-approaching returns: `(first, last)`
@@ -308,6 +329,7 @@ impl BlobDetector {
         };
         BlobDetector {
             spokes_per_revolution,
+            min_target_pixels: min_target_pixels(spokes_per_revolution),
             threshold,
             doppler_approaching_range: None,
             doppler_receding_range: None,
@@ -713,7 +735,7 @@ impl BlobDetector {
                 SpokeArc::from_blob(&blob, self.spokes_per_revolution, &mut spoke_arc_scratch);
             let size = self.calculate_size(&blob, &spoke_arc);
             let pixel_count = blob.pixels.len();
-            let valid = pixel_count >= MIN_TARGET_PIXELS
+            let valid = pixel_count >= self.min_target_pixels
                 && (MIN_TARGET_SIZE_M..=MAX_TARGET_SIZE_M).contains(&size);
             log::debug!(
                 "BlobDetector: completed blob with {} pixels, size {:.1}m (valid: {})",
@@ -929,6 +951,46 @@ mod tests {
 
         assert_eq!(completed.len(), 1, "one echo, one blob");
         assert_eq!(completed[0].all_pixels.len(), 60);
+    }
+
+    /// What a small ship looks like on a Quantum, 250 spokes at 1.5 NM: three
+    /// or four spokes of three samples (#973).
+    #[test]
+    fn a_ship_one_beam_wide_is_a_target_on_coarse_spokes() {
+        const QUANTUM_SPOKES: u16 = 250;
+        const HALO_SPOKES: u16 = 2048;
+        let blobs_with = |spokes: u16, width: u16, samples: usize| {
+            let mut detector = BlobDetector::new(spokes, 10);
+            let echo: Vec<usize> = (60..60 + samples).collect();
+            (100..120)
+                .flat_map(|angle| {
+                    let strong: &[usize] = if (105..105 + width).contains(&angle) {
+                        &echo
+                    } else {
+                        &[]
+                    };
+                    detector.process_spoke(&spoke_with(angle, 139, strong))
+                })
+                .count()
+        };
+
+        assert_eq!(blobs_with(QUANTUM_SPOKES, 4, 3), 1, "a ship");
+        assert_eq!(blobs_with(QUANTUM_SPOKES, 3, 3), 1, "a ship on 3 spokes");
+        assert_eq!(blobs_with(QUANTUM_SPOKES, 4, 2), 0, "a speck");
+        assert_eq!(
+            blobs_with(HALO_SPOKES, 4, 3),
+            0,
+            "the same pixels are a seventh of a beam there"
+        );
+    }
+
+    /// Only a radar with fewer spokes to a beam gets by with fewer pixels.
+    #[test]
+    fn radars_with_fine_spokes_keep_the_pixel_minimum() {
+        for spokes in [1440, 2048, 3600, 4096, 8192] {
+            assert_eq!(min_target_pixels(spokes), MIN_TARGET_PIXELS, "{spokes}");
+        }
+        assert_eq!(min_target_pixels(250), 9, "Quantum");
     }
 
     /// An echo in the receding Doppler colour is a Doppler echo as much as an
