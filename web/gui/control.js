@@ -727,8 +727,16 @@ const ZoneValue = (id, name, control) => {
 
     // Disable drag handles on the viewer
     setZoneEditMode(id, false);
+    drawSavedZone();
+  }
 
-    // Restore zone to server state
+  function isEditing() {
+    const container = document.getElementById(`myr_${id}`);
+    return container.querySelector(".myr_zone_edit").style.display === "block";
+  }
+
+  // Show the zone as the server has it
+  function drawSavedZone() {
     const cv = myr_control_values[id] || {};
     if (cv.enabled) {
       updateZoneForEditing(id, {
@@ -759,14 +767,15 @@ const ZoneValue = (id, name, control) => {
     // The server will confirm via WebSocket, but this prevents the race condition
     // where exitEditMode() restores the old values before the WebSocket arrives
     const previous = myr_control_values[id];
-    myr_control_values[id] = {
-      ...myr_control_values[id],
+    const optimistic = {
+      ...previous,
       value: startRad,
       endValue: endRad,
       startDistance: startDist,
       endDistance: endDist,
       enabled: enabledVal,
     };
+    myr_control_values[id] = optimistic;
 
     apiSetControl(radarId, id, {
       value: startRad,
@@ -774,13 +783,19 @@ const ZoneValue = (id, name, control) => {
       startDistance: startDist,
       endDistance: endDist,
       enabled: enabledVal,
-    }).then(({ ok }) => {
+    }).then(({ ok, status }) => {
       if (ok) return;
       // Refused, e.g. switching it on while target tracking is unavailable:
-      // the server kept its zone, so show that one again
-      myr_control_values[id] = previous;
-      exitEditMode();
-      myr_error_message?.raise(`${name} was not saved: the server refused it`);
+      // the server kept its zone, so show that one again. A zone the stream
+      // brought in the meantime is newer than either and stands.
+      if (myr_control_values[id] === optimistic) myr_control_values[id] = previous;
+      // Edit may have been opened again since; that edit is the user's
+      if (!isEditing()) drawSavedZone();
+      myr_error_message?.raise(
+        status === 0
+          ? `${name}: no answer from the server, so it may not be saved`
+          : `${name} was not saved: the server refused it`
+      );
     });
 
     exitEditMode();
