@@ -672,6 +672,24 @@ impl Controls {
         control
     }
 
+    /// Send clients the definition and value of `controls`. The value goes
+    /// along because a list starts out at 0, and a radar that then reports 0
+    /// changes nothing, so no update would ever bring it.
+    fn announce<'a>(&self, controls: impl IntoIterator<Item = &'a Control>) {
+        let mut delta = SignalKDelta::new();
+        let mut values = Vec::new();
+        for control in controls {
+            delta.add_meta_for_control(&self.radar_id, &self.effective(control));
+            if control.item.data_type != ControlDataType::Button {
+                values.push(RadarControlValue::new(&self.radar_id, control, None));
+            }
+        }
+        delta.add_updates(values);
+        if let Err(e) = self.sk_client_tx.send(delta) {
+            log::trace!("No client to announce controls to: {}", e);
+        }
+    }
+
     fn sent_to_radar(&self, control_id: &ControlId) -> bool {
         control_id.get_destination() == ControlDestination::Command
             && !self.replay_local.contains(control_id)
@@ -899,16 +917,24 @@ impl SharedControls {
     }
 
     /// Add a control to a radar that clients may already show, and send them
-    /// its definition, as they otherwise keep the control list they fetched.
+    /// its definition and value, as they otherwise keep the control list they
+    /// fetched.
     pub(crate) fn add_announced(&mut self, control_builder: ControlBuilder) {
         let (id, control) = control_builder.take();
         let mut locked = self.controls.write().unwrap();
         locked.insert(id, control);
-        let mut delta = SignalKDelta::new();
-        delta.add_meta_for_control(&locked.radar_id, &locked.effective(&locked.controls[&id]));
-        if let Err(e) = locked.sk_client_tx.send(delta) {
-            log::trace!("No client to announce control {} to: {}", id, e);
-        }
+        locked.announce([&locked.controls[&id]]);
+    }
+
+    /// Send clients the definition and value of every control, once a step that adds
+    /// controls or reshapes them, such as learning the model, is complete.
+    /// A client sees a radar's definitions once, when it first sees the
+    /// radar, and a radar with saved ranges is visible before its model is
+    /// known. Announcing at the end of the step, not per control, means a
+    /// client never sees a list before its valid values are narrowed.
+    pub(crate) fn announce_controls(&self) {
+        let locked = self.controls.read().unwrap();
+        locked.announce(locked.controls.values());
     }
 
     /// Lift the replay lock from a control that its brand applies to the
@@ -4291,6 +4317,48 @@ impl Serialize for ControlId {
     }
 }
 
+/// The control definitions announced on `sk_rx` so far, by control id, the
+/// latest one for each.
+#[cfg(test)]
+pub(crate) fn announced_definitions(
+    sk_rx: &mut tokio::sync::broadcast::Receiver<SignalKDelta>,
+) -> HashMap<String, serde_json::Value> {
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    let mut definitions = HashMap::new();
+    loop {
+        let delta = match sk_rx.try_recv() {
+            Ok(delta) => delta,
+            Err(TryRecvError::Lagged(_)) => continue,
+            Err(_) => break,
+        };
+        let delta = serde_json::to_value(&delta).unwrap();
+        for update in delta["updates"].as_array().into_iter().flatten() {
+            for meta in update["meta"].as_array().into_iter().flatten() {
+                let path = meta["path"].as_str().unwrap();
+                let id = path.rsplit('.').next().unwrap().to_string();
+                definitions.insert(id, meta["value"].clone());
+            }
+        }
+    }
+    definitions
+}
+
+/// Assert that `announced` holds every control of `controls`, as it stands.
+#[cfg(test)]
+pub(crate) fn assert_announced_as_they_stand(
+    controls: &SharedControls,
+    announced: &HashMap<String, serde_json::Value>,
+) {
+    let current = controls.get_controls();
+    for (id, control) in &current {
+        let id = id.to_string();
+        let definition = serde_json::to_value(control.item()).unwrap();
+        assert_eq!(announced.get(&id), Some(&definition), "{id}");
+    }
+    assert_eq!(announced.len(), current.len());
+}
+
 #[cfg(test)]
 mod test {
     use clap::Parser;
@@ -4432,6 +4500,40 @@ mod test {
         let delta = sent_delta(&mut sk_rx);
         assert!(delta.contains(&format!("radars.test.controls.{}", ControlId::Rain)));
         assert!(delta.contains(r#""meta""#));
+    }
+
+    /// Controls added and reshaped in one step reach clients as they stand
+    /// at its end, together with the ones they already had.
+    #[test]
+    fn announced_definitions_reach_clients_as_they_end_up() {
+        let (mut controls, mut sk_rx) = test_controls_with_deltas();
+        controls.add(new_list(ControlId::Mode, &["Custom", "Harbor", "Offshore"]));
+        controls.set_valid_values_bitmask(&ControlId::Mode, 0b101);
+
+        controls.announce_controls();
+
+        let announced = announced_definitions(&mut sk_rx);
+        assert_eq!(announced["mode"]["validValues"], serde_json::json!([0, 2]));
+        assert_announced_as_they_stand(&controls, &announced);
+    }
+
+    /// A list starts out at 0, so a radar reporting 0 changes nothing: the
+    /// value has to come with the definition.
+    #[test]
+    fn an_announced_list_comes_with_its_value() {
+        let (mut controls, mut sk_rx) = test_controls_with_deltas();
+
+        controls.add_announced(new_list(ControlId::AntiJamming, &["Off", "On"]));
+
+        let delta: serde_json::Value = serde_json::from_str(&sent_delta(&mut sk_rx)).unwrap();
+        let value = delta["updates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|update| update["values"].as_array().into_iter().flatten())
+            .find(|v| v["path"] == format!("radars.test.controls.{}", ControlId::AntiJamming))
+            .expect("the value is sent");
+        assert_eq!(value["value"]["value"], 0);
     }
 
     /// A control that turns up while the radar cannot be commanded must be

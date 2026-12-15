@@ -102,13 +102,23 @@ impl SignalKDelta {
     }
 
     //
-    // Every time we send a SignalKDelta, we check for unsent meta data
+    // Every time we send a SignalKDelta, we check for unsent meta data.
+    // A client that has not been sent a radar's definitions yet, because it
+    // asked for nothing, gets them all with that radar's first value, so a
+    // change to them is not for it.
     //
     pub fn add_meta_from_updates(
         &mut self,
         radars: &SharedRadars,
         meta_sent: &mut HashSet<String>,
     ) {
+        for update in &mut self.updates {
+            update.meta.retain(|meta| {
+                let radar_id = meta.path.split('.').nth(1);
+                radar_id.is_some_and(|radar_id| meta_sent.contains(radar_id))
+            });
+        }
+
         let mut needs_meta = false;
         for update in &self.updates {
             for dv in &update.values {
@@ -1740,6 +1750,46 @@ mod build_tests {
         delta.add_meta_for_control("nav1034A", &control);
 
         assert_eq!(delta.build().map(|d| d.updates.len()), Some(1));
+    }
+
+    /// What a client connected as `subscribe`, and sent the definitions of
+    /// `meta_sent`, receives when a radar gains Rain.
+    fn received_on_announcement(subscribe: Subscribe, meta_sent: &[&str]) -> Option<String> {
+        use crate::Cli;
+        use crate::radar::settings::SharedControls;
+        use clap::Parser;
+
+        let (sk_tx, mut sk_rx) = tokio::sync::broadcast::channel(16);
+        let mut controls = SharedControls::new(
+            "nav1034A".to_string(),
+            sk_tx,
+            &Cli::parse_from(["mayara-server"]),
+            HashMap::new(),
+        );
+        controls.add(new_numeric(ControlId::Rain, 0., 100.));
+        controls.announce_controls();
+
+        let mut delta = sk_rx.try_recv().expect("announced");
+        let mut meta_sent = meta_sent.iter().map(|id| id.to_string()).collect();
+        delta.apply_subscriptions(&mut ActiveSubscriptions::new(subscribe));
+        delta.add_meta_from_updates(&SharedRadars::new(), &mut meta_sent);
+        delta.build().map(|d| {
+            serde_json::to_string(&d.updates.iter().map(|u| &u.meta).collect::<Vec<_>>()).unwrap()
+        })
+    }
+
+    /// A client that has been sent a radar's definitions is not sent them
+    /// again, so the ones that come later have to reach it as they are
+    /// announced.
+    #[test]
+    fn definitions_announced_later_reach_a_connected_client() {
+        let received = received_on_announcement(Subscribe::SelfOnly, &["nav1034A"]);
+        assert!(received.unwrap().contains("radars.nav1034A.controls.rain"));
+    }
+
+    #[test]
+    fn a_client_that_asked_for_nothing_is_not_sent_definitions() {
+        assert_eq!(received_on_announcement(Subscribe::None, &[]), None);
     }
 
     fn subscribe_to(json: serde_json::Value) -> Subscription {
