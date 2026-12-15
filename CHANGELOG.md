@@ -5,6 +5,57 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.18.0 (2026-12-15)
+
+<!-- Release notes generated using configuration in .github/release.yml at main -->
+
+## What's Changed
+### 🚀 Features
+* feat(koden): working support, tested on an MDS-51R by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/935
+* feat(navdata): accept NMEA 0183 GGA for position by @jborburgh-fugro in https://github.com/MarineYachtRadar/mayara-server/pull/923
+* feat(emulator): keep the settings a client sets by @susteranna in https://github.com/MarineYachtRadar/mayara-server/pull/945
+* perf(gui): stop WebGL rebuilding the radar texture every update by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/962
+* feat(arpa): show when target tracking is unavailable, and why by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/946
+### 🐛 Fixes
+* fix(ci): stop cross-building the windows-gnu target by @dirkwa in https://github.com/MarineYachtRadar/mayara-server/pull/916
+* fix(raymarine): accept the 54-byte RD identity beacon by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/932
+* fix(gui): present WebGL as working, not a warning by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/954
+* fix(navico): hide boost and local IR a HALO lacks by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/961
+* fix(navico): offer High target expansion on HALO by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/960
+* fix(navico): offer only the HALO modes it declares by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/959
+* fix(raymarine): find an RD radar shared by an E120 with subtype 0 by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/953
+* fix(garmin): register GMR HD radars with a V1 heartbeat by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/952
+* fix(replay): accept raw-IP captures by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/957
+* fix(raymarine): send boat data a Quantum accepts by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/968
+* fix(stream): announce controls a radar gains after discovery by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/966
+* fix(raymarine): follow a Wi-Fi Quantum's own beacon by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/956
+* fix(navico): no restart when Transmit is asked again by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/955
+* fix(arpa): list only a radar's own targets by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/948
+* fix(gui): restore a guard zone the server refused by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/963
+* fix(raymarine): see one-direction Doppler as on by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/965
+* fix(navico): select 4G Harbor or Offshore sea auto by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/958
+* fix(raymarine): leave a Quantum's boat data to a plotter by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/971
+### 📦 Dependencies
+* build(deps): bump the cargo-minor-patch group with 2 updates by @dependabot[bot] in https://github.com/MarineYachtRadar/mayara-server/pull/913
+* build(deps): bump nix from 0.31.3 to 0.32.0 by @dependabot[bot] in https://github.com/MarineYachtRadar/mayara-server/pull/921
+* build(deps): bump mdns-sd from 0.21.7 to 0.22.0 by @dependabot[bot] in https://github.com/MarineYachtRadar/mayara-server/pull/920
+* build(deps): bump the cargo-minor-patch group across 1 directory with 4 updates by @dependabot[bot] in https://github.com/MarineYachtRadar/mayara-server/pull/919
+* build(deps): bump the cargo-minor-patch group across 1 directory with 5 updates by @dependabot[bot] in https://github.com/MarineYachtRadar/mayara-server/pull/930
+* build(deps): bump windows from 0.62.2 to 0.101.0 by @dependabot[bot] in https://github.com/MarineYachtRadar/mayara-server/pull/938
+* build(deps): bump deku from 0.20.3 to 0.21.0 by @dependabot[bot] in https://github.com/MarineYachtRadar/mayara-server/pull/940
+* build(deps): bump the cargo-minor-patch group across 1 directory with 9 updates by @dependabot[bot] in https://github.com/MarineYachtRadar/mayara-server/pull/947
+### Other
+* build: remove unused dependencies by @emsruderer in https://github.com/MarineYachtRadar/mayara-server/pull/915
+* build(tls): switch encryption to aws-lc-rs for post-quantum key exchange by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/942
+* docs(api): correct ranges, deltas and bearings by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/969
+* docs(api): add a guide for radar client implementors by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/967
+
+## New Contributors
+* @emsruderer made their first contribution in https://github.com/MarineYachtRadar/mayara-server/pull/915
+* @susteranna made their first contribution in https://github.com/MarineYachtRadar/mayara-server/pull/945
+
+**Full Changelog**: https://github.com/MarineYachtRadar/mayara-server/compare/v3.17.6...v3.18.0
+
 ## 3.17.6 (2026-11-12)
 
 <!-- Release notes generated using configuration in .github/release.yml at main -->
