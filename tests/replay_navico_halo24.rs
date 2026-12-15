@@ -5,6 +5,9 @@
 //! Verifies that replaying the fixture through the full pipeline
 //! detects the radar with the correct brand, model, and capabilities.
 
+mod common;
+
+use mayara::radar::settings::ControlId;
 use mayara::{Cli, replay};
 use std::path::Path;
 use std::time::Duration;
@@ -97,6 +100,11 @@ async fn replay_navico_halo24() {
                             }
                             assert!(info.doppler, "HALO24 should support Doppler");
                             assert_eq!(info.spokes_per_revolution, 2048);
+                            // Off, Low, Medium and High: the capability report does not limit it
+                            assert_eq!(
+                                common::valid_values(&info, &ControlId::TargetExpansion),
+                                [0, 1, 2, 3]
+                            );
                             // halo24-with-mayara.pcap.gz carries no spoke datagrams — the
                             // capture holds reports only, so there is nothing to decode here.
                             // Spoke decoding for HALO is covered by halo20plus and halo3006.

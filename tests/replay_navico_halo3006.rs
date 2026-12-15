@@ -99,6 +99,11 @@ async fn replay_navico_halo3006() {
                             }
                             assert!(info.doppler, "HALO3000 should support Doppler");
                             assert_eq!(info.spokes_per_revolution, 2048);
+                            // Off, Low, Medium and High: the capability report does not limit it
+                            assert_eq!(
+                                common::valid_values(&info, &ControlId::TargetExpansion),
+                                [0, 1, 2, 3]
+                            );
                             let spokes = common::collect_spokes(
                                 &info,
                                 info.spokes_per_revolution as usize,

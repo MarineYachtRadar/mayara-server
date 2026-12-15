@@ -22,7 +22,7 @@ pub(crate) struct NavicoCapabilities {
     pub interference_reject_mask: u8,
     /// Bitmask of supported noise rejection levels (TLV type 4).
     pub noise_reject_mask: u8,
-    /// Bitmask of supported target boost (expansion) levels (TLV type 5).
+    /// Bitmask of supported target boost levels (TLV type 5).
     pub target_boost_mask: u8,
     /// Bitmask of supported beam sharpening (target separation) levels (TLV type 7).
     pub beam_sharpening_mask: u8,

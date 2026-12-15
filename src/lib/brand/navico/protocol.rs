@@ -183,7 +183,9 @@ pub(crate) mod tlv {
     pub(crate) const INTERFERENCE_REJECT: u8 = 3;
     /// Noise rejection capability. 5 bytes: `[mask:u8][_:3B][flags:u8]`.
     pub(crate) const NOISE_REJECT: u8 = 4;
-    /// Target boost (expansion) capability. 5 bytes: `[mask:u8][_:3B][flags:u8]`.
+    /// Target boost capability. 5 bytes: `[mask:u8][_:3B][flags:u8]`.
+    /// Not target expansion: no HALO declares more than three values here,
+    /// where a HALO20+ takes and reports four expansion levels.
     pub(crate) const TARGET_BOOST: u8 = 5;
     /// STC curve capability. 5 bytes: `[mask:u8][_:3B][flags:u8]`.
     pub(crate) const STC_CURVE: u8 = 6;
