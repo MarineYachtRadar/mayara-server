@@ -99,6 +99,11 @@ async fn replay_navico_halo24() {
                                 assert!(!info.controls.contains_key(&id), "{id} is offered");
                             }
                             assert!(info.doppler, "HALO24 should support Doppler");
+                            // Custom, Harbor, Offshore, Weather and Bird
+                            assert_eq!(
+                                common::valid_values(&info, &ControlId::Mode),
+                                [0, 1, 2, 4, 5]
+                            );
                             assert_eq!(info.spokes_per_revolution, 2048);
                             // Off, Low, Medium and High: the capability report does not limit it
                             assert_eq!(

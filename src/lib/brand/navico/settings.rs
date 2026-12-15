@@ -238,6 +238,7 @@ pub(crate) fn update_from_capabilities(
     controls: &mut SharedControls,
     caps: &super::capabilities::NavicoCapabilities,
 ) {
+    controls.set_valid_values_bitmask(&ControlId::Mode, caps.offered_modes());
     controls.set_valid_values_bitmask(&ControlId::ScanSpeed, caps.scan_speed_mask);
     controls.set_valid_values_bitmask(&ControlId::NoiseRejection, caps.noise_reject_mask);
     controls.set_valid_values_bitmask(&ControlId::TargetSeparation, caps.beam_sharpening_mask);

@@ -1090,12 +1090,12 @@ impl NavicoReportReceiver {
             "{}: Capabilities received for {} (doppler={})",
             self.common.key,
             model,
-            caps.has_doppler(),
+            model.has_doppler(),
         );
 
         let info2 = self.common.info.clone();
         super::settings::update_when_model_known(&mut self.common.info.controls, model, &info2);
-        self.common.info.set_doppler(caps.has_doppler());
+        self.common.info.set_doppler(model.has_doppler());
         self.wire_to_legend = wire_to_legend(&self.common.info.get_legend());
         super::settings::update_from_capabilities(&mut self.common.info.controls, caps);
 
