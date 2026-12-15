@@ -276,6 +276,7 @@ the terms it names; a path no subscription mentions is left to the
 
 ## See Also
 
+- [Writing a client](client-guide.md) — practical guide and pitfalls for building your own client
 - [Signal K Radar API Specification](https://github.com/SignalK/signalk-server/blob/master/docs/develop/rest-api/radar_api.md) — full API specification
 - [Power Control](controls/power.md) — power/transmit control details
 - [Range Control](controls/range.md) — range control details
