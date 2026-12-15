@@ -2,6 +2,9 @@ use anyhow::bail;
 use deku::DekuRead;
 
 use crate::brand::raymarine::command::Command;
+use crate::brand::raymarine::protocol::{
+    DOPPLER_MODE_APPROACHING, DOPPLER_MODE_BOTH, DOPPLER_MODE_RECEDING,
+};
 use crate::brand::raymarine::report::{LookupDoppler, WireToLegendTable, wire_to_legend};
 use crate::brand::raymarine::{RaymarineModel, hd_to_pixel_values, settings};
 use crate::radar::range::{Range, Ranges};
@@ -519,9 +522,11 @@ pub(super) fn process_doppler_report(receiver: &mut RaymarineReportReceiver, dat
         return;
     }
 
+    // A bit per direction the radar marks. An MFD can ask for one of the two,
+    // and then Doppler is on as much as when it asks for both.
     let doppler = match data[4] {
         0x00 => 0,
-        0x03 => 1,
+        DOPPLER_MODE_APPROACHING | DOPPLER_MODE_RECEDING | DOPPLER_MODE_BOTH => 1,
         _ => {
             log::warn!("{}: Unknown doppler status {:?}", receiver.common.key, data);
             0
