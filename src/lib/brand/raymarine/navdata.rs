@@ -1,11 +1,11 @@
 //! Raymarine NavDataMessage sender.
 //!
 //! The Quantum radar needs position/heading data from the MFD every
-//! 100ms for Doppler processing and MARPA target tracking. Without
-//! it, the radar cannot determine whether targets are approaching or
-//! receding relative to the vessel's course.
+//! 100ms for Doppler processing and MARPA target tracking. A Quantum 2
+//! marks no Doppler echoes until it is told the speed over ground, and
+//! stops when that goes stale.
 //!
-//! The message is 32 bytes: a 4-byte sub-ID, a 4-byte flags bitmask
+//! The message is 32 bytes: a 4-byte id, a 4-byte flags bitmask
 //! indicating which fields are valid, then 6 × i32 navigation values.
 
 use deku::DekuWrite;
@@ -23,6 +23,8 @@ use super::protocol;
 /// NavData is sent every 100ms.
 const NAVDATA_INTERVAL: Duration = Duration::from_millis(protocol::NAVDATA_INTERVAL_MS);
 
+const METRES_PER_SECOND_PER_KNOT: f64 = 1852.0 / 3600.0;
+
 // Flags indicating which fields are valid
 const FLAG_HEADING: u32 = 0x01;
 // FLAG_STW (0x02) is not used — speed through water is not available from Signal K nav data
@@ -38,6 +40,11 @@ fn radians_to_fixed(rad: f64) -> i32 {
         r += TAU;
     }
     (r * 10000.0) as i32
+}
+
+/// Convert a speed from m/s to the radar's fixed point, 0.1 knot.
+fn speed_to_fixed(metres_per_second: f64) -> i32 {
+    (metres_per_second / METRES_PER_SECOND_PER_KNOT * 10.0).round() as i32
 }
 
 /// Run the NavData sender loop. Sends position/heading to the radar
@@ -64,7 +71,7 @@ pub(super) async fn run(subsys: &mut SubsystemHandle, socket: UdpSocket) -> Resu
 #[derive(DekuWrite, Debug, Default, PartialEq)]
 #[deku(endian = "little")]
 struct NavDataMessage {
-    sub_id: u32,
+    id: u32,
     flags: u32,
     heading: i32,
     /// Speed through water, which Signal K does not give us; always zero.
@@ -77,7 +84,7 @@ struct NavDataMessage {
 
 fn build_navdata_message() -> Vec<u8> {
     let mut msg = NavDataMessage {
-        sub_id: protocol::NAVDATA_SUB_ID,
+        id: protocol::MSG_QUANTUM_NAVDATA,
         ..Default::default()
     };
 
@@ -93,16 +100,13 @@ fn build_navdata_message() -> Vec<u8> {
 
     if let Some(sog) = get_sog() {
         msg.flags |= FLAG_SOG;
-        // SOG is float × 10, as i32 (m/s × 10)
-        msg.sog = (sog * 10.0) as i32;
+        msg.sog = speed_to_fixed(sog);
     }
 
     let (lat, lon) = get_position();
     if let (Some(lat), Some(lon)) = (lat, lon) {
         msg.flags |= FLAG_POSITION;
-        // Lat/lon in fixed-point format — the research says "from
-        // CLatLong, rounded" which is likely degrees × 1e7 (standard
-        // marine fixed-point), but this needs verification.
+        // Degrees × 1e7, as the Axiom sends them
         msg.latitude = (lat * 1e7) as i32;
         msg.longitude = (lon * 1e7) as i32;
     }
@@ -113,8 +117,10 @@ fn build_navdata_message() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::{
-        FLAG_COG, FLAG_HEADING, FLAG_POSITION, FLAG_SOG, NavDataMessage, radians_to_fixed,
+        FLAG_COG, FLAG_HEADING, FLAG_POSITION, FLAG_SOG, NavDataMessage, build_navdata_message,
+        radians_to_fixed, speed_to_fixed,
     };
+    use crate::brand::raymarine::protocol;
     use crate::util::encode;
 
     const NAVDATA_MESSAGE_LENGTH: usize = 32;
@@ -125,7 +131,7 @@ mod tests {
     #[test]
     fn navdata_message_layout() {
         let msg = NavDataMessage {
-            sub_id: 0x2800_0018,
+            id: protocol::MSG_QUANTUM_NAVDATA,
             flags: FLAG_HEADING | FLAG_COG | FLAG_SOG | FLAG_POSITION,
             heading: radians_to_fixed(std::f64::consts::PI),
             stw: 0,
@@ -138,7 +144,7 @@ mod tests {
         let bytes = encode(&msg);
 
         assert_eq!(bytes.len(), NAVDATA_MESSAGE_LENGTH);
-        assert_eq!(bytes[0..4], 0x2800_0018u32.to_le_bytes());
+        assert_eq!(bytes[0..4], [0x20, 0x00, 0x28, 0x00]);
         assert_eq!(bytes[4..8], 0x1du32.to_le_bytes()); // heading|cog|sog|position
         assert_eq!(bytes[8..12], 31415i32.to_le_bytes()); // π in 0.0001 rad
         assert_eq!(bytes[12..16], 0i32.to_le_bytes()); // speed through water
@@ -148,12 +154,26 @@ mod tests {
         assert_eq!(bytes[28..32], (-43_210_987i32).to_le_bytes());
     }
 
+    /// The radar drops a message whose id it does not know without a word, and
+    /// then never marks a Doppler echo.
+    #[test]
+    fn the_message_sent_has_the_id_a_quantum_accepts() {
+        assert_eq!(build_navdata_message()[0..4], [0x20, 0x00, 0x28, 0x00]);
+    }
+
+    #[test]
+    fn speed_is_sent_in_tenths_of_a_knot() {
+        let six_knots = 6.0 * 1852.0 / 3600.0;
+        assert_eq!(speed_to_fixed(six_knots), 60);
+        assert_eq!(speed_to_fixed(0.0), 0);
+    }
+
     /// A vessel with no data at all still sends a well-formed message: the
     /// radar is told that none of the values mean anything.
     #[test]
     fn navdata_message_without_any_data_flags_nothing() {
         let bytes = encode(&NavDataMessage {
-            sub_id: 0x2800_0018,
+            id: protocol::MSG_QUANTUM_NAVDATA,
             ..Default::default()
         });
 
