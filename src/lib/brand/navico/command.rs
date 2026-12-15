@@ -234,7 +234,8 @@ impl Command {
 
     /// Keep a sent automatic sea setting at once: a Sea request made before
     /// the radar reports it reads it back, and must not revert to the old
-    /// one. The radar's next report overwrites it either way.
+    /// one. The radar's next report with Sea on auto overwrites it; one on
+    /// manual leaves it, as the choice still applies when auto comes back.
     fn keep_sea_auto_choice(controls: &SharedControls, choice: f64) {
         let _ = controls.set_value(&ControlId::SeaState, choice.into());
     }
