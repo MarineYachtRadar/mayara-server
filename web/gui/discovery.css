@@ -423,10 +423,9 @@ html, body {
 }
 
 /* ============================================
-   WebGPU Warning & Error Pages
+   Warnings & Error Pages
    ============================================ */
 
-.myr_webgpu_warning,
 .myr_settings_warning {
   display: none;
   background: linear-gradient(135deg, rgba(180, 80, 40, 0.9), rgba(140, 60, 30, 0.9));
@@ -482,55 +481,6 @@ html, body {
 .myr_warning_item p {
   margin: 6px 0;
   line-height: 1.5;
-}
-
-.myr_warning_https {
-  border-left: 3px solid #ff6b6b;
-}
-
-.myr_warning_options {
-  margin-top: 12px;
-}
-
-.myr_warning_option {
-  padding: 8px 0;
-}
-
-.myr_code_block {
-  margin-top: 10px;
-  padding: 12px 15px;
-  background: rgba(0, 0, 0, 0.4);
-  border-radius: 6px;
-  font-size: 14px;
-}
-
-.myr_code_block p {
-  margin: 5px 0;
-}
-
-.myr_code_block code {
-  background: rgba(255, 255, 255, 0.15);
-  padding: 2px 8px;
-  border-radius: 4px;
-  font-family: 'Consolas', 'Monaco', monospace;
-  color: rgb(150, 220, 150);
-}
-
-.myr_note {
-  font-style: italic;
-  opacity: 0.8;
-  font-size: 13px;
-  margin-top: 10px !important;
-}
-
-.myr_flag_link {
-  color: rgb(150, 220, 150);
-  text-decoration: underline;
-  cursor: pointer;
-}
-
-.myr_flag_link:hover {
-  color: rgb(180, 255, 180);
 }
 
 /* WebGPU Error Page (viewer) */
@@ -732,7 +682,7 @@ html, body {
 }
 
 /* ============================================
-   Rendering Info Section (when WebGPU available)
+   Display Options Section (when WebGPU available)
    ============================================ */
 
 .myr_rendering_info {
@@ -793,14 +743,4 @@ html, body {
   font-size: 14px;
   color: rgba(180, 210, 200, 0.9);
   line-height: 1.4;
-}
-
-/* Warning subtitle (for WebGPU not available) */
-.myr_warning_subtitle {
-  margin-bottom: 15px;
-  padding: 10px 15px;
-  background: rgba(0, 0, 0, 0.2);
-  border-radius: 6px;
-  font-size: 15px;
-  color: rgba(255, 255, 255, 0.9);
 }
