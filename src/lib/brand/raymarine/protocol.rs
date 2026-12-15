@@ -370,8 +370,8 @@ pub(crate) const DOPPLER_APPROACHING: u8 = 0xff;
 // NavData message
 // =============================================================================
 
-/// NavData sub-ID (prepended to the 32-byte payload).
-pub(crate) const NAVDATA_SUB_ID: u32 = 0x28000018;
+/// NavData message id, the same on a Quantum 1 and a Quantum 2.
+pub(crate) const MSG_QUANTUM_NAVDATA: u32 = 0x280020;
 
 /// NavData interval.
 pub(crate) const NAVDATA_INTERVAL_MS: u64 = 100;
