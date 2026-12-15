@@ -222,6 +222,25 @@ impl Command {
         })
     }
 
+    /// The sea command choosing automatic setting `choice` on a model with
+    /// a choice of them, which also turns Sea's Auto on. The choice is kept
+    /// at once: a Sea request made before the radar reports it reads it
+    /// back, and must not revert to the old one. The radar's next report
+    /// overwrites it either way.
+    fn choose_sea_auto(controls: &SharedControls, choice: f64) -> ControlCommand {
+        let sea = controls
+            .get(&ControlId::Sea)
+            .and_then(|c| c.as_f64())
+            .unwrap_or(0.);
+        let _ = controls.set_value(&ControlId::SeaState, choice.into());
+        Self::sea_command(true, Some(choice), sea)
+    }
+
+    /// The automatic sea setting a Sea request with Auto on carries.
+    fn sea_auto_mode(controls: &SharedControls) -> Option<f64> {
+        controls.get(&ControlId::SeaState).and_then(|c| c.as_f64())
+    }
+
     /// The frames a HALO needs for one Sea request.
     ///
     /// Mode and number are two separate commands: the number command carries
@@ -445,7 +464,7 @@ impl CommandSender for Command {
                     cmd = last.to_bytes()?;
                 } else {
                     let sea_state = if self.model.has_sea_auto_modes() {
-                        controls.get(&ControlId::SeaState).and_then(|c| c.as_f64())
+                        Self::sea_auto_mode(controls)
                     } else {
                         None
                     };
@@ -485,11 +504,7 @@ impl CommandSender for Command {
                 } else {
                     // The automatic setting rides in the sea command, so
                     // choosing one also turns Sea's Auto on.
-                    let sea = controls
-                        .get(&ControlId::Sea)
-                        .and_then(|c| c.as_f64())
-                        .unwrap_or(0.);
-                    Self::sea_command(true, Some(value), sea).to_bytes()?
+                    Self::choose_sea_auto(controls, value).to_bytes()?
                 };
             }
             ControlId::NoTransmitSector1
@@ -871,5 +886,44 @@ mod tests {
         let frames = Command::report_request_frames(false);
 
         assert_eq!(frames, vec![&[0x04, 0xc2], &[0x01, 0xc2]]);
+    }
+
+    fn gen4_controls() -> crate::radar::settings::SharedControls {
+        use clap::Parser;
+        let args = crate::Cli::parse_from(["mayara-server"]);
+        let info = crate::radar::ui_strings::radar_info(crate::Brand::Navico, &args, |id, tx| {
+            super::super::settings::new(id, tx, &args, None)
+        });
+        let mut controls = info.controls.clone();
+        super::super::settings::update_when_model_known(
+            &mut controls,
+            super::super::Model::Gen4,
+            &info,
+        );
+        controls
+    }
+
+    /// Choosing Offshore and then changing the level before the radar
+    /// reports it must not switch the radar back to Harbor.
+    #[test]
+    fn a_sea_request_keeps_a_sea_auto_choice_not_yet_reported() {
+        let controls = gen4_controls();
+        const OFFSHORE: f64 = 1.;
+        Command::choose_sea_auto(&controls, OFFSHORE);
+
+        let sea = Command::sea_command(true, Command::sea_auto_mode(&controls), 70.);
+        assert_eq!(
+            sea.to_bytes().unwrap(),
+            [0x06, 0xc1, 0x02, 0, 0, 0, 0x02, 0, 0, 0, 0xb3]
+        );
+    }
+
+    /// Sea State goes into the sea command's auto field, which a value
+    /// outside the choices would overflow.
+    #[test]
+    fn a_4g_offers_only_its_two_sea_auto_choices() {
+        let controls = gen4_controls();
+        let sea_state = controls.get(&crate::radar::settings::ControlId::SeaState);
+        assert_eq!(sea_state.unwrap().item().valid_values, Some(vec![0, 1]));
     }
 }

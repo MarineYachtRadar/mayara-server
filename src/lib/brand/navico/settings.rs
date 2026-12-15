@@ -178,7 +178,10 @@ pub(crate) fn update_when_model_known(
                 .wire_scale_factor(2.55, false),
         );
         if model.has_sea_auto_modes() {
-            controls.add(new_list(ControlId::SeaState, SEA_AUTO_MODES));
+            // Declared, so a request outside the choices is refused before
+            // it is encoded into the sea command's auto field
+            let choices = (0..SEA_AUTO_MODES.len() as i32).collect();
+            controls.add(new_list(ControlId::SeaState, SEA_AUTO_MODES).set_valid_values(choices));
         }
     }
 
