@@ -117,6 +117,12 @@ pub(crate) mod beacon56 {
     }
     /// RD (magnetron) radar identity.
     pub(crate) const RD: u32 = 0x01;
+    /// RD identity as an E-Series Classic MFD publishes a cabled RD424
+    /// radome over SeaTalkHS; the same MFD publishing a Pathfinder open
+    /// array (MarineYachtRadar/mayara-server#579) sends [`RD`]. Whether the
+    /// subtype tells the scanner types apart is unconfirmed. Wire-observed
+    /// in MarineYachtRadar/mayara-server#926.
+    pub(crate) const RD_ANALOG_ALT: u32 = 0x00;
     /// RD Ethernet radome identity — model name "Ethernet Dome".
     /// Wire-observed from an RD418D in MarineYachtRadar/mayara-server#419.
     pub(crate) const RD_DOME: u32 = 0x0b;
