@@ -78,6 +78,12 @@ pub(crate) struct ReplayReceiver {
 }
 
 impl ReplayReceiver {
+    /// Receive whatever is sent to `rx`'s channel, from any address.
+    #[cfg(test)]
+    pub(crate) fn new(rx: mpsc::Receiver<ReplayPacket>) -> Self {
+        ReplayReceiver { rx }
+    }
+
     /// Receive a packet, mimicking `UdpSocket::recv_buf_from`.
     /// Returns `(length, source_address)`.
     pub async fn recv_buf_from(&mut self, buf: &mut Vec<u8>) -> io::Result<(usize, SocketAddr)> {
