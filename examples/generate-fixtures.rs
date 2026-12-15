@@ -40,6 +40,19 @@ fn main() {
         500,
     );
 
+    // Raymarine Quantum 2 (Q24D, E70498): the same radar, transmitting while
+    // Doppler is switched off and on again, with echoes it marks as moving.
+    // raymarine-quantum.pcap.gz ends before its first spoke.
+    generate_fixture(
+        &base.join("raymarine/Quantum2/pelagia/pelagia-all-controls.pcap.gz"),
+        &fixture_dir.join("raymarine-quantum-doppler.pcap.gz"),
+        &|p| {
+            QUANTUM_DOPPLER_WINDOW.contains(&p.timestamp)
+                && matches!(p.dst_addr.port(), 5800 | 2574)
+        },
+        usize::MAX,
+    );
+
     // Raymarine Quantum 1 (Q24C, E70210) behind a W3 wireless bridge: beacons
     // (224.0.0.1:5800) + report data (232.1.155.1:2574). Capture from
     // MarineYachtRadar/mayara-server#701, the radar that announces its identity
@@ -258,6 +271,12 @@ fn navico_filter(p: &PcapPacket) -> bool {
     // plus 239.238.55.x (HALO heading info)
     (ip[0] == 236 && ip[1] == 6) || (ip[0] == 239 && ip[1] == 238 && ip[2] == 55)
 }
+
+/// The part of the Q24D capture kept: Doppler is on for 2.1 s, goes off for
+/// 8 s and comes back on, and the radar then marks echoes both approaching and
+/// receding.
+const QUANTUM_DOPPLER_WINDOW: std::ops::Range<Duration> =
+    Duration::from_millis(185_500)..Duration::from_secs(217);
 
 /// The part of the #926 capture kept: from shortly after the E120 starts
 /// transmitting, long enough for a beacon cycle, a report cycle and a
