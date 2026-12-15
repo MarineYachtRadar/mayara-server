@@ -237,7 +237,9 @@ impl Command {
     /// one. The radar's next report with Sea on auto overwrites it; one on
     /// manual leaves it, as the choice still applies when auto comes back.
     fn keep_sea_auto_choice(controls: &SharedControls, choice: f64) {
-        let _ = controls.set_value(&ControlId::SeaState, choice.into());
+        // As `sea_command` encodes it, so the kept choice is the one sent
+        let sent = choice.trunc();
+        let _ = controls.set_value(&ControlId::SeaState, sent.into());
     }
 
     /// The automatic sea setting a Sea request with Auto on carries.
@@ -933,5 +935,21 @@ mod tests {
         let controls = gen4_controls();
         let sea_state = controls.get(&crate::radar::settings::ControlId::SeaState);
         assert_eq!(sea_state.unwrap().item().valid_values, Some(vec![0, 1]));
+    }
+
+    /// A fractional choice passes validation; the kept choice must be the
+    /// one the command sent, not a rounding of it.
+    #[test]
+    fn a_fractional_sea_auto_choice_is_kept_as_sent() {
+        let controls = gen4_controls();
+        let choice = 0.5;
+        let sent = Command::choose_sea_auto(&controls, choice)
+            .to_bytes()
+            .unwrap();
+        Command::keep_sea_auto_choice(&controls, choice);
+
+        let next = Command::sea_command(true, Command::sea_auto_mode(&controls), 0.);
+        assert_eq!(sent[6], 0x01, "harbor sent");
+        assert_eq!(next.to_bytes().unwrap()[6], 0x01, "harbor kept");
     }
 }
