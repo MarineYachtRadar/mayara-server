@@ -13,8 +13,8 @@ use super::Model;
 use super::capabilities::NavicoCapabilities;
 use super::command::Command;
 use super::protocol::{
-    STATE_CONFIG, STATE_FEATURES, STATE_INSTALLATION, STATE_MODE, STATE_PROPERTIES, STATE_SETUP,
-    STATE_SETUP_EXTENDED, VALID_SPOKE_STATUSES,
+    SEA_AUTO_HARBOR, STATE_CONFIG, STATE_FEATURES, STATE_INSTALLATION, STATE_MODE,
+    STATE_PROPERTIES, STATE_SETUP, STATE_SETUP_EXTENDED, VALID_SPOKE_STATUSES,
 };
 use super::{
     DYNAMIC_ALLOWED_CONTROLS, SPOKE_DATA_LENGTH, SPOKE_PIXEL_LEN, SPOKES_PER_FRAME, SPOKES_RAW,
@@ -303,6 +303,14 @@ struct SectorBlankingReport {
     enabled: u8,
     start_angle: i16,
     end_angle: i16,
+}
+
+/// Sea State from the sea auto byte of `0xC402`: the automatic setting, or
+/// nothing on manual, where the radar keeps the setting it last had.
+fn sea_state_of(sea_auto: u8) -> Option<f64> {
+    sea_auto
+        .checked_sub(SEA_AUTO_HARBOR)
+        .map(|sea_state| sea_state as f64)
 }
 
 /// Take the no-transmit sectors a radar reports. A radar without them, such
@@ -941,6 +949,11 @@ impl NavicoReportReceiver {
         if !self.model.is_halo() {
             self.common
                 .set_value_auto(&ControlId::Sea, sea as f64, sea_auto);
+            if self.model.has_sea_auto_modes()
+                && let Some(sea_state) = sea_state_of(sea_auto)
+            {
+                self.common.set_value(&ControlId::SeaState, sea_state);
+            }
         } else {
             self.common
                 .info
@@ -1514,7 +1527,8 @@ fn error_name(code: u32) -> Option<&'static str> {
 mod tests {
     use super::{
         LookupDoppler, Model, NavicoReportReceiver, StateConfig, StateMode, StateProperties,
-        StateSetup, error_name, parse_radar_errors, set_reported_sectors, wire_to_legend,
+        StateSetup, error_name, parse_radar_errors, sea_state_of, set_reported_sectors,
+        wire_to_legend,
     };
     use crate::radar::Legend;
     use crate::radar::settings::{ControlId, new_sector};
@@ -1534,6 +1548,22 @@ mod tests {
         bytes[2] = 2;
         let report: StateMode = decode_exact(&bytes).unwrap();
         assert_eq!(report.status, 2);
+    }
+
+    /// A 4G reports its automatic sea clutter setting in byte 13 (#950):
+    /// Harbor is Sea State 0, Offshore 1, and manual leaves Sea State alone.
+    #[test]
+    fn state_setup_sea_auto_reads_as_sea_state() {
+        let sea_state = |sea_auto| {
+            let mut bytes = state_report(0x02, 99);
+            bytes[13] = sea_auto;
+            let report: StateSetup = decode_exact(&bytes).unwrap();
+            sea_state_of(report.sea_auto)
+        };
+
+        assert_eq!(sea_state(0), None, "manual");
+        assert_eq!(sea_state(1), Some(0.), "harbor");
+        assert_eq!(sea_state(2), Some(1.), "offshore");
     }
 
     #[test]

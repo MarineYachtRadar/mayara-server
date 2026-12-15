@@ -297,6 +297,11 @@ pub(crate) const GAIN_VARIANT_GAIN: u8 = 0x00;
 /// Payload: u32 BE auto flag + u32 BE level.
 pub(crate) const GAIN_VARIANT_SEA: u8 = 0x02;
 
+/// The sea auto field, in the sea command and in byte 13 of `0xC402`: 0 is
+/// manual, then one value per automatic setting, harbor 1 and offshore 2.
+pub(crate) const SEA_AUTO_MANUAL: u8 = 0;
+pub(crate) const SEA_AUTO_HARBOR: u8 = 1;
+
 /// Rain clutter. Payload: u8 level after seven filler bytes.
 pub(crate) const GAIN_VARIANT_RAIN: u8 = 0x04;
 

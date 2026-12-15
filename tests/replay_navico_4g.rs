@@ -122,6 +122,20 @@ async fn replay_navico_4g() {
                 let a = radars.get_by_key("nav2452A").expect("range A discovered");
                 assert!(a.dual_range, "4G should be dual-range capable");
                 assert_eq!(a.dual.as_deref(), Some("A"));
+                // A 4G chooses between Harbor and Offshore auto sea clutter
+                // through Sea State (#950). Range A's sea is manual here; the
+                // captured Harbor is range B's, which replay drops.
+                assert!(a.controls.get(&ControlId::SeaState).is_some());
+                // Discovery comes before the first report, which sets auto
+                let report_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                let sea_auto = loop {
+                    let auto = a.controls.get(&ControlId::Sea).unwrap().auto;
+                    if auto.is_some() || tokio::time::Instant::now() > report_deadline {
+                        break auto;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                };
+                assert_eq!(sea_auto, Some(false));
 
                 subsys.request_shutdown();
                 Ok::<(), miette::Report>(())
