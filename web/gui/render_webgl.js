@@ -70,9 +70,6 @@ class WebGLRenderer {
     // reject any radar whose max spoke length is not a multiple of 4.
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
 
-    gl.activeTexture(gl.TEXTURE0);
-    const texture = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, texture);
     const samplerLocation = gl.getUniformLocation(program, "u_polarIndexData");
     gl.uniform1i(samplerLocation, 0);
 
@@ -141,6 +138,30 @@ class WebGLRenderer {
     this.spokesPerRevolution = spokesPerRevolution;
     this.maxspokelength = maxspokelength;
     this.data = new Uint8Array(spokesPerRevolution * maxspokelength);
+    this.#createPolarTexture();
+  }
+
+  // Allocate the spoke texture once per geometry, so each frame only copies
+  // the spoke data into it instead of reallocating it.
+  #createPolarTexture() {
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE0);
+    if (this.polarTexture) {
+      gl.deleteTexture(this.polarTexture);
+    }
+    this.polarTexture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.polarTexture);
+    gl.texStorage2D(
+      gl.TEXTURE_2D,
+      1,
+      gl.R8,
+      this.maxspokelength,
+      this.spokesPerRevolution
+    );
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   }
 
   /**
@@ -263,7 +284,7 @@ class WebGLRenderer {
    * Clear the radar display
    */
   clearDisplay(data, spokesPerRevolution, maxspokelength) {
-    if (this.ready && data) {
+    if (this.ready && this.polarTexture && data) {
       this.data = data;
       this.#updateTexture();
       this.#draw();
@@ -277,7 +298,7 @@ class WebGLRenderer {
    * @param {number} maxspokelength - Max spoke length
    */
   render(data, spokesPerRevolution, maxspokelength) {
-    if (!this.ready || !data) {
+    if (!this.ready || !data || !this.polarTexture) {
       return;
     }
 
@@ -289,22 +310,18 @@ class WebGLRenderer {
   #updateTexture() {
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE0);
-    gl.texImage2D(
+    gl.bindTexture(gl.TEXTURE_2D, this.polarTexture);
+    gl.texSubImage2D(
       gl.TEXTURE_2D,
       0,
-      gl.R8,
+      0,
+      0,
       this.maxspokelength,
       this.spokesPerRevolution,
-      0,
       gl.RED,
       gl.UNSIGNED_BYTE,
       this.data
     );
-    gl.generateMipmap(gl.TEXTURE_2D);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   }
 
   #draw() {
