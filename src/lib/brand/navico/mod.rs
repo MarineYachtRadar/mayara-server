@@ -479,13 +479,16 @@ pub(super) fn new(args: &Cli, addresses: &mut Vec<LocatorAddress>) {
         if !args.is_replay() {
             beacon_request_packets.push(&DISCOVERY_QUERY_PACKET);
         };
-        addresses.push(LocatorAddress::new(
-            LocatorId::Gen3Plus,
-            &GEN3PLUS_DISCOVERY_ADDRESS,
-            Brand::Navico,
-            beacon_request_packets,
-            Box::new(NavicoLocator { args: args.clone() }),
-        ));
+        addresses.push(
+            LocatorAddress::new(
+                LocatorId::Gen3Plus,
+                &GEN3PLUS_DISCOVERY_ADDRESS,
+                Brand::Navico,
+                beacon_request_packets,
+                Box::new(NavicoLocator { args: args.clone() }),
+            )
+            .with_beacon_broadcast(),
+        );
     }
 
     if !addresses.iter().any(|i| i.id == LocatorId::GenBR24) {
@@ -493,13 +496,16 @@ pub(super) fn new(args: &Cli, addresses: &mut Vec<LocatorAddress>) {
         if !args.is_replay() {
             beacon_request_packets.push(&DISCOVERY_QUERY_PACKET);
         };
-        addresses.push(LocatorAddress::new(
-            LocatorId::GenBR24,
-            &BR24_DISCOVERY_ADDRESS,
-            Brand::Navico,
-            beacon_request_packets,
-            Box::new(NavicoLocator { args: args.clone() }),
-        ));
+        addresses.push(
+            LocatorAddress::new(
+                LocatorId::GenBR24,
+                &BR24_DISCOVERY_ADDRESS,
+                Brand::Navico,
+                beacon_request_packets,
+                Box::new(NavicoLocator { args: args.clone() }),
+            )
+            .with_beacon_broadcast(),
+        );
     }
 }
 

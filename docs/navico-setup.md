@@ -6,6 +6,8 @@ Simrad, Lowrance and B&G radars: BR24, Broadband 3G and 4G, and all HALO models.
 
 The radar and the Mayara machine must be on the same wired Ethernet network. There is no subnet requirement and no DHCP server is needed — the radar announces itself by multicast, which any unmanaged switch passes.
 
+On a managed switch with IGMP snooping, turn snooping off, or turn its IGMP querier on. Without a querier the switch forgets after a few minutes that the radar listens to a multicast group. Mayara also calls radars by broadcast, so it still finds them, but a chartplotter may not.
+
 ## Full guide
 
 The complete setup guide is served by Mayara itself, so it is available on the boat with no internet connection:
