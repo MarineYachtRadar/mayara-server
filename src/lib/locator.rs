@@ -46,6 +46,11 @@ pub(crate) struct LocatorAddress {
     // link-local). Brands whose wake must be relayed across segments set this
     // per locator so the workaround doesn't leak into other brands' discovery.
     pub beacon_multicast_ttl: Option<u32>,
+    // Send the beacon requests as a limited broadcast too. A switch with IGMP
+    // snooping stops forwarding a multicast request to a radar it has not
+    // heard a membership report from for some minutes; a broadcast reaches
+    // every port.
+    pub beacon_broadcast: bool,
     pub locator: Box<dyn RadarLocator>,
 }
 
@@ -67,12 +72,18 @@ impl LocatorAddress {
             brand,
             beacon_request_packets,
             beacon_multicast_ttl: None,
+            beacon_broadcast: false,
             locator,
         }
     }
 
     pub(crate) fn with_beacon_multicast_ttl(mut self, ttl: u32) -> Self {
         self.beacon_multicast_ttl = Some(ttl);
+        self
+    }
+
+    pub(crate) fn with_beacon_broadcast(mut self) -> Self {
+        self.beacon_broadcast = true;
         self
     }
 }
@@ -84,6 +95,29 @@ struct BeaconRequests {
     address: SocketAddr,
     packets: Vec<&'static [u8]>,
     multicast_ttl: Option<u32>,
+}
+
+/// Where to send which beacon requests, in the order of `listen_addresses`.
+fn beacon_requests(listen_addresses: &[LocatorAddress]) -> Vec<BeaconRequests> {
+    let mut requests = Vec::new();
+    for x in listen_addresses {
+        if x.beacon_request_packets.is_empty() {
+            continue;
+        }
+        requests.push(BeaconRequests {
+            address: x.address,
+            packets: x.beacon_request_packets.clone(),
+            multicast_ttl: x.beacon_multicast_ttl,
+        });
+        if x.beacon_broadcast {
+            requests.push(BeaconRequests {
+                address: SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), x.address.port()),
+                packets: x.beacon_request_packets.clone(),
+                multicast_ttl: None,
+            });
+        }
+    }
+    requests
 }
 
 struct LocatorSocket {
@@ -154,15 +188,7 @@ impl Locator {
         let listen_addresses = self.compute_listen_addresses(&mut interface_state);
 
         // Make a copy of the beacon request packets to send them later, as LocatorAddress is not 'Send'.
-        let beacon_messages = listen_addresses
-            .iter()
-            .filter(|x| !x.beacon_request_packets.is_empty())
-            .map(|x| BeaconRequests {
-                address: x.address,
-                packets: x.beacon_request_packets.clone(),
-                multicast_ttl: x.beacon_multicast_ttl,
-            })
-            .collect::<Vec<BeaconRequests>>();
+        let beacon_messages = beacon_requests(&listen_addresses);
         log::debug!("beacon_messages = {:?}", beacon_messages);
 
         let cancellation_token = subsys.create_cancellation_token();
@@ -842,6 +868,46 @@ fn broadcast_from_each(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Navico radar answers only when it hears the request, and a switch
+    /// with IGMP snooping may not pass it the multicast one (#975).
+    #[cfg(feature = "navico")]
+    #[test]
+    fn navico_radars_are_called_by_broadcast_too() {
+        use clap::Parser;
+        let args = Cli::parse_from(["mayara-server", "--brand", "navico"]);
+        let mut addresses = Vec::new();
+        create_brand_listeners(&mut addresses, &mut HashSet::new(), &args);
+
+        let sent_to: Vec<String> = beacon_requests(&addresses)
+            .iter()
+            .map(|r| r.address.to_string())
+            .collect();
+        assert_eq!(
+            sent_to,
+            [
+                "236.6.7.5:6878",
+                "255.255.255.255:6878",
+                "236.6.7.4:6768",
+                "255.255.255.255:6768"
+            ]
+        );
+    }
+
+    /// Other brands keep to the addresses they had: a broadcast wakes or
+    /// queries every device on the network, so a brand has to ask for it.
+    #[cfg(feature = "raymarine")]
+    #[test]
+    fn a_brand_is_not_broadcast_to_unless_it_asks() {
+        use clap::Parser;
+        let args = Cli::parse_from(["mayara-server", "--brand", "raymarine"]);
+        let mut addresses = Vec::new();
+        create_brand_listeners(&mut addresses, &mut HashSet::new(), &args);
+
+        let requests = beacon_requests(&addresses);
+        assert!(!requests.is_empty());
+        assert!(requests.iter().all(|r| r.address.ip().is_multicast()));
+    }
 
     /// A limited broadcast is tried from every card, and a card that cannot
     /// send it, here an address no card has, does not stop the next.
