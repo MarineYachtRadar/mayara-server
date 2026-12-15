@@ -628,6 +628,8 @@ pub(crate) fn update_when_model_known(info: &mut RadarInfo, model: RadarModel, v
     if cap.dual_range {
         info.dual_range = true;
     }
+
+    info.controls.announce_controls();
 }
 
 /// The small NXT runs its own firmware image, which applied Channel only
@@ -951,6 +953,7 @@ mod tests {
     use super::*;
     use crate::brand::furuno::protocol::{PIXEL_VALUES, SPOKE_LEN, SPOKES};
     use crate::radar::SharedRadars;
+    use crate::radar::settings::{announced_definitions, assert_announced_as_they_stand};
     use clap::Parser;
     use std::net::{Ipv4Addr, SocketAddrV4};
     use std::time::Duration;
@@ -1332,5 +1335,28 @@ mod tests {
 
         assert_eq!(item.valid_values, Some(vec![0, 1, 3, 4]));
         assert_eq!(item.descriptions.unwrap()[&3], "Statute");
+    }
+
+    /// A radar with saved ranges is shown before its model is known, so a
+    /// client that was connected by then has to be sent the controls that
+    /// come with the model, and the Gain, Sea and Rain it reshapes.
+    #[test]
+    fn clients_already_connected_get_the_model_controls() {
+        let args = Cli::parse_from(["mayara-server"]);
+        for model in [RadarModel::DRS4DNXT, RadarModel::FAR15x3] {
+            let mut sk_rx = None;
+            let mut info =
+                crate::radar::ui_strings::radar_info(crate::Brand::Furuno, &args, |id, tx| {
+                    sk_rx = Some(tx.subscribe());
+                    new(id, tx, &args)
+                });
+            let mut sk_rx = sk_rx.unwrap();
+
+            update_when_model_known(&mut info, model, "01.11");
+
+            let announced = announced_definitions(&mut sk_rx);
+            assert!(announced.contains_key("farStcCurve"), "{model}");
+            assert_announced_as_they_stand(&info.controls, &announced);
+        }
     }
 }

@@ -228,6 +228,11 @@ pub(crate) fn update_when_model_known(
         },
     ));
 
+    // A HALO's capability report narrows these first; see update_from_capabilities
+    if !model.is_halo() {
+        controls.announce_controls();
+    }
+
     log::debug!("update_when_model_known: {:?}", controls);
 }
 
@@ -257,6 +262,8 @@ pub(crate) fn update_from_capabilities(
         );
     }
 
+    controls.announce_controls();
+
     log::debug!("update_from_capabilities: refined controls from TLV");
 }
 
@@ -282,6 +289,7 @@ pub(crate) fn controls_for_every_model(args: &Cli) -> Vec<SharedControls> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::radar::settings::{announced_definitions, assert_announced_as_they_stand};
     use clap::Parser;
     use std::time::Duration;
 
@@ -337,15 +345,53 @@ mod tests {
         }
     }
 
+    const HALO_WITH_BOOST_AND_LOCAL_IR: [u8; 16] = [
+        0x05, 0x00, 0x05, 0x07, 0x00, 0x00, 0x82, 0x80, // target boost
+        0x0c, 0x00, 0x05, 0x0f, 0x00, 0x00, 0x83, 0x80, // local IR
+    ];
+
     #[test]
     fn halo_with_boost_and_local_ir_offers_them() {
-        let caps = [
-            0x05, 0x00, 0x05, 0x07, 0x00, 0x00, 0x82, 0x80, // target boost
-            0x0c, 0x00, 0x05, 0x0f, 0x00, 0x00, 0x83, 0x80, // local IR
-        ];
-        let controls = controls_for(Model::Halo20Plus, Some(&caps));
+        let controls = controls_for(Model::Halo20Plus, Some(&HALO_WITH_BOOST_AND_LOCAL_IR));
         for id in BOOST_AND_LOCAL_IR {
             assert!(controls.contains_key(&id), "{id} is not offered");
+        }
+    }
+
+    /// A radar with saved ranges is shown before its model is known, so a
+    /// client that was connected by then has to be sent the controls that
+    /// come with the model, in the form they end up with.
+    #[test]
+    fn clients_already_connected_get_the_model_controls() {
+        let args = Cli::parse_from(["mayara-server"]);
+        for (model, caps) in [
+            (Model::BR24, None),
+            (Model::Gen3, None),
+            (Model::Gen4, None),
+            (Model::Halo20Plus, Some(HALO_WITH_BOOST_AND_LOCAL_IR)),
+        ] {
+            let mut sk_rx = None;
+            let info =
+                crate::radar::ui_strings::radar_info(crate::Brand::Navico, &args, |id, tx| {
+                    sk_rx = Some(tx.subscribe());
+                    new(id, tx, &args, None)
+                });
+            let mut sk_rx = sk_rx.unwrap();
+            let mut controls = info.controls.clone();
+
+            update_when_model_known(&mut controls, model, &info);
+            if let Some(caps) = caps {
+                assert!(
+                    announced_definitions(&mut sk_rx).is_empty(),
+                    "not yet narrowed"
+                );
+                let caps = super::super::capabilities::NavicoCapabilities::parse(&caps);
+                update_from_capabilities(&mut controls, &caps);
+            }
+
+            let announced = announced_definitions(&mut sk_rx);
+            assert!(announced.contains_key("targetBoost"), "{model}");
+            assert_announced_as_they_stand(&controls, &announced);
         }
     }
 }

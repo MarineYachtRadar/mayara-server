@@ -184,6 +184,8 @@ pub(crate) fn update_when_model_known(
     if model.model == BaseModel::Quantum {
         controls.add_valid_value(&ControlId::Power, Power::Off as i32);
     }
+
+    controls.announce_controls();
 }
 
 /// A Quantum takes levels 0..5 (its firmware bounds the byte below 6); an
@@ -227,6 +229,7 @@ pub(crate) fn controls_for_every_model(args: &Cli) -> Vec<SharedControls> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::radar::settings::{announced_definitions, assert_announced_as_they_stand};
     use clap::Parser;
     use std::time::Duration;
     use strum::IntoEnumIterator;
@@ -313,6 +316,37 @@ mod tests {
             let controls = controls_for(&args, base_model);
             let ir = controls.get(&ControlId::InterferenceRejection).unwrap();
             assert_eq!(ir.item().max_value, Some(max), "{base_model}");
+        }
+    }
+
+    /// A radar with saved ranges is shown before its model is known, so a
+    /// client that was connected by then has to be sent the controls that
+    /// come with the model, and the Power control that can now switch off.
+    #[test]
+    fn clients_already_connected_get_the_model_controls() {
+        let args = Cli::parse_from(["mayara-server"]);
+        for base_model in BaseModel::iter() {
+            let mut sk_rx = None;
+            let info =
+                crate::radar::ui_strings::radar_info(crate::Brand::Raymarine, &args, |id, tx| {
+                    sk_rx = Some(tx.subscribe());
+                    new(id, tx, &args, base_model)
+                });
+            let mut sk_rx = sk_rx.unwrap();
+            let model = RaymarineModel {
+                model: base_model,
+                hd: false,
+                max_spoke_len: 512,
+                doppler: false,
+                name: "Test",
+            };
+            let mut controls = info.controls.clone();
+
+            update_when_model_known(&mut controls, &model, &info);
+
+            let announced = announced_definitions(&mut sk_rx);
+            assert!(announced.contains_key("targetExpansion"), "{base_model}");
+            assert_announced_as_they_stand(&controls, &announced);
         }
     }
 }
