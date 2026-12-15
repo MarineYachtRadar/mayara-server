@@ -6,9 +6,9 @@
 
 The range of a radar describes the maximum distance from the radar antenna that the beam is picking up targets from. At API level it is always in meters.
 
-Some radars support both metric and nautical miles, in which case there is also a control (range_units). Once a type of unit has been selected, the server will attempt to stick to that type of unit when choosing a new range. 
+Some radars support both metric and nautical miles, in which case there is also a control `rangeUnits`. Once a type of unit has been selected, the server sticks to that type of unit when choosing a new range.
 
-To change range the client can either select a range from the allowed set of ranges described in the radar capabilities, or it can ask for a zoom in or out operation.
+To change range, set `range` to one of the `supportedRanges` in the radar's capabilities. To zoom in or out, pick the next lower or higher one.
 
-The API allows you to ask for _any_ metric range, but this will then be rounded up to the next applicable range. For instance, if you are using a metric range unit, asking for 3000 m will result in the radar returning a range of 3000 m. Asking for 3001 will jump to the next range metric range, for example 4000 m.
+The API allows you to ask for _any_ distance in meters; the server then sets the nearest range the radar has in the selected unit. For instance, with metric units and ranges of 3000 m and 4000 m, asking for 3400 gives 3000 m and asking for 3600 gives 4000 m. Read the control back to see which range was chosen.
 
