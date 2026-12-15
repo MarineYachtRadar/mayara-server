@@ -1150,7 +1150,8 @@ async fn acquire_target(
     path = "/signalk/v2/api/vessels/self/radars/{radar_id}/targets",
     summary = "Get tracked targets",
     description = "Returns all currently tracked ARPA/MARPA targets for this radar. \
-                   Targets include position, motion, and danger assessment data.",
+                   With `--merge-targets` the radars share one target list, which every \
+                   radar returns. Targets include position, motion, and danger assessment data.",
     params(
         ("radar_id" = String, Path, description = "Radar identifier", example = "nav1034A")
     ),
