@@ -20,7 +20,7 @@ pub struct PcapPacket {
     pub src_addr: SocketAddrV4,
     /// Destination IP and port.
     pub dst_addr: SocketAddrV4,
-    /// UDP payload (after Ethernet + IP + UDP headers are stripped).
+    /// UDP payload (after the link, IP and UDP headers are stripped).
     pub payload: Vec<u8>,
 }
 
@@ -57,6 +57,9 @@ const FRAGMENT_TIMEOUT_SECS: u64 = 30;
 
 /// Pcap link type for Ethernet.
 const LINKTYPE_ETHERNET: u32 = 1;
+/// Pcap link type for raw IP, with no link-layer header: what a capture on a
+/// tunnel such as WireGuard has.
+const LINKTYPE_RAW: u32 = 101;
 /// Ethernet header length (no VLAN tags).
 const ETH_HEADER_LEN: usize = 14;
 /// Minimum IPv4 header length (no options).
@@ -65,6 +68,8 @@ const IP_HEADER_MIN_LEN: usize = 20;
 const UDP_HEADER_LEN: usize = 8;
 /// IPv4 EtherType.
 const ETHERTYPE_IPV4: u16 = 0x0800;
+/// The version nibble of an IPv4 header.
+const IPV4_VERSION: u8 = 4;
 /// UDP IP protocol number.
 const IP_PROTO_UDP: u8 = 17;
 
@@ -172,16 +177,19 @@ fn parse_anchored(mut input: impl Read) -> io::Result<(Vec<PcapPacket>, Duration
         if swap { v.swap_bytes() } else { v }
     };
 
-    let link_type = read_u32(&header, 20);
-    if link_type != LINKTYPE_ETHERNET {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "unsupported pcap link type {} (only Ethernet/1 is supported)",
-                link_type
-            ),
-        ));
-    }
+    let link_header_len = match read_u32(&header, 20) {
+        LINKTYPE_ETHERNET => Some(ETH_HEADER_LEN),
+        LINKTYPE_RAW => None,
+        link_type => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "unsupported pcap link type {} (only Ethernet/1 and raw IP/101 are supported)",
+                    link_type
+                ),
+            ));
+        }
+    };
 
     let divisor: u64 = if nanoseconds {
         1_000_000_000
@@ -214,7 +222,11 @@ fn parse_anchored(mut input: impl Read) -> io::Result<(Vec<PcapPacket>, Duration
             break; // truncated
         }
 
-        let Some(part) = parse_ip_part(&pkt_data) else {
+        let ip = match link_header_len {
+            Some(len) => ethernet_ipv4(&pkt_data, len),
+            None => Some(&pkt_data[..]),
+        };
+        let Some(part) = ip.and_then(parse_ip_part) else {
             continue;
         };
 
@@ -338,21 +350,18 @@ impl FragmentSet {
     }
 }
 
-/// Pull the IPv4 payload out of an Ethernet frame, keeping the fragmentation
+/// The IPv4 packet in an Ethernet frame, or `None` when it carries another
+/// protocol.
+fn ethernet_ipv4(frame: &[u8], header_len: usize) -> Option<&[u8]> {
+    let ethertype = u16::from_be_bytes(frame.get(12..14)?.try_into().ok()?);
+    (ethertype == ETHERTYPE_IPV4).then(|| frame.get(header_len..))?
+}
+
+/// Pull the UDP payload out of an IPv4 packet, keeping the fragmentation
 /// fields so the caller can reassemble what arrived in pieces.
-fn parse_ip_part(data: &[u8]) -> Option<IpPart<'_>> {
-    if data.len() < ETH_HEADER_LEN + IP_HEADER_MIN_LEN {
-        return None;
-    }
-
-    // Ethernet header
-    let ethertype = u16::from_be_bytes(data[12..14].try_into().ok()?);
-    if ethertype != ETHERTYPE_IPV4 {
-        return None; // not IPv4
-    }
-
-    let ip = &data[ETH_HEADER_LEN..];
-    if ip.len() < IP_HEADER_MIN_LEN {
+fn parse_ip_part(ip: &[u8]) -> Option<IpPart<'_>> {
+    // A raw-IP capture may also hold IPv6
+    if ip.len() < IP_HEADER_MIN_LEN || ip[0] >> 4 != IPV4_VERSION {
         return None;
     }
 
@@ -683,6 +692,10 @@ mod tests {
 
     /// A pcap file holding the given frames, one record each.
     fn pcap_of(frames: &[Vec<u8>]) -> Vec<u8> {
+        pcap_with_link(LINKTYPE_ETHERNET, frames)
+    }
+
+    fn pcap_with_link(link_type: u32, frames: &[Vec<u8>]) -> Vec<u8> {
         let mut d = Vec::new();
         d.extend_from_slice(&PCAP_MAGIC_LE.to_le_bytes());
         d.extend_from_slice(&2u16.to_le_bytes());
@@ -690,7 +703,7 @@ mod tests {
         d.extend_from_slice(&0i32.to_le_bytes());
         d.extend_from_slice(&0u32.to_le_bytes());
         d.extend_from_slice(&65535u32.to_le_bytes());
-        d.extend_from_slice(&1u32.to_le_bytes());
+        d.extend_from_slice(&link_type.to_le_bytes());
         for (i, f) in frames.iter().enumerate() {
             d.extend_from_slice(&(i as u32).to_le_bytes()); // ts_sec, one per second
             d.extend_from_slice(&0u32.to_le_bytes()); // ts_usec
@@ -978,5 +991,37 @@ mod tests {
         assert_eq!(parsed[0].src_addr.port(), 1234);
         assert_eq!(parsed[1].dst_addr.port(), 8765);
         std::fs::remove_file(&tmp).ok();
+    }
+
+    /// A capture on a tunnel such as WireGuard has no Ethernet header (#949).
+    #[test]
+    fn a_raw_ip_capture_replays_like_an_ethernet_one() {
+        let datagram = udp_datagram(6680, 6678, b"spoke");
+        let ethernet = frame(1, 0, false, &datagram);
+        let raw = ethernet[ETH_HEADER_LEN..].to_vec();
+
+        let from_raw = parse_bytes(&pcap_with_link(LINKTYPE_RAW, &[raw])).unwrap();
+        let from_ethernet = parse_bytes(&pcap_of(&[ethernet])).unwrap();
+        assert_eq!(from_raw.len(), 1);
+        assert_eq!(from_raw[0].payload, b"spoke");
+        assert_eq!(from_raw[0].dst_addr, from_ethernet[0].dst_addr);
+        assert_eq!(from_raw[0].src_addr, from_ethernet[0].src_addr);
+    }
+
+    #[test]
+    fn an_ipv6_packet_in_a_raw_ip_capture_is_passed_over() {
+        let mut ipv6 = vec![0x60];
+        ipv6.extend_from_slice(&[0x00; 47]);
+        assert!(
+            parse_bytes(&pcap_with_link(LINKTYPE_RAW, &[ipv6]))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn an_unknown_link_type_is_refused() {
+        let err = parse_bytes(&pcap_with_link(113, &[])).unwrap_err();
+        assert!(err.to_string().contains("link type 113"));
     }
 }
