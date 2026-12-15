@@ -758,6 +758,7 @@ const ZoneValue = (id, name, control) => {
     // Optimistically update local state so exitEditMode() uses the new values
     // The server will confirm via WebSocket, but this prevents the race condition
     // where exitEditMode() restores the old values before the WebSocket arrives
+    const previous = myr_control_values[id];
     myr_control_values[id] = {
       ...myr_control_values[id],
       value: startRad,
@@ -773,6 +774,13 @@ const ZoneValue = (id, name, control) => {
       startDistance: startDist,
       endDistance: endDist,
       enabled: enabledVal,
+    }).then(({ ok }) => {
+      if (ok) return;
+      // Refused, e.g. switching it on while target tracking is unavailable:
+      // the server kept its zone, so show that one again
+      myr_control_values[id] = previous;
+      exitEditMode();
+      myr_error_message?.raise(`${name} was not saved: the server refused it`);
     });
 
     exitEditMode();
