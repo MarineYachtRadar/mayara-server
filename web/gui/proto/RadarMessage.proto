@@ -18,7 +18,7 @@ option go_package = "../radar";
  *
  * Bearing, if set, means that either the radar or the radar server has
  * enriched the data with a true bearing, e.g. 0 is directly North,
- * spokes_per_revolution / 4 is directly West, spokes_per_revolution / 2 is South, etc.
+ * spokes_per_revolution / 4 is directly East, spokes_per_revolution / 2 is South, etc.
  *
  * Likewise, time and lat/lon indicate the best effort when the spoke
  * was generated, and the lat/lon of the radar at the time of generation.

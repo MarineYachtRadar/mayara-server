@@ -1567,8 +1567,8 @@ struct SignalKWebSocket {
 Connect via WebSocket to receive real-time control value updates.\n\n\
 ## Query Parameters\n\
 - `subscribe`: Initial subscription mode\n\
-  - `all` (default): Subscribe to all control updates\n\
-  - `self`: Subscribe to updates for the current vessel\n\
+  - `self` (default): Subscribe to updates for the current vessel\n\
+  - `all`: Also subscribe to other vessels, such as AIS targets\n\
   - `none`: No initial subscriptions\n\
 - `sendCachedValues`: Send current values on connect\n\
   - `true` (default): Send all current control values immediately\n\
