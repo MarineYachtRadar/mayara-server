@@ -546,6 +546,13 @@ class SmoothingSpokeProcessor extends SpokeProcessor {
     // Smart filtering
     // - Strong signals with neighbor support get amplified aggressively (wide check ±4)
     // - Isolated weak signals (scatter) get killed
+    // - Doppler and trails are colors, not strengths, so they stay as they are.
+    //   As a neighbor, a moving target is a solid echo; a trail is nothing.
+    const historyStart = this.legend.historyStart;
+    const strength = (value) => {
+      if (value < specialStart) return value;
+      return historyStart > 0 && value >= historyStart ? 0 : strongReturn;
+    };
 
     // Wide neighbor check for strong signals: ±4 spokes
     const prev1Offset =
@@ -567,16 +574,20 @@ class SmoothingSpokeProcessor extends SpokeProcessor {
 
     for (let i = 0; i < spokeLen; i++) {
       const val = spoke.data[i];
+      if (val >= specialStart) {
+        buffer[offset + i] = val;
+        continue;
+      }
 
       // Check neighbor support (from previous rotation's data still in buffer)
-      const prev1 = buffer[prev1Offset + i];
-      const prev2 = buffer[prev2Offset + i];
-      const prev3 = buffer[prev3Offset + i];
-      const prev4 = buffer[prev4Offset + i];
-      const next1 = buffer[next1Offset + i];
-      const next2 = buffer[next2Offset + i];
-      const next3 = buffer[next3Offset + i];
-      const next4 = buffer[next4Offset + i];
+      const prev1 = strength(buffer[prev1Offset + i]);
+      const prev2 = strength(buffer[prev2Offset + i]);
+      const prev3 = strength(buffer[prev3Offset + i]);
+      const prev4 = strength(buffer[prev4Offset + i]);
+      const next1 = strength(buffer[next1Offset + i]);
+      const next2 = strength(buffer[next2Offset + i]);
+      const next3 = strength(buffer[next3Offset + i]);
+      const next4 = strength(buffer[next4Offset + i]);
 
       // For strong signals: use wide sum (±4)
       const wideSum =
@@ -603,22 +614,22 @@ class SmoothingSpokeProcessor extends SpokeProcessor {
           // Solid mass - boost hard and spread to neighbors
           outputVal = Math.min(maxNormal, Math.floor(val * 1.35));
           // Boost immediate neighbors to fill gaps
-          if (prev1 > mediumReturn)
+          if (prev1 > mediumReturn && buffer[prev1Offset + i] < specialStart)
             buffer[prev1Offset + i] = Math.min(
               maxNormal,
               Math.floor(prev1 * 1.15)
             );
-          if (next1 > mediumReturn)
+          if (next1 > mediumReturn && buffer[next1Offset + i] < specialStart)
             buffer[next1Offset + i] = Math.min(
               maxNormal,
               Math.floor(next1 * 1.15)
             );
-          if (prev2 > mediumReturn)
+          if (prev2 > mediumReturn && buffer[prev2Offset + i] < specialStart)
             buffer[prev2Offset + i] = Math.min(
               maxNormal,
               Math.floor(prev2 * 1.1)
             );
-          if (next2 > mediumReturn)
+          if (next2 > mediumReturn && buffer[next2Offset + i] < specialStart)
             buffer[next2Offset + i] = Math.min(
               maxNormal,
               Math.floor(next2 * 1.1)

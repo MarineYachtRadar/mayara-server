@@ -892,6 +892,7 @@ class PPI {
       mediumReturn: serverLegend.mediumReturn,
       strongReturn: serverLegend.strongReturn,
       specialStart: serverLegend.pixelColors,
+      historyStart: serverLegend.historyStart,
     };
   }
 
