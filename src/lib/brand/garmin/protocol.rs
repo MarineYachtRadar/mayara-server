@@ -142,13 +142,14 @@ pub(crate) const ANGLE_UNITS_PER_SPOKE: u16 = 8;
 /// pixels in the rendered output (matching the Raymarine convention).
 pub(crate) const PIXEL_VALUES: u8 = 128;
 
-/// First sample byte value in the Fantom MotionScope "approaching" band.
-/// Wire values 0xF0–0xF7 (240–247) encode approaching targets with 8
-/// intensity sub-levels.
-pub(crate) const DOPPLER_APPROACHING_START: u8 = 0xF0;
+/// First sample byte value in the Fantom MotionScope "receding" band.
+/// Wire values 0xF0–0xF7 (240–247) encode receding targets with 8
+/// intensity sub-levels. Which band is which was measured on a Fantom Dome
+/// 18x against ships with AIS.
+pub(crate) const DOPPLER_RECEDING_START: u8 = 0xF0;
 
-/// First sample byte value in the "receding" band (0xF8–0xFF, 248–255).
-pub(crate) const DOPPLER_RECEDING_START: u8 = 0xF8;
+/// First sample byte value in the "approaching" band (0xF8–0xFF, 248–255).
+pub(crate) const DOPPLER_APPROACHING_START: u8 = 0xF8;
 
 /// Number of intensity sub-levels per Doppler direction on the wire (8),
 /// and per direction in the legend after the ÷2 halving (4).

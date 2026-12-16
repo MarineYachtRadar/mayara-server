@@ -150,24 +150,15 @@ fn wire_to_legend(legend: &Legend, is_xhd: bool, doppler: bool) -> WireToLegendT
         if doppler {
             // Fantom with MotionScope: the 256 wire values are split:
             //   0x00–0xEF (0–239)   → normal intensity, halved to 0–119
-            //   0xF0–0xF7 (240–247) → approaching, 4 legend indices
-            //   0xF8–0xFF (248–255) → receding, 4 legend indices
+            //   0xF0–0xF7 (240–247) → receding, 4 legend indices
+            //   0xF8–0xFF (248–255) → approaching, 4 legend indices
             let (appr_start, appr_count) = legend.doppler_approaching.unwrap_or((0, 0));
             let (recv_start, recv_count) = legend.doppler_receding.unwrap_or((0, 0));
             for (j, slot) in lookup.iter_mut().enumerate() {
                 let jb = j as u8;
-                *slot = if jb >= DOPPLER_RECEDING_START {
-                    // Receding band: map 8 wire sub-levels to `recv_count`
+                *slot = if jb >= DOPPLER_APPROACHING_START {
+                    // Approaching band: map 8 wire sub-levels to `appr_count`
                     // legend entries via integer division.
-                    let sub = jb - DOPPLER_RECEDING_START;
-                    let idx = if recv_count > 0 {
-                        sub * recv_count / 8
-                    } else {
-                        0
-                    };
-                    recv_start + idx
-                } else if jb >= DOPPLER_APPROACHING_START {
-                    // Approaching band: 8 wire sub-levels → `appr_count` entries.
                     let sub = jb - DOPPLER_APPROACHING_START;
                     let idx = if appr_count > 0 {
                         sub * appr_count / 8
@@ -175,6 +166,15 @@ fn wire_to_legend(legend: &Legend, is_xhd: bool, doppler: bool) -> WireToLegendT
                         0
                     };
                     appr_start + idx
+                } else if jb >= DOPPLER_RECEDING_START {
+                    // Receding band: 8 wire sub-levels → `recv_count` entries.
+                    let sub = jb - DOPPLER_RECEDING_START;
+                    let idx = if recv_count > 0 {
+                        sub * recv_count / 8
+                    } else {
+                        0
+                    };
+                    recv_start + idx
                 } else {
                     // Normal intensity, halved.
                     jb / 2
@@ -2135,8 +2135,8 @@ mod tests {
         assert_eq!(range.wire_to_legend[0xF0], 120);
 
         assert!(range.set_doppler(DopplerMode::Both, &legend, true));
-        assert_eq!(range.wire_to_legend[0xF0], 128);
-        assert_eq!(range.wire_to_legend[0xF8], 132);
+        assert_eq!(range.wire_to_legend[0xF0], 132);
+        assert_eq!(range.wire_to_legend[0xF8], 128);
         assert!(!range.set_doppler(DopplerMode::Both, &legend, true));
 
         assert!(range.set_doppler(DopplerMode::None, &legend, true));
@@ -2157,20 +2157,20 @@ mod tests {
         assert_eq!(lookup[0x02], 1, "low normal → 1");
         assert_eq!(lookup[0xEF], 0xEF / 2, "top of normal band");
 
-        // Approaching band: 0xF0–0xF7 → 4 legend indices.
+        // Receding band: 0xF0–0xF7 → 4 legend indices.
         // 8 wire sub-levels mapped to 4 legend entries via sub*4/8:
         // sub 0,1 → idx 0; sub 2,3 → idx 1; sub 4,5 → idx 2; sub 6,7 → idx 3
-        assert_eq!(lookup[0xF0], 120);
-        assert_eq!(lookup[0xF1], 120);
-        assert_eq!(lookup[0xF2], 121);
-        assert_eq!(lookup[0xF3], 121);
-        assert_eq!(lookup[0xF6], 123);
-        assert_eq!(lookup[0xF7], 123);
+        assert_eq!(lookup[0xF0], 124);
+        assert_eq!(lookup[0xF1], 124);
+        assert_eq!(lookup[0xF2], 125);
+        assert_eq!(lookup[0xF3], 125);
+        assert_eq!(lookup[0xF6], 127);
+        assert_eq!(lookup[0xF7], 127);
 
-        // Receding band: 0xF8–0xFF → 4 legend indices.
-        assert_eq!(lookup[0xF8], 124);
-        assert_eq!(lookup[0xF9], 124);
-        assert_eq!(lookup[0xFE], 127);
-        assert_eq!(lookup[0xFF], 127);
+        // Approaching band: 0xF8–0xFF → 4 legend indices.
+        assert_eq!(lookup[0xF8], 120);
+        assert_eq!(lookup[0xF9], 120);
+        assert_eq!(lookup[0xFE], 123);
+        assert_eq!(lookup[0xFF], 123);
     }
 }
