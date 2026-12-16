@@ -449,7 +449,8 @@ pub(crate) const MSG_NO_TX_ZONE_2_START: u32 = 0x096b;
 pub(crate) const MSG_NO_TX_ZONE_2_STOP: u32 = 0x096c;
 
 /// `0x0960` — Range A scan mode / MotionScope (Doppler). Payload: `[u8]`.
-/// `0` = off, `1` = approaching only, `2` = approaching + receding.
+/// `0` = off, `1` = on, which marks approaching and receding echoes. The
+/// radar refuses any other value.
 /// Gated on capability bit `0xa3`.
 pub(crate) const MSG_RANGE_A_DOPPLER_MODE: u32 = 0x0960;
 

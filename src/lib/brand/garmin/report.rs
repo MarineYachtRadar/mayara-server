@@ -196,6 +196,16 @@ fn wire_to_legend(legend: &Legend, is_xhd: bool, doppler: bool) -> WireToLegendT
     lookup
 }
 
+/// The Doppler mode for a reported MotionScope value. MotionScope is on or
+/// off; on marks approaching and receding echoes alike.
+fn motionscope_mode(value: u32) -> DopplerMode {
+    if value == 1 {
+        DopplerMode::Both
+    } else {
+        DopplerMode::None
+    }
+}
+
 /// Per-range mutable state. In single-range mode there's one of these;
 /// in dual-range mode there's one for Range A and one for Range B.
 struct RangeState {
@@ -1275,11 +1285,7 @@ impl GarminReportReceiver {
         self.with_range_b(data, |common, rs, d| {
             let value = Self::extract_value(d)?;
             log::debug!("{}: range B doppler mode: {}", common.key, value);
-            let mode = match value {
-                1 => DopplerMode::Approaching,
-                2 => DopplerMode::Both,
-                _ => DopplerMode::None,
-            };
+            let mode = motionscope_mode(value);
             rs.set_doppler(mode, &common.info.get_legend(), is_xhd);
             common.set_value(&ControlId::Doppler, mode as i32 as f64);
             Ok(())
@@ -1605,19 +1611,11 @@ impl GarminReportReceiver {
     }
 
     /// Handle the Range A scan mode / MotionScope (0x0960).
-    /// Garmin wire values: 0=off, 1=approaching, 2=both.
-    /// Internal DopplerMode: None=0, Both=1, Approaching=2 (Navico order).
     fn process_scan_mode(&mut self, data: &[u8]) -> Result<(), Error> {
         let value = self.extract_xhd_value(data)?;
         log::debug!("{}: scan mode (Doppler): {}", self.common.key, value);
 
-        // Map Garmin wire → DopplerMode (values are swapped vs Navico).
-        let mode = match value {
-            1 => DopplerMode::Approaching,
-            2 => DopplerMode::Both,
-            _ => DopplerMode::None,
-        };
-
+        let mode = motionscope_mode(value);
         if self.range_a.set_doppler(
             mode,
             &self.common.info.get_legend(),
@@ -2141,6 +2139,14 @@ mod tests {
 
         assert!(range.set_doppler(DopplerMode::None, &legend, true));
         assert_eq!(range.wire_to_legend, wire_to_legend(&legend, true, false));
+    }
+
+    /// A radar with MotionScope on reports 1, which the control shows as On.
+    #[test]
+    fn motionscope_is_on_or_off() {
+        assert_eq!(motionscope_mode(0), DopplerMode::None);
+        assert_eq!(motionscope_mode(1), DopplerMode::Both);
+        assert_eq!(DopplerMode::Both as i32, 1);
     }
 
     #[test]

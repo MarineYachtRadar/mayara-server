@@ -60,7 +60,7 @@ pub(crate) fn new(
 
     // MotionScope / Doppler — Fantom-class radars only.
     if capabilities.has_motionscope() {
-        new_list(ControlId::Doppler, &["Off", "Normal", "Approaching"]).build(&mut controls);
+        new_list(ControlId::Doppler, &["Off", "On"]).build(&mut controls);
         // Mayara's tracker acquires the Doppler echoes itself, so this needs
         // no command on the radar.
         new_list(ControlId::DopplerAutoTrack, &["Off", "On"]).build(&mut controls);
@@ -258,5 +258,20 @@ mod tests {
                 .iter()
                 .any(|c| c.contains_key(&ControlId::DopplerAutoTrack))
         );
+    }
+
+    /// Garmin radars and plotters know MotionScope only as on or off.
+    #[test]
+    fn motionscope_offers_off_and_on() {
+        let args = Cli::parse_from(["mayara-server"]);
+        for controls in controls_for_every_model(&args) {
+            let Some(doppler) = controls.get(&ControlId::Doppler) else {
+                continue;
+            };
+            let descriptions = doppler.item().descriptions.clone().unwrap();
+            assert_eq!(descriptions.len(), 2);
+            assert_eq!(descriptions[&0], "Off");
+            assert_eq!(descriptions[&1], "On");
+        }
     }
 }
