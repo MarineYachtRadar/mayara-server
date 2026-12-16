@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.18.1 (2026-12-16)
+
+<!-- Release notes generated using configuration in .github/release.yml at main -->
+
+## What's Changed
+### 🐛 Fixes
+* fix(arpa): follow ships on a Raymarine Quantum by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/976
+* fix(navico): find radars behind a snooping switch by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/978
+* fix(garmin): show MotionScope directions the right way round by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/982
+* fix(arpa): confirm only targets that move steadily by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/981
+
+
+**Full Changelog**: https://github.com/MarineYachtRadar/mayara-server/compare/v3.18.0...v3.18.1
+
 ## 3.18.0 (2026-12-15)
 
 <!-- Release notes generated using configuration in .github/release.yml at main -->
