@@ -278,27 +278,32 @@ pub(crate) const CMD_HD_SET_RANGE_A: u32 = 0x02b3;
 /// `0x02B4` — Set range A gain. Payload: `[u8 gain][u8 auto_flag]`.
 pub(crate) const CMD_HD_SET_GAIN: u32 = 0x02b4;
 
-/// `0x02B5` — Set range A sea clutter. Payload:
-/// `[u32 LE gain][u32 LE auto_flag]` (8-byte body).
+/// `0x02B5` — Set range A sea clutter. Payload: `[u8 gain][u8 mode][u8; 2]`,
+/// mode `0=manual`, `1..=3=auto` for calm, moderate and rough sea.
 pub(crate) const CMD_HD_SET_SEA: u32 = 0x02b5;
 
 /// `0x02B6` — Set range A rain clutter gain. Payload: `[u32 LE gain]`.
 pub(crate) const CMD_HD_SET_RAIN: u32 = 0x02b6;
 
-/// `0x02B7` — Set front-of-boat / bearing alignment. Payload: `[i16 LE degrees]`.
+/// `0x02B7` — Set front-of-boat / bearing alignment. Payload:
+/// `[i16 LE half degrees]`, `0..720`.
 pub(crate) const CMD_HD_SET_BEARING_ALIGNMENT: u32 = 0x02b7;
 
-/// `0x02B9` — Set rotation speed mode (0=normal, 1=slow).
-pub(crate) const CMD_HD_SET_RPM_MODE: u32 = 0x02b9;
+/// `0x02B8` — Set FTC. Payload: `[u8]`, `0=off` to `3=high`.
+pub(crate) const CMD_HD_SET_FTC: u32 = 0x02b8;
 
-/// `0x02BE` — Set dither mode (interference rejection).
-pub(crate) const CMD_HD_SET_DITHER: u32 = 0x02be;
+/// `0x02B9` — Set dither mode (interference rejection). Payload: `[u8]`.
+pub(crate) const CMD_HD_SET_DITHER: u32 = 0x02b9;
+
+/// `0x02BE` — Set rotation speed. Payload: `[u8]`, `0=normal, 1=fast`.
+pub(crate) const CMD_HD_SET_RPM_MODE: u32 = 0x02be;
 
 /// `0x02EE` — Request settings report (triggers a `MSG_HD_SETTINGS` reply).
 pub(crate) const CMD_HD_REQUEST_SETTINGS: u32 = 0x02ee;
 
-/// `0x02FC` — Set FTC gain (single-range). Payload: `[u8 gain][u8 ftc_mode]`.
-pub(crate) const CMD_HD_SET_FTC: u32 = 0x02fc;
+/// `0x02FE` — Switch one setting on or off. Payload:
+/// `[u8 setting][u8 on][u8; 2]`.
+pub(crate) const CMD_HD_SWITCH: u32 = 0x02fe;
 
 // =============================================================================
 // Enhanced message IDs (0x09xx)
@@ -587,6 +592,9 @@ pub(crate) const STATE_STARTING: u32 = 10;
 /// HD warming up.
 pub(crate) const HD_STATE_WARMING_UP: u16 = 1;
 
+/// HD standby between two transmissions of sentry (timed transmit) mode.
+pub(crate) const HD_STATE_SENTRY_STANDBY: u16 = 2;
+
 /// HD standby.
 pub(crate) const HD_STATE_STANDBY: u16 = 3;
 
@@ -595,3 +603,15 @@ pub(crate) const HD_STATE_TRANSMIT: u16 = 4;
 
 /// HD spinning up.
 pub(crate) const HD_STATE_SPINNING_UP: u16 = 5;
+
+/// HD fault.
+pub(crate) const HD_STATE_FAULT: u16 = 6;
+
+/// HD transmitting in sentry mode.
+pub(crate) const HD_STATE_SENTRY_TRANSMIT: u16 = 7;
+
+/// HD spinning up in sentry mode.
+pub(crate) const HD_STATE_SENTRY_SPINNING_UP: u16 = 8;
+
+/// HD warming up in sentry mode.
+pub(crate) const HD_STATE_SENTRY_WARMING_UP: u16 = 10;

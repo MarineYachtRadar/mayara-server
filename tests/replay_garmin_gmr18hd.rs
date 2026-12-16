@@ -8,6 +8,7 @@
 
 mod common;
 
+use mayara::radar::settings::ControlId;
 use mayara::radar::{Power, SharedRadars};
 use mayara::{Cli, replay};
 use std::path::Path;
@@ -155,6 +156,12 @@ async fn replay_garmin_gmr18hd() {
                             ],
                         )
                         .await;
+                        let alignment = info
+                            .controls
+                            .get(&ControlId::BearingAlignment)
+                            .and_then(|control| control.value)
+                            .expect("a bearing alignment");
+                        assert!((alignment.to_degrees() - 13.).abs() < 1e-6, "{alignment}");
                         break;
                     }
                     if tokio::time::Instant::now() > deadline {

@@ -508,6 +508,15 @@
       ]
     },
     {
+      "control": "ftc",
+      "labels": [
+        "High",
+        "Low",
+        "Medium",
+        "Off"
+      ]
+    },
+    {
       "control": "imageResolution",
       "labels": [
         "1024 × 2048 (outer third blank)",

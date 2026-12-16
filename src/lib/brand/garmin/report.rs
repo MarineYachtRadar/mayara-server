@@ -149,7 +149,7 @@ struct HdSettings {
     rain_level: u8,      // 12
     _u02: [u8; 3],       // 13..16
     front_of_boat: i16,  // 16..18, half degrees, 0..720 or signed
-    _u03: u8,            // 18
+    ftc: u8,             // 18
     crosstalk_onoff: u8, // 19
     _u04: [u8; 8],       // 20..28
     scan_speed: u8,      // 28
@@ -157,13 +157,14 @@ struct HdSettings {
 }
 
 impl HdSettings {
-    /// The bearing alignment in degrees, -180 to +180.
-    fn bearing_alignment(&self) -> f64 {
-        let half_degrees = self.front_of_boat as f64;
-        if half_degrees >= HD_SPOKES_PER_REVOLUTION as f64 / 2. {
-            (half_degrees - HD_SPOKES_PER_REVOLUTION as f64) / 2.
+    /// The bearing alignment in half degrees, -360 to +360.
+    fn bearing_alignment(&self) -> i16 {
+        const FULL_CIRCLE: i16 = HD_SPOKES_PER_REVOLUTION as i16;
+
+        if self.front_of_boat >= FULL_CIRCLE / 2 {
+            self.front_of_boat - FULL_CIRCLE
         } else {
-            half_degrees / 2.
+            self.front_of_boat
         }
     }
 }
@@ -1040,10 +1041,13 @@ impl GarminReportReceiver {
         );
 
         let power = match report.scanner_state {
-            HD_STATE_WARMING_UP => Power::Preparing,
-            HD_STATE_STANDBY => Power::Standby,
-            HD_STATE_TRANSMIT => Power::Transmit,
-            HD_STATE_SPINNING_UP => Power::Preparing,
+            HD_STATE_WARMING_UP
+            | HD_STATE_SENTRY_WARMING_UP
+            | HD_STATE_SPINNING_UP
+            | HD_STATE_SENTRY_SPINNING_UP => Power::Preparing,
+            HD_STATE_STANDBY | HD_STATE_SENTRY_STANDBY => Power::Standby,
+            HD_STATE_TRANSMIT | HD_STATE_SENTRY_TRANSMIT => Power::Transmit,
+            HD_STATE_FAULT => Power::Fault,
             _ => Power::Off,
         };
         self.note_reported_power(power);
@@ -1095,6 +1099,7 @@ impl GarminReportReceiver {
             .set_value(&ControlId::Rain, settings.rain_level as f64);
         self.common
             .set_value(&ControlId::BearingAlignment, settings.bearing_alignment());
+        self.common.set_value(&ControlId::Ftc, settings.ftc as f64);
         self.common.set_value(
             &ControlId::InterferenceRejection,
             settings.crosstalk_onoff as f64,
@@ -2109,7 +2114,8 @@ mod tests {
         assert_eq!((settings.gain_level, settings.gain_auto), (65, 1));
         assert_eq!((settings.sea_level, settings.sea_mode), (33, 1));
         assert_eq!(settings.rain_level, 0);
-        assert_eq!(settings.bearing_alignment(), 13.);
+        assert_eq!(settings.bearing_alignment(), 26);
+        assert_eq!(settings.ftc, 0);
         assert_eq!(settings.crosstalk_onoff, 1);
         assert_eq!(settings.scan_speed, 0);
         assert!(decode_head::<HdSettingsReport>(&bytes[..47]).is_err());
@@ -2119,11 +2125,11 @@ mod tests {
     /// revolution.
     #[test]
     fn hd_bearing_alignment_is_in_half_degrees() {
-        for (wire, degrees) in [(0i16, 0.), (26, 13.), (-30, -15.), (690, -15.)] {
+        for (wire, half_degrees) in [(0i16, 0), (26, 26), (-30, -30), (690, -30)] {
             let mut bytes = [0u8; 48];
             bytes[28..30].copy_from_slice(&wire.to_le_bytes());
             let report: HdSettingsReport = decode_head(&bytes).unwrap();
-            assert_eq!(report.settings.bearing_alignment(), degrees, "{wire}");
+            assert_eq!(report.settings.bearing_alignment(), half_degrees, "{wire}");
         }
     }
 
