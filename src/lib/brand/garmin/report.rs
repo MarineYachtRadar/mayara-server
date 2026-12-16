@@ -32,6 +32,10 @@ use serde_json::Value;
 /// watchdog that decides it ticks at the same rate.
 const STAND_DOWN_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
+/// A silence after which a setting may have changed unheard: an HD radar
+/// reports its state every five seconds, so it missed at least two.
+const HD_SILENCE_LIMIT: Duration = Duration::from_secs(15);
+
 /// A scalar setting report: the 8-byte GMN header followed by the value.
 ///
 /// The radar sends the same logical setting as one, two or four bytes, and it
@@ -590,6 +594,7 @@ impl GarminReportReceiver {
                         Ok((_len, _addr)) => {
                             // The report stream is shared by both ranges of a
                             // dual-range radar, so a report keeps both alive.
+                            self.note_silence(self.common.info.input_silence());
                             self.common.info.mark_input();
                             if let Some(ref cb) = self.common_b {
                                 cb.info.mark_input();
@@ -698,6 +703,14 @@ impl GarminReportReceiver {
         self.data_socket = None;
         self.cdm_socket = None;
         self.hd_settings_seen = false;
+    }
+
+    /// Has an HD radar tell its settings again when it was silent for long
+    /// before this report: it lost power, or we lost the network.
+    fn note_silence(&mut self, silence: Duration) {
+        if silence >= HD_SILENCE_LIMIT {
+            self.hd_settings_seen = false;
+        }
     }
 
     fn process_report(&mut self, data: &[u8]) -> Result<(), Error> {
@@ -2142,6 +2155,24 @@ mod tests {
         receiver.drop_sockets();
         receiver.process_report(&HD_STATE).unwrap();
         assert!(receiver.hd_settings_wanted);
+    }
+
+    #[tokio::test]
+    async fn an_hd_radar_is_asked_for_its_settings_again_after_a_silence() {
+        let mut receiver = hd_receiver();
+        receiver.process_report(&HD_SETTINGS).unwrap();
+
+        receiver.note_silence(Duration::from_secs(5));
+        receiver.process_report(&HD_STATE).unwrap();
+        assert!(!receiver.hd_settings_wanted, "the usual pace of reports");
+
+        receiver.note_silence(HD_SILENCE_LIMIT);
+        receiver.process_report(&HD_STATE).unwrap();
+        assert!(receiver.hd_settings_wanted);
+
+        receiver.process_report(&HD_SETTINGS).unwrap();
+        receiver.process_report(&HD_STATE).unwrap();
+        assert!(!receiver.hd_settings_wanted, "it answered");
     }
 
     #[tokio::test]
