@@ -635,6 +635,29 @@ fn build_packet_12(packet_type: u32, value: u32) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn motionscope_is_switched_on_the_range_it_is_asked_for() {
+        let radar = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let std::net::SocketAddr::V4(addr) = radar.local_addr().unwrap() else {
+            unreachable!("bound to IPv4");
+        };
+        let range_a = Command::new(GarminRadarType::XHD, addr);
+        let range_b = Command::new_range_b(GarminRadarType::XHD, addr);
+
+        for (mut command, message) in [
+            (range_a, MSG_RANGE_A_DOPPLER_MODE),
+            (range_b, MSG_RANGE_B_DOPPLER_MODE),
+        ] {
+            for on in [false, true] {
+                command.set_motionscope(on).await.unwrap();
+
+                let mut sent = [0u8; 16];
+                let len = radar.recv(&mut sent).await.unwrap();
+                assert_eq!(sent[..len], build_packet_9(message, on as u8));
+            }
+        }
+    }
+
     #[test]
     fn hd_sea_frame_layout() {
         // 0x02B5 is the one command with an 8-byte payload: gain, then the

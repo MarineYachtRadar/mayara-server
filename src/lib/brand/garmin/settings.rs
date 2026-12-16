@@ -60,7 +60,9 @@ pub(crate) fn new(
 
     // MotionScope / Doppler — Fantom-class radars only.
     if capabilities.has_motionscope() {
-        new_list(ControlId::Doppler, &["Off", "On"]).build(&mut controls);
+        new_list(ControlId::Doppler, &["Off", "On"])
+            .set_valid_values(vec![0, 1])
+            .build(&mut controls);
         // Mayara's tracker acquires the Doppler echoes itself, so this needs
         // no command on the radar.
         new_list(ControlId::DopplerAutoTrack, &["Off", "On"]).build(&mut controls);
@@ -215,7 +217,10 @@ pub(crate) fn controls_for_every_model(args: &Cli) -> Vec<SharedControls> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::radar::RadarError;
+    use crate::radar::settings::{ControlError, ControlValue};
     use clap::Parser;
+    use serde_json::json;
     use std::time::Duration;
 
     /// The receiver sends a Standby for a transmit that was ours while
@@ -272,6 +277,19 @@ mod tests {
             assert_eq!(descriptions.len(), 2);
             assert_eq!(descriptions[&0], "Off");
             assert_eq!(descriptions[&1], "On");
+
+            let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(1);
+            for unoffered in [-1, 2, 3] {
+                let request = ControlValue::new(ControlId::Doppler, json!(unoffered));
+                let answer = controls.process_client_request(request, reply_tx.clone());
+                assert!(
+                    matches!(
+                        answer,
+                        Err(RadarError::ControlError(ControlError::Invalid(..)))
+                    ),
+                    "{unoffered}: {answer:?}"
+                );
+            }
         }
     }
 }

@@ -151,6 +151,18 @@ async fn replay_garmin_fantom_pro_dual_range() {
                     }
                 }
 
+                // The radar reports MotionScope on, separately for each range.
+                for key in &keys {
+                    let motionscope = radars
+                        .get_by_key(key)
+                        .expect("radar info")
+                        .controls
+                        .get(&ControlId::Doppler)
+                        .and_then(|c| c.value())
+                        .and_then(|v| v.as_f64());
+                    assert_eq!(motionscope, Some(1.), "{key}: MotionScope");
+                }
+
                 // Both ranges share one report stream. Once the watchdog's
                 // silence timeout has passed, a range the stream does not
                 // keep alive is set to Off on every watchdog tick, so watch
