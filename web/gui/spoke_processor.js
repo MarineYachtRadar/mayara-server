@@ -1,11 +1,27 @@
 export { SpokeProcessorFactory, SpokeProcessingMode };
 
-// Largest fraction of a revolution the Fill processor treats as a real
-// sweep gap to interpolate across. A larger jump is a duplicate angle, a
-// backward step, or a discontinuity (mode switch, heading-source change),
-// not a gap — filling it would repaint most of the PPI with one spoke.
+// Largest fraction of a revolution treated as a real sweep gap to fill. A
+// larger jump is a duplicate angle, a backward step, or a discontinuity (mode
+// switch, heading-source change), not a gap — filling it would repaint most of
+// the PPI with one spoke.
 // Mirrors NORTH_UP_MAX_FILL_FRACTION in ppi.js.
 const MAX_GAP_FRACTION = 1 / 32;
+
+/**
+ * Angles from the last spoke to this one, or 0 when that is not a sweep gap.
+ * Both angles are in the (display) space the rows are written in.
+ */
+function sweepGap(lastAngle, currentAngle, spokesPerRevolution) {
+  // Forward distance around the circle. Anything beyond the clamp is
+  // not a sweep gap: a duplicate angle (DRS4D sends each angle twice),
+  // a backward step (north-up display angle moves against the sweep
+  // while the boat yaws), or a discontinuity (mode switch, heading
+  // source change). Filling those would repaint up to the whole PPI
+  // with one spoke's data, so report "no gap" instead.
+  const gap =
+    (currentAngle - lastAngle + spokesPerRevolution) % spokesPerRevolution;
+  return gap < spokesPerRevolution * MAX_GAP_FRACTION ? gap : 0;
+}
 
 /**
  * Spoke processing modes - use these constants instead of string literals.
@@ -165,7 +181,7 @@ class FillSpokeProcessor extends SpokeProcessor {
     // the same (display) space the rows are written in, or the gap math
     // would fill the wrong rows in north-up mode.
     if (this.sparseSpokes && this.lastProcessedAngle >= 0) {
-      const gap = this.#calculateGap(
+      const gap = sweepGap(
         this.lastProcessedAngle,
         angle,
         spokesPerRevolution
@@ -203,21 +219,6 @@ class FillSpokeProcessor extends SpokeProcessor {
     }
   }
 
-  #calculateGap(lastAngle, currentAngle, spokesPerRevolution) {
-    // Forward distance around the circle. Anything beyond the clamp is
-    // not a sweep gap: a duplicate angle (DRS4D sends each angle twice),
-    // a backward step (north-up display angle moves against the sweep
-    // while the boat yaws), or a discontinuity (mode switch, heading
-    // source change). Filling those would repaint up to the whole PPI
-    // with one spoke's data, so report "no gap" instead.
-    const gap =
-      (currentAngle - lastAngle + spokesPerRevolution) % spokesPerRevolution;
-    if (gap >= spokesPerRevolution * MAX_GAP_FRACTION) {
-      return 0;
-    }
-    return gap;
-  }
-
   #fillGap(buffer, spoke, lastAngle, gap, spokesPerRevolution, maxSpokeLength) {
     const spokeLen = spoke.data.length;
 
@@ -242,18 +243,27 @@ class FillSpokeProcessor extends SpokeProcessor {
 
 /**
  * Reduce processor - reduces spoke count by counting actual spokes and resizing buffer
- * Counts actual spokes during first 2 revolutions, then resizes buffer and scales angles
+ * Counts actual spokes during first 2 revolutions, drawing as Fill meanwhile,
+ * then resizes buffer and scales angles
  *
  * Furuno radars report 8192 spokes but send fewer (e.g., 2048). The angles still range
  * from 0 to ~8191 (spread across the full range), so we need to:
  * 1. Count how many spokes are actually sent per revolution
  * 2. Resize buffer to that count
  * 3. Scale incoming angles to fit the reduced buffer
+ * 4. Fill the rows between two spokes: the angles step unevenly, so even with
+ *    a row per spoke some rows are passed over each revolution
+ *
+ * On a radar that sends every spoke there is nothing to reduce or fill.
  */
 class ReduceSpokeProcessor extends SpokeProcessor {
-  constructor(spokesPerRevolution, legend) {
+  constructor(spokesPerRevolution, legend, sparseSpokes) {
     super(spokesPerRevolution, legend);
-    this.calibrated = false;
+    this.sparseSpokes = sparseSpokes;
+    this.fill = new FillSpokeProcessor(spokesPerRevolution, legend, true);
+    this.lastSpoke = null;
+    this.lastWriteAngle = -1;
+    this.calibrated = !sparseSpokes;
     this.calibrationRevolutions = 0;
     this.calibrationLastAngle = -1;
     this.revolutionCounts = [];
@@ -269,18 +279,13 @@ class ReduceSpokeProcessor extends SpokeProcessor {
     // it doesn't change with range changes. Only reset tracking state.
     this.calibrationLastAngle = -1;
     this.currentRevolutionCount = 0;
+    this.resetWriteTracking();
   }
 
-  /**
-   * Full reset including calibration - use when switching processors
-   */
-  fullReset() {
-    super.reset();
-    this.calibrated = false;
-    this.calibrationRevolutions = 0;
-    this.calibrationLastAngle = -1;
-    this.revolutionCounts = [];
-    this.currentRevolutionCount = 0;
+  resetWriteTracking() {
+    this.lastSpoke = null;
+    this.lastWriteAngle = -1;
+    this.fill.resetWriteTracking();
   }
 
   needsRotationWait() {
@@ -302,38 +307,72 @@ class ReduceSpokeProcessor extends SpokeProcessor {
     // and a miscalibration is sticky across range changes.
     if (!this.calibrated) {
       this.#updateCalibration(spoke.angle, spokesPerRevolution);
-      // During calibration, don't draw (wait for buffer resize)
+    }
+    // The buffer keeps a row per reported angle until the PPI has resized it.
+    if (
+      !this.calibrated ||
+      spokesPerRevolution !== this.actualSpokesPerRevolution
+    ) {
+      this.fill.processSpoke(
+        buffer,
+        spoke,
+        spokesPerRevolution,
+        maxSpokeLength,
+        writeAngle
+      );
       return;
     }
 
-    // After calibration, scale angle from reported range to actual buffer size
-    // e.g., if reported=8192, actual=2048, angle 4096 -> 1024.
     // writeAngle is in the same reported units, so it scales identically.
-    const scaledAngle = Math.floor(
-      ((writeAngle ?? spoke.angle) * this.actualSpokesPerRevolution) /
+    const angle = writeAngle ?? spoke.angle;
+    const row = this.#rowOf(angle);
+    let first = row;
+    if (this.lastWriteAngle >= 0) {
+      const lastRow = this.#rowOf(this.lastWriteAngle);
+      // North-up repeats a spoke over the angles a turning boat skips, and
+      // several of those share a row.
+      if (spoke === this.lastSpoke && row === lastRow) {
+        this.lastWriteAngle = angle;
+        return;
+      }
+      const gap = sweepGap(
+        this.lastWriteAngle,
+        angle,
         this.reportedSpokesPerRevolution
+      );
+      if (this.sparseSpokes && gap > 0 && row !== lastRow) {
+        first = (lastRow + 1) % spokesPerRevolution;
+      }
+    }
+    this.lastSpoke = spoke;
+    this.lastWriteAngle = angle;
+
+    const count =
+      ((row - first + spokesPerRevolution) % spokesPerRevolution) + 1;
+    const rows = Array.from(
+      { length: count },
+      (_, i) => (first + i) % spokesPerRevolution
     );
-
-    if (scaledAngle >= this.actualSpokesPerRevolution) {
-      return;
+    for (const r of rows) {
+      const offset = r * maxSpokeLength;
+      buffer.set(spoke.data, offset);
+      buffer.fill(0, offset + spoke.data.length, offset + maxSpokeLength);
     }
+    this.processRows(buffer, spoke, rows, spokesPerRevolution, maxSpokeLength);
+  }
 
-    const offset = scaledAngle * maxSpokeLength;
-    const spokeLen = spoke.data.length;
+  /**
+   * Work on the rows a spoke was just written to. Every other row holds the
+   * spoke received there last.
+   */
+  processRows(buffer, spoke, rows, spokesPerRevolution, maxSpokeLength) {}
 
-    // Bounds check against buffer
-    if (offset + spokeLen > buffer.length) {
-      return;
-    }
-
-    for (let i = 0; i < spokeLen; i++) {
-      buffer[offset + i] = spoke.data[i];
-    }
-
-    if (spokeLen < maxSpokeLength) {
-      const endOffset = Math.min(offset + maxSpokeLength, buffer.length);
-      buffer.fill(0, offset + spokeLen, endOffset);
-    }
+  // From the reported range to the actual buffer size, e.g., if
+  // reported=8192, actual=2048, angle 4096 -> 1024.
+  #rowOf(angle) {
+    return Math.floor(
+      (angle * this.actualSpokesPerRevolution) / this.reportedSpokesPerRevolution
+    );
   }
 
   #updateCalibration(angle, spokesPerRevolution) {
@@ -395,33 +434,15 @@ class ReduceSpokeProcessor extends SpokeProcessor {
 }
 
 /**
- * Smoothing processor - uses neighbor enhancement and filtering
- * Waits for several rotations before applying aggressive filtering
+ * Smoothing processor - strengthens an echo its neighbours share, and weakens
+ * or drops one that stands alone. The neighbours must be spokes the radar
+ * really sent, hence on top of the reduced rows.
  */
-class SmoothingSpokeProcessor extends SpokeProcessor {
-  constructor(spokesPerRevolution, legend) {
-    super(spokesPerRevolution, legend);
-    this.fillRotations = 4; // Number of rotations to use neighbor enhancement
-  }
-
-  needsRotationWait() {
-    // Smoothing needs to wait for a full rotation to flush stale buffered spokes
-    return true;
-  }
-
-  processSpoke(buffer, spoke, spokesPerRevolution, maxSpokeLength, writeAngle) {
-    // Center row and all neighbor rows must come from the same (display)
-    // angle, or the smoothing would deposit energy `heading` rows away
-    // from the spoke in north-up mode.
-    const angle = writeAngle ?? spoke.angle;
-    const offset = angle * maxSpokeLength;
-    const spokeLen = spoke.data.length;
-
-    // Bounds check
-    if (offset + spokeLen > buffer.length) {
-      console.error(
-        `Buffer overflow: offset=${offset}, data.len=${spokeLen}, buf.len=${buffer.length}`
-      );
+class SmoothingSpokeProcessor extends ReduceSpokeProcessor {
+  processRows(buffer, spoke, rows, spokesPerRevolution, maxSpokeLength) {
+    // Until a whole revolution has passed since a clear, some neighbours are
+    // missing to judge an echo by, so it is drawn as it arrives.
+    if (this.rotationCount < 2) {
       return;
     }
 
@@ -431,101 +452,21 @@ class SmoothingSpokeProcessor extends SpokeProcessor {
     const specialStart = this.legend.specialStart;
     const maxNormal = specialStart - 1;
 
-    // Only use neighbor enhancement during first few rotations to fill display quickly
-    if (this.rotationCount < this.fillRotations) {
-      this.#neighborEnhancement(
-        buffer,
-        spoke,
-        angle,
-        spokesPerRevolution,
-        maxSpokeLength,
-        offset,
-        spokeLen,
-        strongReturn,
-        mediumReturn,
-        specialStart
-      );
-    } else {
+    for (const row of rows) {
       this.#smartFiltering(
         buffer,
         spoke,
-        angle,
+        row,
         spokesPerRevolution,
         maxSpokeLength,
-        offset,
-        spokeLen,
+        row * maxSpokeLength,
+        spoke.data.length,
         strongReturn,
         mediumReturn,
         lowReturn,
         specialStart,
         maxNormal
       );
-    }
-
-    // Clear remainder of spoke if data is shorter than max
-    if (spokeLen < maxSpokeLength) {
-      buffer.fill(0, offset + spokeLen, offset + maxSpokeLength);
-    }
-  }
-
-  #neighborEnhancement(
-    buffer,
-    spoke,
-    angle,
-    spokesPerRevolution,
-    maxSpokeLength,
-    offset,
-    spokeLen,
-    strongReturn,
-    mediumReturn,
-    specialStart
-  ) {
-    for (let i = 0; i < spokeLen; i++) {
-      const val = spoke.data[i];
-      // Write current spoke at full value
-      buffer[offset + i] = val;
-
-      if (val >= specialStart) {
-        // Leave things like history, doppler etc as they are
-        continue;
-      }
-
-      if (val > 1) {
-        // Strong signals (>60): spread wide (±6 spokes) with higher intensity
-        // Medium signals (25-60): spread medium (±4 spokes)
-        // Weak signals (<25): spread narrow (±2 spokes) with lower intensity
-        let spreadWidth, blendFactors;
-
-        if (val > strongReturn) {
-          // Strong signal - spread wide and strong
-          spreadWidth = 6;
-          blendFactors = [0.95, 0.88, 0.78, 0.65, 0.5, 0.35];
-        } else if (val > mediumReturn) {
-          // Medium signal - normal spread
-          spreadWidth = 4;
-          blendFactors = [0.85, 0.65, 0.45, 0.25];
-        } else {
-          // Weak signal - narrow spread, lower intensity
-          spreadWidth = 2;
-          blendFactors = [0.6, 0.3];
-        }
-
-        // Spread to neighboring spokes (both directions)
-        for (let d = 1; d <= spreadWidth; d++) {
-          const prev = (angle + spokesPerRevolution - d) % spokesPerRevolution;
-          const next = (angle + d) % spokesPerRevolution;
-          const prevOffset = prev * maxSpokeLength;
-          const nextOffset = next * maxSpokeLength;
-          const blendVal = Math.floor(val * blendFactors[d - 1]);
-
-          if (buffer[prevOffset + i] < blendVal) {
-            buffer[prevOffset + i] = blendVal;
-          }
-          if (buffer[nextOffset + i] < blendVal) {
-            buffer[nextOffset + i] = blendVal;
-          }
-        }
-      }
     }
   }
 
@@ -690,9 +631,9 @@ class SpokeProcessorFactory {
       case SpokeProcessingMode.FILL:
         return new FillSpokeProcessor(spokesPerRevolution, legend, sparseSpokes);
       case SpokeProcessingMode.REDUCE:
-        return new ReduceSpokeProcessor(spokesPerRevolution, legend);
+        return new ReduceSpokeProcessor(spokesPerRevolution, legend, sparseSpokes);
       case SpokeProcessingMode.SMOOTH:
-        return new SmoothingSpokeProcessor(spokesPerRevolution, legend);
+        return new SmoothingSpokeProcessor(spokesPerRevolution, legend, sparseSpokes);
       default:
         console.warn(`Unknown spoke processor mode: ${mode}, using clean`);
         return new CleanSpokeProcessor(spokesPerRevolution, legend);
