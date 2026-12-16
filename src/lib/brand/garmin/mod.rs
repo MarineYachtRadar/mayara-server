@@ -782,7 +782,8 @@ mod tests {
     use super::*;
     use clap::Parser;
 
-    const RADAR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(172, 16, 2, 0), REPORT_PORT);
+    pub(super) const RADAR: SocketAddrV4 =
+        SocketAddrV4::new(Ipv4Addr::new(172, 16, 2, 0), REPORT_PORT);
 
     /// A locator that registered the radar at [`RADAR`] earlier on.
     fn locator_with_registered_radar(args: &Cli) -> GarminLocator {
@@ -796,7 +797,11 @@ mod tests {
         locator
     }
 
-    fn garmin_radar_at(radars: &SharedRadars, args: &Cli, addr: SocketAddrV4) -> RadarInfo {
+    pub(super) fn garmin_radar_at(
+        radars: &SharedRadars,
+        args: &Cli,
+        addr: SocketAddrV4,
+    ) -> RadarInfo {
         let caps = GarminCapabilities::for_legacy_hd();
         RadarInfo::new(
             radars,
