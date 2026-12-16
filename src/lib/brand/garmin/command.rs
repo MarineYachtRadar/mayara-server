@@ -9,7 +9,7 @@ use super::GarminRadarType;
 use super::protocol::*;
 use crate::brand::CommandSender;
 use crate::radar::settings::{ControlId, ControlValue, SharedControls};
-use crate::radar::{DopplerMode, Power, RadarError};
+use crate::radar::{Power, RadarError};
 use crate::util::encode;
 
 /// Garmin command sender. In dual-range mode each range gets its own
@@ -282,22 +282,14 @@ impl Command {
         self.send_10(MSG_SENTRY_TRANSMIT_TIME, seconds).await
     }
 
-    /// Set MotionScope / Doppler scan mode on the radar.
-    /// Maps the internal DopplerMode enum to Garmin's wire values
-    /// (which are swapped relative to Navico's numbering).
-    async fn set_doppler_mode(&mut self, mode: DopplerMode) -> io::Result<()> {
-        // Garmin wire: 0=off, 1=approaching, 2=both
-        let value: u8 = match mode {
-            DopplerMode::None => 0,
-            DopplerMode::Approaching => 1,
-            DopplerMode::Both => 2,
-        };
+    /// Switch MotionScope (Doppler) on or off.
+    async fn set_motionscope(&mut self, on: bool) -> io::Result<()> {
         let msg = if self.range_b {
             MSG_RANGE_B_DOPPLER_MODE
         } else {
             MSG_RANGE_A_DOPPLER_MODE
         };
-        self.send_9(msg, value).await
+        self.send_9(msg, on as u8).await
     }
 
     /// Set the radar's device alias via CDM message 0x0393. This is
@@ -496,14 +488,7 @@ impl CommandSender for Command {
                 let seconds = (value as u16).max(1);
                 self.set_sentry_transmit_time(seconds).await
             }
-            (ControlId::Doppler, GarminRadarType::XHD) => {
-                let mode = match value {
-                    1 => DopplerMode::Both,
-                    2 => DopplerMode::Approaching,
-                    _ => DopplerMode::None,
-                };
-                self.set_doppler_mode(mode).await
-            }
+            (ControlId::Doppler, GarminRadarType::XHD) => self.set_motionscope(value != 0).await,
             (ControlId::ParkPosition, GarminRadarType::XHD) => {
                 let radians = cv.as_f64().unwrap_or(0.0);
                 let value = (radians.to_degrees() as i32) * DEGREE_SCALE;
@@ -649,6 +634,29 @@ fn build_packet_12(packet_type: u32, value: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn motionscope_is_switched_on_the_range_it_is_asked_for() {
+        let radar = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let std::net::SocketAddr::V4(addr) = radar.local_addr().unwrap() else {
+            unreachable!("bound to IPv4");
+        };
+        let range_a = Command::new(GarminRadarType::XHD, addr);
+        let range_b = Command::new_range_b(GarminRadarType::XHD, addr);
+
+        for (mut command, message) in [
+            (range_a, MSG_RANGE_A_DOPPLER_MODE),
+            (range_b, MSG_RANGE_B_DOPPLER_MODE),
+        ] {
+            for on in [false, true] {
+                command.set_motionscope(on).await.unwrap();
+
+                let mut sent = [0u8; 16];
+                let len = radar.recv(&mut sent).await.unwrap();
+                assert_eq!(sent[..len], build_packet_9(message, on as u8));
+            }
+        }
+    }
 
     #[test]
     fn hd_sea_frame_layout() {
