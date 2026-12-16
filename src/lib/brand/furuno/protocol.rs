@@ -85,6 +85,14 @@ pub(crate) const DATA_BROADCAST_ADDRESS: SocketAddrV4 =
 pub(crate) const HEADING_ADDRESS: SocketAddrV4 =
     SocketAddrV4::new(Ipv4Addr::new(172, 31, 255, 255), BASE_PORT + 36);
 
+/// Broadcast address a NavNet display relays its sensors' NMEA sentences to
+/// (`BASE_PORT + 21`).
+pub(crate) const NMEA_ADDRESS: SocketAddrV4 =
+    SocketAddrV4::new(Ipv4Addr::new(172, 31, 255, 255), BASE_PORT + 21);
+
+/// Length of the header before the sentences sent to [`NMEA_ADDRESS`].
+pub(crate) const SENSOR_HEADER_LENGTH: usize = 8;
+
 /// Multicast address for spoke echo data (used by wired DRS/NXT/FAR models).
 pub(crate) const SPOKE_DATA_MULTICAST_ADDRESS: SocketAddrV4 =
     SocketAddrV4::new(Ipv4Addr::new(239, 255, 0, 2), DATA_PORT);
