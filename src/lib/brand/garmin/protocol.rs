@@ -234,16 +234,20 @@ pub(crate) const MSG_HD_SPOKE: u32 = 0x02a3;
 /// `0x02A4` — HD AFC status update.
 pub(crate) const MSG_HD_AFC_STATUS: u32 = 0x02a4;
 
-/// `0x02A5` — HD radar state (state code, warmup countdown, range, gain,
-/// sea/rain clutter, bearing, crosstalk, scan speed). Sent periodically.
+/// `0x02A5` — HD radar state (state code, warmup countdown). Sent every five
+/// seconds and on a change.
 pub(crate) const MSG_HD_STATE: u32 = 0x02a5;
 
 /// `0x02A6` — HD scanner identification / version packet.
 pub(crate) const MSG_HD_SCANNER_ID: u32 = 0x02a6;
 
-/// `0x02A7` — HD composite settings report (~88 bytes). Triggered by
-/// sending `MSG_HD_REQUEST_SETTINGS` (`0x02EE`).
+/// `0x02A7` — HD composite settings report (range, gain, sea/rain clutter,
+/// bearing, crosstalk, scan speed). Sent when a setting changes and in answer
+/// to `CMD_HD_REQUEST_SETTINGS` (`0x02EE`).
 pub(crate) const MSG_HD_SETTINGS: u32 = 0x02a7;
+
+/// The status word of a `MSG_HD_SETTINGS` report that carries settings.
+pub(crate) const HD_SETTINGS_VALID: u16 = 2;
 
 /// `0x02AA` — HD cumulative transmit time (seconds).
 pub(crate) const MSG_HD_TRANSMIT_TIME: u32 = 0x02aa;

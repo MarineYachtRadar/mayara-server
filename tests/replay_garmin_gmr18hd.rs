@@ -3,13 +3,16 @@
 //! Integration test: replay the Garmin GMR 18 HD pcap fixture.
 //!
 //! The original HD sends a V1 CDM heartbeat, which carries no unique id.
-//! Verifies that it still registers, as an HD, and that its spokes decode.
+//! Verifies that it still registers, as an HD, that its spokes decode, and
+//! that its power and settings follow what the radar reports.
 
 mod common;
 
+use mayara::radar::{Power, SharedRadars};
 use mayara::{Cli, replay};
 use std::path::Path;
 use std::time::Duration;
+use tokio::sync::broadcast::error::RecvError;
 use tokio_graceful_shutdown::{SubsystemBuilder, SubsystemHandle, Toplevel};
 
 fn test_args() -> Cli {
@@ -52,6 +55,39 @@ fn test_args() -> Cli {
         no_mdns: true,
         pcap_max_time: None,
     }
+}
+
+/// Wait until each of `wanted` has been sent to clients as a control's value.
+/// The capture loops, so a value only held for a moment comes round again.
+async fn wait_for_control_values(radars: &SharedRadars, wanted: &[(&str, &str, f64)]) {
+    let mut deltas = radars.new_sk_client_subscription();
+    let mut missing = wanted.to_vec();
+    let search = async {
+        while !missing.is_empty() {
+            let delta = match deltas.recv().await {
+                Ok(delta) => serde_json::to_value(delta).expect("delta as JSON"),
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => break,
+            };
+            for value in delta["updates"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|update| update["values"].as_array().into_iter().flatten())
+            {
+                missing.retain(|(control, field, expected)| {
+                    let path = format!("radars.gar0200.controls.{control}");
+                    let sent = &value["value"][field];
+                    let sent = sent.as_f64().or(sent.as_bool().map(f64::from));
+                    value["path"] != path.as_str() || sent != Some(*expected)
+                });
+            }
+        }
+    };
+    let timed_out = tokio::time::timeout(Duration::from_secs(10), search)
+        .await
+        .is_err();
+    assert!(!timed_out, "never sent to clients: {missing:?}");
 }
 
 #[tokio::test]
@@ -102,6 +138,23 @@ async fn replay_garmin_gmr18hd() {
                         )
                         .await;
                         common::assert_spokes(&info, &spokes);
+
+                        // The plotter starts and stops the radar, and steps
+                        // through the ranges while in standby. Only the
+                        // settings report carries 8 NM and auto gain; the
+                        // spokes are at 24 and 4 NM.
+                        wait_for_control_values(
+                            &radars,
+                            &[
+                                ("power", "value", f64::from(Power::Standby as i32)),
+                                ("power", "value", f64::from(Power::Transmit as i32)),
+                                ("range", "value", 8. * 1852.),
+                                ("range", "value", 4. * 1852.),
+                                ("gain", "value", 65.),
+                                ("gain", "auto", 1.),
+                            ],
+                        )
+                        .await;
                         break;
                     }
                     if tokio::time::Instant::now() > deadline {

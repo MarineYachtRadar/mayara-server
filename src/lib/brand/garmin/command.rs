@@ -109,6 +109,13 @@ impl Command {
         self.send_9(MSG_TRANSMIT_MODE, if on { 1 } else { 0 }).await
     }
 
+    /// Ask an HD radar for its settings report.
+    pub(crate) async fn request_settings_hd(&mut self) -> io::Result<()> {
+        let buf = build_request(CMD_HD_REQUEST_SETTINGS);
+        self.ensure_socket().await?.send(&buf).await?;
+        Ok(())
+    }
+
     async fn set_range_hd(&mut self, meters: u32) -> io::Result<()> {
         // HD wire encodes meters - 1.
         self.send_12(CMD_HD_SET_RANGE_A, meters.saturating_sub(1))
@@ -613,6 +620,14 @@ struct CommandTargetExpansionHd {
     on: u8,
 }
 
+/// Build a command frame without a payload: `[u32 LE packet_type][u32 LE len=0]`.
+fn build_request(packet_type: u32) -> Vec<u8> {
+    encode(&GmnHeader {
+        packet_type,
+        payload_len: 0,
+    })
+}
+
 /// Build a 9-byte command frame: `[u32 LE packet_type][u32 LE len=1][u8 value]`.
 fn build_packet_9(packet_type: u32, value: u8) -> Vec<u8> {
     encode(&CommandU8 {
@@ -696,6 +711,14 @@ mod tests {
                 0x32, // gain = 50
                 0x01, // on
             ]
+        );
+    }
+
+    #[test]
+    fn build_request_layout() {
+        assert_eq!(
+            build_request(CMD_HD_REQUEST_SETTINGS),
+            [0xee, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
         );
     }
 
