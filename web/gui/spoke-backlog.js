@@ -9,6 +9,7 @@
 export {
   SpokeBacklog,
   ClockReader,
+  dropLateSpokes,
   serverClockOffset,
   MAX_LATENESS_MS,
   RESYNC_AFTER_MS,
@@ -176,4 +177,21 @@ class ClockReader {
       });
     return this.#reading;
   }
+}
+
+/**
+ * Whether to drop a message of spokes stamped `spokeTime`, asking for the
+ * server's clock again when spokes have looked wrong for long, whether they
+ * are dropped (late) or drawn (early).
+ *
+ * @param {SpokeBacklog} backlog
+ * @param {ClockReader} serverClock
+ * @param {number|undefined} spokeTime
+ * @param {number} now
+ * @returns {boolean} true to drop the message
+ */
+function dropLateSpokes(backlog, serverClock, spokeTime, now) {
+  const late = backlog.isLate(spokeTime, now);
+  if (backlog.wantsResync(now)) serverClock.read(true);
+  return late;
 }

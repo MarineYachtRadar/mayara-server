@@ -40,7 +40,7 @@ import { WebGPURenderer } from "./render_webgpu.js";
 import { WebGLRenderer } from "./render_webgl.js";
 import { PPI } from "./ppi.js";
 import { localView } from "./local-view.js";
-import { SpokeBacklog, ClockReader } from "./spoke-backlog.js";
+import { SpokeBacklog, ClockReader, dropLateSpokes } from "./spoke-backlog.js";
 import { TargetDataBoxes } from "./data-boxes.js";
 import { COURSE_PATHS, routeId, routePoints, coursePlot } from "./route.js";
 import { startTourIfFirstVisit } from "./tour.js";
@@ -2054,9 +2054,7 @@ function radarLoaded(r) {
       let buf = e.data;
       let bytes = new Uint8Array(buf);
       var message = RadarMessage.decode(bytes);
-      const now = Date.now();
-      if (backlog.isLate(message.spokes?.[0]?.time, now)) {
-        if (backlog.wantsResync(now)) serverClock.read(true);
+      if (dropLateSpokes(backlog, serverClock, message.spokes?.[0]?.time, Date.now())) {
         return;
       }
       if (message.spokes && message.spokes.length > 0) {

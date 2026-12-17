@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import {
   SpokeBacklog,
   ClockReader,
+  dropLateSpokes,
   serverClockOffset,
   MAX_LATENESS_MS,
   RESYNC_AFTER_MS,
@@ -223,4 +224,34 @@ test("The browser's own timer schedules the retry of a failed clock reading", as
   } finally {
     mock.timers.reset();
   }
+});
+
+// Records the readings asked of it instead of reading a clock
+function clockSpy() {
+  const reads = [];
+  return { reads, read: (resync) => reads.push(resync) };
+}
+
+for (const [name, sign, dropped] of [["late", -1, true], ["early", 1, false]]) {
+  test(`A while of ${name} spokes asks the viewer for a new clock reading`, () => {
+    const backlog = judge();
+    const clock = clockSpy();
+    const shift = sign * 60000;
+    let now = START;
+    for (; now < START + RESYNC_AFTER_MS; now += 50) {
+      assert.equal(dropLateSpokes(backlog, clock, now + OFFSET + shift, now), dropped);
+    }
+    assert.deepEqual(clock.reads, [], "not yet");
+    dropLateSpokes(backlog, clock, now + OFFSET + shift, now);
+    assert.deepEqual(clock.reads, [true]);
+  });
+}
+
+test("Spokes on time ask for no clock reading", () => {
+  const backlog = judge();
+  const clock = clockSpy();
+  for (let now = START; now < START + 2 * RESYNC_AFTER_MS; now += 50) {
+    assert.equal(dropLateSpokes(backlog, clock, now + OFFSET - 100, now), false);
+  }
+  assert.deepEqual(clock.reads, []);
 });
