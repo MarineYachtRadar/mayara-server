@@ -116,6 +116,13 @@ class SpokeBacklog {
       return false;
     }
     this.#wrongSince ??= now;
+    // A backlog drains within a second or two; late for this long, it is the
+    // clocks that moved. Draw again at once rather than wait for the status,
+    // which may be slow or fail, while the clocks are compared anew.
+    if (now - this.#wrongSince >= RESYNC_AFTER_MS) {
+      this.#allowance += lateness;
+      return false;
+    }
     return true;
   }
 

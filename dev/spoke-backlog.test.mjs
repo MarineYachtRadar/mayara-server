@@ -247,6 +247,21 @@ for (const [name, sign, dropped] of [["late", -1, true], ["early", 1, false]]) {
   });
 }
 
+test("After a while of late spokes they are drawn without waiting for the clock reading", () => {
+  const backlog = judge();
+  const clock = clockSpy();
+  // The server's clock was set back a minute, and the status never answers
+  const shift = -60000;
+  let now = START;
+  for (; now < START + RESYNC_AFTER_MS; now += 50) {
+    assert.equal(dropLateSpokes(backlog, clock, now + OFFSET + shift, now), true);
+  }
+  for (const end = now + 2000; now < end; now += 50) {
+    assert.equal(dropLateSpokes(backlog, clock, now + OFFSET + shift, now), false);
+  }
+  assert.deepEqual(clock.reads, [true], "the clocks are still compared, once");
+});
+
 test("Spokes on time ask for no clock reading", () => {
   const backlog = judge();
   const clock = clockSpy();
