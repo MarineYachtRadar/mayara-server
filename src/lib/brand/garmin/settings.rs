@@ -15,6 +15,10 @@ use crate::{
     stream::SignalKDelta,
 };
 
+/// Garmin reports and takes bearing alignment and park position in whole
+/// degrees.
+const WHOLE_DEGREES: f64 = 1.;
+
 /// Build the control set for a Garmin radar.
 ///
 /// Controls are gated by `capabilities`: only the features the radar
@@ -98,14 +102,16 @@ pub(crate) fn new(
             .build(&mut controls);
 
         if capabilities.has(super::capabilities::cap::FRONT_OF_BOAT) {
-            new_numeric(ControlId::BearingAlignment, -PI, PI)
-                .wire_scale_factor(180. / PI, false)
+            new_numeric(ControlId::BearingAlignment, -180., 180.)
+                .wire_scale_step(WHOLE_DEGREES)
+                .wire_units(Units::Degrees)
                 .build(&mut controls);
         }
 
         if capabilities.has(super::capabilities::cap::PARK_POSITION) {
-            new_numeric(ControlId::ParkPosition, -PI, PI)
-                .wire_scale_factor(180. / PI, false)
+            new_numeric(ControlId::ParkPosition, -180., 180.)
+                .wire_scale_step(WHOLE_DEGREES)
+                .wire_units(Units::Degrees)
                 .build(&mut controls);
         }
 
@@ -231,6 +237,64 @@ mod tests {
             let tx = tokio::sync::broadcast::Sender::new(1);
             let controls = new("gar1234".to_string(), tx, &args, radar_type, &caps, false);
             assert_eq!(controls.auto_standby(), Some(Duration::from_secs(60)));
+        }
+    }
+
+    /// Bearing alignment and park position are angles: radians in the API,
+    /// so a client shows them in degrees, and whole degrees to the radar.
+    #[test]
+    fn angles_are_radians_to_clients_and_degrees_to_the_radar() {
+        use crate::radar::settings::ControlValue;
+
+        let args = Cli::parse_from(["mayara-server"]);
+        let caps = GarminCapabilities::parse(&[0xff; 48]).expect("a full 0x09B1 body");
+        let tx = tokio::sync::broadcast::Sender::new(1);
+        let controls = new(
+            "gar1234".to_string(),
+            tx,
+            &args,
+            GarminRadarType::XHD,
+            &caps,
+            false,
+        );
+
+        for id in [ControlId::BearingAlignment, ControlId::ParkPosition] {
+            let item = controls.get(&id).expect("offered").item().clone();
+            assert_eq!(item.units, Some(Units::Radians), "{id}");
+            assert_eq!(
+                (item.min_value, item.max_value),
+                (Some(-PI), Some(PI)),
+                "{id}"
+            );
+
+            // What the radar reports, in degrees
+            controls.set(&id, -15., None).unwrap();
+            let shown = controls
+                .get(&id)
+                .unwrap()
+                .value()
+                .and_then(|v| v.as_f64())
+                .unwrap();
+            assert!(
+                (shown - (-15f64).to_radians()).abs() < 1e-9,
+                "{id} shows {shown}"
+            );
+
+            // What a client asks for, in radians
+            let mut sent = controls.control_update_subscribe();
+            let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(8);
+            let cv = ControlValue::new(id, 20f64.to_radians().into());
+            controls.process_client_request(cv, reply_tx).unwrap();
+            let degrees = sent
+                .try_recv()
+                .unwrap()
+                .control_value
+                .value
+                .and_then(|v| v.as_f64());
+            assert!(
+                (degrees.unwrap() - 20.).abs() < 1e-9,
+                "{id} sends {degrees:?}"
+            );
         }
     }
 

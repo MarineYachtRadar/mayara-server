@@ -160,19 +160,19 @@ impl Command {
         }
     }
 
-    async fn set_bearing_alignment_hd(&mut self, radians: f64) -> io::Result<()> {
+    async fn set_bearing_alignment_hd(&mut self, degrees: f64) -> io::Result<()> {
         // HD: signed 16-bit degrees on the wire.
-        let degrees = radians.to_degrees() as i16;
+        let degrees = degrees.round() as i16;
         self.send_10(CMD_HD_SET_BEARING_ALIGNMENT, degrees as u16)
             .await
     }
 
-    async fn set_bearing_alignment(&mut self, radians: f64) -> io::Result<()> {
+    async fn set_bearing_alignment(&mut self, degrees: f64) -> io::Result<()> {
         // Bearing alignment is a signed int32 in degrees × 32. Pass it
         // through send_12_signed so that negative offsets (e.g. a port-side
         // antenna) are not silently mangled by an i32→u32 cast on a value
         // computed from a chained multiplication.
-        let value = (radians.to_degrees() as i32) * DEGREE_SCALE;
+        let value = (degrees.round() as i32) * DEGREE_SCALE;
         self.send_12_signed(MSG_BEARING_ALIGNMENT, value).await
     }
 
@@ -416,13 +416,13 @@ impl CommandSender for Command {
                 let auto_high = auto_value > 0.5;
                 self.set_gain(auto, auto_high, value as u32).await
             }
+            // The angles arrive in degrees, the control's wire units
             (ControlId::BearingAlignment, GarminRadarType::HD) => {
-                let radians = cv.as_f64().unwrap_or(0.0);
-                self.set_bearing_alignment_hd(radians).await
+                self.set_bearing_alignment_hd(cv.as_f64().unwrap_or(0.0))
+                    .await
             }
             (ControlId::BearingAlignment, GarminRadarType::XHD) => {
-                let radians = cv.as_f64().unwrap_or(0.0);
-                self.set_bearing_alignment(radians).await
+                self.set_bearing_alignment(cv.as_f64().unwrap_or(0.0)).await
             }
             (ControlId::InterferenceRejection, GarminRadarType::HD) => {
                 self.set_interference_hd(value as u8).await
@@ -505,8 +505,8 @@ impl CommandSender for Command {
                 self.set_doppler_mode(mode).await
             }
             (ControlId::ParkPosition, GarminRadarType::XHD) => {
-                let radians = cv.as_f64().unwrap_or(0.0);
-                let value = (radians.to_degrees() as i32) * DEGREE_SCALE;
+                let degrees = cv.as_f64().unwrap_or(0.0);
+                let value = (degrees.round() as i32) * DEGREE_SCALE;
                 self.send_12_signed(MSG_PARK_POSITION, value).await
             }
             (ControlId::Tune, GarminRadarType::XHD) => {
