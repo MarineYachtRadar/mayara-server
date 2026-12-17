@@ -1164,8 +1164,11 @@ impl SharedControls {
                 // most likely a value meant for another control, so refuse it
                 // rather than truncate or round it to a setting nobody chose:
                 // 1.5 would switch an Off/On control on.
+                // A list's options are numbered whatever units come with
+                // the request; a number in explicit units is converted, and
+                // may then rightly be a fraction.
                 if c.takes_whole_numbers_only()
-                    && cv_orig.units.is_none()
+                    && (c.item.data_type == ControlDataType::Enum || cv_orig.units.is_none())
                     && let Some(f) = cv_orig
                         .value
                         .as_ref()
@@ -3502,15 +3505,19 @@ impl Control {
     /// to be broadcast to listeners.
     ///
     /// Whether every value of this control is a whole number: the options of
-    /// a list, or a unitless number that steps by one, such as gain. Ranges
-    /// and other numbers with units or a finer step take fractions.
+    /// a list, or a unitless number between whole bounds that steps by one,
+    /// such as gain. Ranges, numbers with units or a finer step, and angles in
+    /// radians such as Garmin's bearing alignment take fractions.
     fn takes_whole_numbers_only(&self) -> bool {
         match self.item.data_type {
             ControlDataType::Enum => true,
             ControlDataType::Number => {
+                let whole = |bound: Option<f64>| bound.is_none_or(|b| b.fract() == 0.);
                 self.item.step_value.unwrap_or(1.0) == 1.0
                     && self.item.units.unwrap_or(Units::None) == Units::None
                     && self.item.valid_values.is_none()
+                    && whole(self.item.min_value)
+                    && whole(self.item.max_value)
             }
             _ => false,
         }
@@ -4952,6 +4959,39 @@ mod test {
             "{result:?}"
         );
         assert!(request(&controls, ControlValue::new(ControlId::Gain, 50.into())).is_ok());
+    }
+
+    /// A list refuses a fraction whatever units the request names.
+    #[test]
+    fn a_fraction_for_a_list_control_is_refused_with_units() {
+        let controls = test_controls();
+        let cv = ControlValue {
+            units: Some(Units::Meters),
+            ..ControlValue::new(ControlId::Power, 1.5.into())
+        };
+        assert!(matches!(
+            request(&controls, cv),
+            Err(RadarError::ControlError(ControlError::Invalid(
+                ControlId::Power,
+                _
+            )))
+        ));
+    }
+
+    /// Garmin keeps its bearing alignment in radians, without units: a
+    /// fraction there is an ordinary angle.
+    #[test]
+    fn a_client_request_with_a_fraction_for_an_angle_in_radians_is_accepted() {
+        use std::f64::consts::PI;
+        let mut controls = test_controls();
+        controls.add(
+            new_numeric(ControlId::BearingAlignment, -PI, PI).wire_scale_factor(180. / PI, false),
+        );
+        let result = request(
+            &controls,
+            ControlValue::new(ControlId::BearingAlignment, 0.5.into()),
+        );
+        assert!(result.is_ok(), "{result:?}");
     }
 
     /// A range still takes a fraction, and is snapped to the nearest one the
