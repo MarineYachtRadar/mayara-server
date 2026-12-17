@@ -1166,7 +1166,11 @@ impl SharedControls {
                 // 1.5 would switch an Off/On control on.
                 if c.takes_whole_numbers_only()
                     && cv_orig.units.is_none()
-                    && let Some(f) = cv_orig.value.as_ref().and_then(|v| v.as_f64())
+                    && let Some(f) = cv_orig
+                        .value
+                        .as_ref()
+                        .and_then(|v| Self::normalize_value(v, &c).ok())
+                        .and_then(|v| v.as_f64())
                     && f.fract() != 0.
                 {
                     return Err(RadarError::ControlError(ControlError::Invalid(
@@ -4898,8 +4902,13 @@ mod test {
         let mut controls = test_controls();
         controls.add(new_list(ControlId::DopplerAutoTrack, &["Off", "On"]));
 
-        for (id, value) in [(ControlId::Power, 1.5), (ControlId::DopplerAutoTrack, 0.5)] {
-            let result = request(&controls, ControlValue::new(id, value.into()));
+        // A number sent as text is read as that number, so it is refused too.
+        for (id, value) in [
+            (ControlId::Power, serde_json::json!(1.5)),
+            (ControlId::Power, serde_json::json!("1.5")),
+            (ControlId::DopplerAutoTrack, serde_json::json!(0.5)),
+        ] {
+            let result = request(&controls, ControlValue::new(id, value.clone()));
             assert!(
                 matches!(
                     result,
@@ -4908,13 +4917,20 @@ mod test {
                 "{id} {value}: {result:?}"
             );
         }
-        assert!(
-            request(
-                &controls,
-                ControlValue::new(ControlId::DopplerAutoTrack, 1.0.into())
-            )
-            .is_ok()
-        );
+        for value in [
+            serde_json::json!(1.0),
+            serde_json::json!("1.0"),
+            serde_json::json!("On"),
+        ] {
+            assert!(
+                request(
+                    &controls,
+                    ControlValue::new(ControlId::DopplerAutoTrack, value.clone())
+                )
+                .is_ok(),
+                "{value}"
+            );
+        }
     }
 
     /// A unitless number that steps by one, such as gain, refuses a fraction
