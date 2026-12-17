@@ -160,19 +160,19 @@ impl Command {
         }
     }
 
-    async fn set_bearing_alignment_hd(&mut self, radians: f64) -> io::Result<()> {
+    async fn set_bearing_alignment_hd(&mut self, degrees: f64) -> io::Result<()> {
         // HD: signed 16-bit degrees on the wire.
-        let degrees = radians.to_degrees() as i16;
+        let degrees = degrees.round() as i16;
         self.send_10(CMD_HD_SET_BEARING_ALIGNMENT, degrees as u16)
             .await
     }
 
-    async fn set_bearing_alignment(&mut self, radians: f64) -> io::Result<()> {
+    async fn set_bearing_alignment(&mut self, degrees: f64) -> io::Result<()> {
         // Bearing alignment is a signed int32 in degrees × 32. Pass it
         // through send_12_signed so that negative offsets (e.g. a port-side
         // antenna) are not silently mangled by an i32→u32 cast on a value
         // computed from a chained multiplication.
-        let value = (radians.to_degrees() as i32) * DEGREE_SCALE;
+        let value = (degrees.round() as i32) * DEGREE_SCALE;
         self.send_12_signed(MSG_BEARING_ALIGNMENT, value).await
     }
 
@@ -416,13 +416,13 @@ impl CommandSender for Command {
                 let auto_high = auto_value > 0.5;
                 self.set_gain(auto, auto_high, value as u32).await
             }
+            // The angles arrive in degrees, the control's wire units
             (ControlId::BearingAlignment, GarminRadarType::HD) => {
-                let radians = cv.as_f64().unwrap_or(0.0);
-                self.set_bearing_alignment_hd(radians).await
+                self.set_bearing_alignment_hd(cv.as_f64().unwrap_or(0.0))
+                    .await
             }
             (ControlId::BearingAlignment, GarminRadarType::XHD) => {
-                let radians = cv.as_f64().unwrap_or(0.0);
-                self.set_bearing_alignment(radians).await
+                self.set_bearing_alignment(cv.as_f64().unwrap_or(0.0)).await
             }
             (ControlId::InterferenceRejection, GarminRadarType::HD) => {
                 self.set_interference_hd(value as u8).await
@@ -505,8 +505,8 @@ impl CommandSender for Command {
                 self.set_doppler_mode(mode).await
             }
             (ControlId::ParkPosition, GarminRadarType::XHD) => {
-                let radians = cv.as_f64().unwrap_or(0.0);
-                let value = (radians.to_degrees() as i32) * DEGREE_SCALE;
+                let degrees = cv.as_f64().unwrap_or(0.0);
+                let value = (degrees.round() as i32) * DEGREE_SCALE;
                 self.send_12_signed(MSG_PARK_POSITION, value).await
             }
             (ControlId::Tune, GarminRadarType::XHD) => {
@@ -798,5 +798,59 @@ mod tests {
         // that hit the wire and they're easy to typo.
         assert_eq!(NoTxZone::One.opcodes(), (0x093f, 0x0940, 0x0941));
         assert_eq!(NoTxZone::Two.opcodes(), (0x096a, 0x096b, 0x096c));
+    }
+
+    /// A client's angle in radians reaches the radar as whole degrees: the
+    /// HD bearing as degrees, the xHD bearing and park position as
+    /// degrees x 32. A second conversion in a setter would show up here.
+    #[tokio::test]
+    async fn client_radians_reach_the_radar_as_degrees() {
+        use crate::brand::garmin::capabilities::GarminCapabilities;
+        use clap::Parser;
+
+        let args = crate::Cli::parse_from(["mayara-server"]);
+        let caps = GarminCapabilities::parse(&[0xff; 48]).expect("a full 0x09B1 body");
+        let controls = crate::brand::garmin::settings::new(
+            "gar1234".to_string(),
+            tokio::sync::broadcast::Sender::new(1),
+            &args,
+            GarminRadarType::XHD,
+            &caps,
+            false,
+        );
+        let radar = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let std::net::SocketAddr::V4(radar_addr) = radar.local_addr().unwrap() else {
+            unreachable!("bound to an IPv4 address")
+        };
+
+        for (radar_type, id, expected) in [
+            (
+                GarminRadarType::HD,
+                ControlId::BearingAlignment,
+                build_packet_10(CMD_HD_SET_BEARING_ALIGNMENT, -20i16 as u16),
+            ),
+            (
+                GarminRadarType::XHD,
+                ControlId::BearingAlignment,
+                build_packet_12(MSG_BEARING_ALIGNMENT, (-20 * DEGREE_SCALE) as u32),
+            ),
+            (
+                GarminRadarType::XHD,
+                ControlId::ParkPosition,
+                build_packet_12(MSG_PARK_POSITION, (-20 * DEGREE_SCALE) as u32),
+            ),
+        ] {
+            let mut to_radar = controls.control_update_subscribe();
+            let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(8);
+            let request = ControlValue::new(id, (-20f64).to_radians().into());
+            controls.process_client_request(request, reply_tx).unwrap();
+            let cv = to_radar.try_recv().unwrap().control_value;
+
+            let mut command = Command::new(radar_type, radar_addr);
+            command.set_control(&cv, &controls).await.unwrap();
+            let mut buf = [0u8; 64];
+            let len = radar.recv(&mut buf).await.unwrap();
+            assert_eq!(&buf[..len], expected.as_slice(), "{radar_type} {id}");
+        }
     }
 }
