@@ -68,12 +68,15 @@ struct ExternalNav {
     heading_true: Option<(f64, std::time::Instant)>,
     /// COG in radians and when it arrived
     cog: Option<(f64, std::time::Instant)>,
+    /// SOG in m/s and when it arrived
+    sog: Option<(f64, std::time::Instant)>,
 }
 
 static EXTERNAL_NAV: std::sync::Mutex<ExternalNav> = std::sync::Mutex::new(ExternalNav {
     position: None,
     heading_true: None,
     cog: None,
+    sog: None,
 });
 
 fn update_external_nav(update: impl FnOnce(&mut ExternalNav)) {
@@ -658,19 +661,37 @@ pub(crate) fn external_own_ship() -> Option<(GeoPosition, Option<f64>)> {
 }
 
 fn external_own_ship_at(now: std::time::Instant) -> Option<(GeoPosition, Option<f64>)> {
-    let fresh =
-        |at: std::time::Instant| now.saturating_duration_since(at).as_secs() < NAV_STALE_AFTER_SECS;
     let nav = EXTERNAL_NAV.lock().ok()?;
     let (lat, lon, at) = nav.position?;
     // A source can keep sending positions after its heading or course has
     // stopped, so each one ages on its own
-    let direction =
-        |value: Option<(f64, std::time::Instant)>| value.and_then(|(v, at)| fresh(at).then_some(v));
-    fresh(at).then(|| {
+    let direction = |value| fresh_nav(value, now);
+    fresh_nav(Some(((), at)), now).map(|()| {
         (
             GeoPosition::new(lat, lon),
             direction(nav.heading_true).or(direction(nav.cog)),
         )
+    })
+}
+
+/// Own ship's course over ground in radians and speed over ground in m/s,
+/// as a live source other than the emulator reports them, each while it
+/// still comes in.
+pub(crate) fn external_course_and_speed() -> (Option<f64>, Option<f64>) {
+    external_course_and_speed_at(std::time::Instant::now())
+}
+
+fn external_course_and_speed_at(now: std::time::Instant) -> (Option<f64>, Option<f64>) {
+    EXTERNAL_NAV
+        .lock()
+        .map(|nav| (fresh_nav(nav.cog, now), fresh_nav(nav.sog, now)))
+        .unwrap_or_default()
+}
+
+/// A value that arrived less than `NAV_STALE_AFTER_SECS` before `now`.
+fn fresh_nav<T>(value: Option<(T, std::time::Instant)>, now: std::time::Instant) -> Option<T> {
+    value.and_then(|(v, at)| {
+        (now.saturating_duration_since(at).as_secs() < NAV_STALE_AFTER_SECS).then_some(v)
     })
 }
 
@@ -825,6 +846,7 @@ pub(crate) fn set_sog(sog: Option<f64>) {
     }
     SOG_FROM_EMULATOR.store(false, Ordering::Release);
     store_sog(sog);
+    update_external_nav(|nav| nav.sog = sog.map(|s| (s, std::time::Instant::now())));
     if let Some(sog) = sog {
         broadcast_nav_update("navigation.speedOverGround", sog, "mayara");
     }
@@ -4085,6 +4107,31 @@ mod tests {
         assert_eq!(
             heading(NAV_STALE_AFTER_SECS + 6),
             None,
+            "neither once both are stale"
+        );
+    }
+
+    /// Course and speed each stop counting once they stop coming in, while
+    /// the position may still come.
+    #[test]
+    fn a_stale_course_or_speed_is_not_reported() {
+        let _globals = nav_globals();
+        let start = std::time::Instant::now();
+        let after = |secs| start + std::time::Duration::from_secs(secs);
+        update_external_nav(|nav| {
+            nav.cog = Some((2.0, start));
+            nav.sog = Some((3.0, after(5)));
+        });
+
+        assert_eq!(external_course_and_speed_at(start), (Some(2.0), Some(3.0)));
+        assert_eq!(
+            external_course_and_speed_at(after(NAV_STALE_AFTER_SECS)),
+            (None, Some(3.0)),
+            "speed once course is stale"
+        );
+        assert_eq!(
+            external_course_and_speed_at(after(NAV_STALE_AFTER_SECS + 5)),
+            (None, None),
             "neither once both are stale"
         );
     }

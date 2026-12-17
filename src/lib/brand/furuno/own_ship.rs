@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use super::protocol::{NMEA_ADDRESS, SENSOR_HEADER_LENGTH};
 use super::relay::{Relay, degrees, nmea_sentence};
-use crate::navdata::{external_own_ship, get_cog, get_sog};
+use crate::navdata::{external_course_and_speed, external_own_ship};
 use crate::radar::GeoPosition;
 
 pub(super) const RELAY: Relay = Relay {
@@ -24,11 +24,8 @@ pub(super) const RELAY: Relay = Relay {
         // Only a position that still comes in: a frozen one would have the
         // radar correct for motion that has ended.
         let (position, _) = external_own_ship()?;
-        Some(sensor_frame(
-            sequence,
-            &gga_sentence(&position, Utc::now()),
-            &vtg_sentence(get_cog(), get_sog()?),
-        ))
+        let (cog, sog) = external_course_and_speed();
+        Some(own_ship_frame(sequence, &position, cog, sog, Utc::now()))
     },
 };
 
@@ -47,6 +44,19 @@ fn has_course_and_speed(frame: &[u8]) -> bool {
         .split(|b| *b == b'\n')
         .filter_map(|line| line.strip_prefix(b"$")?.get(2..5))
         .any(|sentence| matches!(sentence, b"VTG" | b"RMC"))
+}
+
+/// A position, and when there is a speed, the course and speed with it. A
+/// VTG without a speed would tell the radar the vessel is at rest.
+fn own_ship_frame(
+    sequence: u8,
+    position: &GeoPosition,
+    cog: Option<f64>,
+    sog: Option<f64>,
+    now: DateTime<Utc>,
+) -> Vec<u8> {
+    let vtg = sog.map(|sog| vtg_sentence(cog, sog)).unwrap_or_default();
+    sensor_frame(sequence, &gga_sentence(position, now), &vtg)
 }
 
 /// The header every NavNet packet opens with, then the sentences as text.
@@ -152,5 +162,25 @@ mod tests {
             b"\x01\x30\x00\x01\x00\x00\x00\x00$ARPA,0,0,0016,0000,0016,\x01\x02"
         ));
         assert!(!has_course_and_speed(b"\x01\x00"));
+    }
+
+    #[test]
+    fn a_position_without_a_speed_is_sent_alone() {
+        let at = Utc.with_ymd_and_hms(2026, 12, 17, 9, 0, 0).unwrap();
+        let here = GeoPosition::new(53.17, 5.41);
+        let text =
+            |frame: Vec<u8>| String::from_utf8(frame[SENSOR_HEADER_LENGTH..].to_vec()).unwrap();
+
+        let alone = text(own_ship_frame(1, &here, Some(1.0), None, at));
+        assert!(
+            alone.starts_with("$IIGGA,") && !alone.contains("VTG"),
+            "{alone}"
+        );
+
+        let both = text(own_ship_frame(1, &here, None, Some(0.), at));
+        assert!(
+            both.contains("$IIGGA,") && both.contains("$IIVTG,,T,"),
+            "{both}"
+        );
     }
 }
