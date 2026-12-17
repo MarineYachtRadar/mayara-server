@@ -8,10 +8,13 @@
 
 export {
   SpokeBacklog,
+  ClockReader,
   serverClockOffset,
   MAX_LATENESS_MS,
   RESYNC_AFTER_MS,
   CLOCK_SAMPLES,
+  CLOCK_RETRIES,
+  CLOCK_RETRY_MS,
 };
 
 // Lateness still drawn: room for a slow link, under a revolution or two
@@ -23,6 +26,10 @@ const RESYNC_AFTER_MS = 5000;
 
 // Clock readings taken; the one with the quickest round trip is used
 const CLOCK_SAMPLES = 3;
+
+// A reading that failed is tried again this often, each wait twice the last
+const CLOCK_RETRIES = 3;
+const CLOCK_RETRY_MS = 10000;
 
 /**
  * How far the server's clock is ahead of this browser's.
@@ -66,10 +73,11 @@ class SpokeBacklog {
 
   /**
    * Judge spokes again after a long run of late ones, with the clock
-   * difference measured anew. Whatever lateness then remains is the link's.
+   * difference measured anew, or the old one when it could not be read.
+   * Whatever lateness then remains is the link's.
    */
   resync(offset) {
-    this.setOffset(offset);
+    this.setOffset(offset ?? this.#offset);
     this.#acceptNext = true;
   }
 
@@ -83,7 +91,10 @@ class SpokeBacklog {
     if (this.#offset === null || typeof spokeTime !== "number") {
       return false;
     }
-    let lateness = now + this.#offset - spokeTime - this.#allowance;
+    const delay = now + this.#offset - spokeTime;
+    // A link that got quicker again is held to it
+    this.#allowance = Math.max(0, Math.min(this.#allowance, delay));
+    let lateness = delay - this.#allowance;
     if (this.#acceptNext) {
       this.#acceptNext = false;
       if (lateness > 0) {
@@ -102,5 +113,56 @@ class SpokeBacklog {
   /** True when spokes have been late too long to be a backlog. */
   wantsResync(now) {
     return this.#lateSince !== null && now - this.#lateSince >= RESYNC_AFTER_MS;
+  }
+}
+
+/**
+ * Reads the server's clock into a SpokeBacklog, trying again a few times when
+ * the status cannot be had. A server that answers without a time is older
+ * than the clock reading and is left alone.
+ */
+class ClockReader {
+  #backlog;
+  #fetchStatus;
+  #schedule;
+  #reading = null;
+
+  /**
+   * @param {SpokeBacklog} backlog
+   * @param {function(): Promise<object|null>} fetchStatus - null on failure
+   * @param {function(function(), number): void} [schedule]
+   */
+  constructor(backlog, fetchStatus, schedule = setTimeout) {
+    this.#backlog = backlog;
+    this.#fetchStatus = fetchStatus;
+    this.#schedule = schedule;
+  }
+
+  /** Read the clock; with resync, after a long run of late spokes. */
+  read(resync = false, attempt = 0) {
+    if (this.#reading) return this.#reading;
+    let failed = false;
+    const fetchStatus = async () => {
+      const status = await this.#fetchStatus();
+      failed ||= status === null;
+      return status;
+    };
+    this.#reading = serverClockOffset(fetchStatus)
+      .then((offset) => {
+        if (resync) {
+          this.#backlog.resync(offset);
+        } else if (offset !== null) {
+          this.#backlog.setOffset(offset);
+        } else if (failed && attempt < CLOCK_RETRIES) {
+          this.#schedule(
+            () => this.read(false, attempt + 1),
+            CLOCK_RETRY_MS * 2 ** attempt
+          );
+        }
+      })
+      .finally(() => {
+        this.#reading = null;
+      });
+    return this.#reading;
   }
 }

@@ -4,10 +4,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   SpokeBacklog,
+  ClockReader,
   serverClockOffset,
   MAX_LATENESS_MS,
   RESYNC_AFTER_MS,
   CLOCK_SAMPLES,
+  CLOCK_RETRIES,
+  CLOCK_RETRY_MS,
 } from "../web/gui/spoke-backlog.js";
 
 // The server's clock runs an hour behind this browser's
@@ -100,4 +103,67 @@ test("A link that stays slower than two seconds is drawn after a resync", () => 
   }
   // A backlog on top of it is still dropped
   assert.equal(backlog.isLate(now - delay - 10000 + OFFSET, now + 2000), true);
+});
+
+// Late spokes for long enough to ask for a resync, on a link `delay` slow
+function slowLink(backlog, delay) {
+  let now = START;
+  for (; !backlog.wantsResync(now); now += 50) backlog.isLate(now - delay + OFFSET, now);
+  return now;
+}
+
+test("A link that got quick again does not let a later backlog through", () => {
+  const backlog = judge();
+  let now = slowLink(backlog, 3000);
+  backlog.resync(OFFSET);
+  backlog.isLate(now - 3000 + OFFSET, now);
+
+  now += 50;
+  assert.equal(backlog.isLate(now + OFFSET, now), false, "quick again");
+  // A four second freeze is now more than two seconds late again
+  assert.equal(backlog.isLate(now + 50 + OFFSET, now + 4050), true);
+});
+
+test("A resync whose clock reading failed keeps the old difference and draws", () => {
+  const backlog = judge();
+  const now = slowLink(backlog, 60000);
+  backlog.resync(null);
+  assert.equal(backlog.isLate(now - 60000 + OFFSET, now), false);
+  assert.equal(backlog.isLate(now + 50 - 60000 + OFFSET, now + 50), false);
+});
+
+function reader(replies) {
+  const backlog = new SpokeBacklog();
+  const waits = [];
+  let calls = 0;
+  const fetchStatus = async () => replies(calls++);
+  const clock = new ClockReader(backlog, fetchStatus, (run, ms) => waits.push({ run, ms }));
+  return { backlog, clock, waits, calls: () => calls };
+}
+
+test("A clock reading that failed is tried again, a few times, ever less often", async () => {
+  const { backlog, clock, waits } = reader(() => null);
+  await clock.read();
+  for (let i = 0; i < CLOCK_RETRIES; i++) {
+    assert.equal(waits.length, i + 1);
+    assert.equal(waits[i].ms, CLOCK_RETRY_MS * 2 ** i);
+    await waits[i].run();
+  }
+  assert.equal(waits.length, CLOCK_RETRIES, "then it gives up");
+  assert.equal(backlog.isLate(START - 60000, START), false, "and judges nothing");
+});
+
+test("A clock reading that succeeds on a retry starts judging spokes", async () => {
+  const { backlog, clock, waits } = reader((call) => (call < 1 ? null : { time: Date.now() }));
+  await clock.read();
+  await waits[0].run();
+  const now = Date.now();
+  assert.equal(backlog.isLate(now - 60000, now), true);
+});
+
+test("A server that answers without a time is not asked again", async () => {
+  const { clock, waits, calls } = reader(() => ({ settingsStored: true }));
+  await clock.read();
+  assert.equal(waits.length, 0);
+  assert.equal(calls(), 1);
 });
