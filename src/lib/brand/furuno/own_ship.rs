@@ -35,15 +35,35 @@ const KMH_PER_MS: f64 = 3.6;
 /// Resolution of a latitude or longitude, per minute of arc.
 const FRACTIONS_PER_MINUTE: f64 = 10_000.;
 
-/// Whether a frame holds a sentence with course and speed. A radar announces
-/// its own targets to this port as `$ARPA`, and must not pass for a display.
+/// Whether a frame holds a sentence with a valid course and speed. A radar
+/// announces its own targets to this port as `$ARPA`, and must not pass for
+/// a display; nor may a display that says it has no speed, as mayara would
+/// then stay quiet while the radar hears none.
 fn has_course_and_speed(frame: &[u8]) -> bool {
     frame
         .get(SENSOR_HEADER_LENGTH..)
         .unwrap_or_default()
         .split(|b| *b == b'\n')
-        .filter_map(|line| line.strip_prefix(b"$")?.get(2..5))
-        .any(|sentence| matches!(sentence, b"VTG" | b"RMC"))
+        .filter_map(|line| std::str::from_utf8(line).ok())
+        .any(carries_speed)
+}
+
+/// Whether a sentence is a VTG or RMC that holds a speed and does not mark it
+/// invalid.
+fn carries_speed(line: &str) -> bool {
+    let body = line.trim_end().strip_prefix('$').unwrap_or_default();
+    let fields: Vec<&str> = body
+        .split('*')
+        .next()
+        .unwrap_or_default()
+        .split(',')
+        .collect();
+    let field = |i: usize| fields.get(i).copied().unwrap_or_default();
+    match fields[0].get(2..) {
+        Some("VTG") => !field(5).is_empty() && field(9) != "N",
+        Some("RMC") => field(2) == "A" && !field(7).is_empty(),
+        _ => false,
+    }
 }
 
 /// A position, and when there is a speed, the course and speed with it. A
@@ -162,6 +182,31 @@ mod tests {
             b"\x01\x30\x00\x01\x00\x00\x00\x00$ARPA,0,0,0016,0000,0016,\x01\x02"
         ));
         assert!(!has_course_and_speed(b"\x01\x00"));
+    }
+
+    /// A display that says it has no valid speed does not silence mayara.
+    #[test]
+    fn a_sentence_without_a_valid_speed_does_not_count_as_a_display() {
+        let frame = |sentence: &str| {
+            [
+                &CAPTURED[..SENSOR_HEADER_LENGTH],
+                nmea_sentence(sentence).as_bytes(),
+            ]
+            .concat()
+        };
+        assert!(has_course_and_speed(&frame(
+            "GPRMC,170424,A,1740.24,S,17708.01,E,0.1,35.0,161226,,,A"
+        )));
+        assert!(!has_course_and_speed(&frame(
+            "GPRMC,170424,V,1740.24,S,17708.01,E,0.1,35.0,161226,,,N"
+        )));
+        assert!(!has_course_and_speed(&frame(
+            "GPRMC,170424,A,1740.24,S,17708.01,E,,,161226,,,A"
+        )));
+        assert!(!has_course_and_speed(&frame(
+            "IIVTG,35.0,T,22.6,M,0.14,N,0.25,K,N"
+        )));
+        assert!(!has_course_and_speed(&frame("IIVTG,,T,,M,,N,,K,A")));
     }
 
     #[test]
