@@ -1,6 +1,6 @@
 // Run: node --test dev/spoke-backlog.test.mjs
 
-import { test } from "node:test";
+import { test, mock } from "node:test";
 import assert from "node:assert/strict";
 import {
   SpokeBacklog,
@@ -185,5 +185,42 @@ test("A server clock an hour ahead or behind is judged alike", async () => {
     assert.equal(backlog.isLate(sent, clock + 100), false, `${offset}: on time`);
     assert.equal(backlog.isLate(sent, clock + MAX_LATENESS_MS + 100), true, `${offset}: late`);
     assert.equal(backlog.wantsResync(clock + MAX_LATENESS_MS + 100), false);
+  }
+});
+
+test("Spokes from the future are drawn, and a while of them has the clocks compared again", () => {
+  const backlog = judge();
+  // The server's clock was just set a minute forward
+  const jump = 60000;
+  let now = START;
+  for (; now < START + RESYNC_AFTER_MS; now += 50) {
+    assert.equal(backlog.isLate(now + OFFSET + jump, now), false);
+    assert.equal(backlog.wantsResync(now), false);
+  }
+  backlog.isLate(now + OFFSET + jump, now);
+  assert.equal(backlog.wantsResync(now), true);
+
+  backlog.resync(OFFSET + jump);
+  assert.equal(backlog.isLate(now + 50 + OFFSET + jump, now + 50), false);
+  assert.equal(backlog.wantsResync(now + 50), false);
+  // A backlog on the new clock is dropped again
+  assert.equal(backlog.isLate(now + OFFSET + jump - 30000, now + 100), true);
+});
+
+test("The browser's own timer schedules the retry of a failed clock reading", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    let calls = 0;
+    const clock = new ClockReader(new SpokeBacklog(), async () => {
+      calls++;
+      return null;
+    });
+    await clock.read();
+    assert.equal(calls, CLOCK_SAMPLES > 0 ? 1 : 0);
+    mock.timers.tick(CLOCK_RETRY_MS);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(calls, 2, "tried again");
+  } finally {
+    mock.timers.reset();
   }
 });

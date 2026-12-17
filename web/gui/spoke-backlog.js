@@ -21,7 +21,8 @@ export {
 const MAX_LATENESS_MS = 2000;
 
 // A run of late spokes this long is not a backlog, which drains within a
-// second or two, but a clock that was set or a link that stays slow
+// second or two, but a clock that was set or a link that stays slow; a run of
+// early ones is a clock that was set forward
 const RESYNC_AFTER_MS = 5000;
 
 // Clock readings taken; the one with the quickest round trip is used
@@ -62,13 +63,14 @@ class SpokeBacklog {
   // Lateness accepted as the link's own after a resync
   #allowance = 0;
   #acceptNext = false;
-  #lateSince = null;
+  // Since when spokes have come too late, or too early to be right
+  #wrongSince = null;
 
   /** Start judging spokes, with the clock difference just measured. */
   setOffset(offset) {
     this.#offset = offset;
     this.#allowance = 0;
-    this.#lateSince = null;
+    this.#wrongSince = null;
   }
 
   /**
@@ -102,17 +104,26 @@ class SpokeBacklog {
         lateness = 0;
       }
     }
-    if (lateness <= MAX_LATENESS_MS) {
-      this.#lateSince = null;
+    // A spoke from the future means the server's clock was set forward:
+    // drawn, but the clocks must be compared again
+    if (lateness < -MAX_LATENESS_MS) {
+      this.#wrongSince ??= now;
       return false;
     }
-    this.#lateSince ??= now;
+    if (lateness <= MAX_LATENESS_MS) {
+      this.#wrongSince = null;
+      return false;
+    }
+    this.#wrongSince ??= now;
     return true;
   }
 
-  /** True when spokes have been late too long to be a backlog. */
+  /**
+   * True when spokes have been late too long to be a backlog, or early for
+   * as long: the clocks no longer differ as measured.
+   */
   wantsResync(now) {
-    return this.#lateSince !== null && now - this.#lateSince >= RESYNC_AFTER_MS;
+    return this.#wrongSince !== null && now - this.#wrongSince >= RESYNC_AFTER_MS;
   }
 }
 
@@ -132,7 +143,7 @@ class ClockReader {
    * @param {function(): Promise<object|null>} fetchStatus - null on failure
    * @param {function(function(), number): void} [schedule]
    */
-  constructor(backlog, fetchStatus, schedule = setTimeout) {
+  constructor(backlog, fetchStatus, schedule = (run, ms) => setTimeout(run, ms)) {
     this.#backlog = backlog;
     this.#fetchStatus = fetchStatus;
     this.#schedule = schedule;
