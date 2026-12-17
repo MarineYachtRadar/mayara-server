@@ -362,8 +362,9 @@ class ReduceSpokeProcessor extends SpokeProcessor {
   }
 
   /**
-   * Work on the rows a spoke was just written to. Every other row holds the
-   * spoke received there last.
+   * Work on the rows a spoke was just written to: its own row last, after the
+   * rows passed over to get there. Every other row holds the spoke written
+   * there last.
    */
   processRows(buffer, spoke, rows, spokesPerRevolution, maxSpokeLength) {}
 
@@ -436,75 +437,104 @@ class ReduceSpokeProcessor extends SpokeProcessor {
 /**
  * Smoothing processor - strengthens an echo its neighbours share, and weakens
  * or drops one that stands alone. The neighbours must be spokes the radar
- * really sent, hence on top of the reduced rows.
+ * really sent, hence on top of the reduced rows, and without the copies that
+ * fill the rows passed over: an echo would support itself.
  */
 class SmoothingSpokeProcessor extends ReduceSpokeProcessor {
+  constructor(spokesPerRevolution, legend, sparseSpokes) {
+    super(spokesPerRevolution, legend, sparseSpokes);
+    // Per row, 1 when it repeats the spoke of the next row that is not a copy
+    this.copies = new Uint8Array(0);
+    this.smoothedSpoke = null;
+    this.smoothedRow = -1;
+  }
+
+  resetWriteTracking() {
+    super.resetWriteTracking();
+    this.copies = new Uint8Array(0);
+    this.smoothedSpoke = null;
+    this.smoothedRow = -1;
+  }
+
   processRows(buffer, spoke, rows, spokesPerRevolution, maxSpokeLength) {
+    const row = rows[rows.length - 1];
+    this.#markCopies(spoke, rows, spokesPerRevolution);
+
     // Until a whole revolution has passed since a clear, some neighbours are
     // missing to judge an echo by, so it is drawn as it arrives.
     if (this.rotationCount < 2) {
       return;
     }
 
-    const strongReturn = this.legend.strongReturn;
-    const mediumReturn = this.legend.mediumReturn;
-    const lowReturn = this.legend.lowReturn;
-    const specialStart = this.legend.specialStart;
-    const maxNormal = specialStart - 1;
+    const prev = this.#receivedRows(row, -1);
+    const next = this.#receivedRows(row, 1);
+    this.#smartFiltering(buffer, spoke, row, prev, next, maxSpokeLength);
 
-    for (const row of rows) {
-      this.#smartFiltering(
-        buffer,
-        spoke,
-        row,
-        spokesPerRevolution,
-        maxSpokeLength,
-        row * maxSpokeLength,
-        spoke.data.length,
-        strongReturn,
-        mediumReturn,
-        lowReturn,
-        specialStart,
-        maxNormal
-      );
+    // The filter may have changed the two nearest spokes on either side too
+    for (const r of [row, prev[0], prev[1], next[0], next[1]]) {
+      this.#updateCopies(buffer, r, maxSpokeLength);
     }
   }
 
-  #smartFiltering(
-    buffer,
-    spoke,
-    angle,
-    spokesPerRevolution,
-    maxSpokeLength,
-    offset,
-    spokeLen,
-    strongReturn,
-    mediumReturn,
-    lowReturn,
-    specialStart,
-    maxNormal
-  ) {
+  #markCopies(spoke, rows, spokesPerRevolution) {
+    if (this.copies.length !== spokesPerRevolution) {
+      this.copies = new Uint8Array(spokesPerRevolution);
+    }
+    const row = rows[rows.length - 1];
+    for (const r of rows) {
+      this.copies[r] = 1;
+    }
+    // North-up repeats a spoke over the angles a turning boat skips
+    if (spoke === this.smoothedSpoke) {
+      this.copies[this.smoothedRow] = 1;
+    }
+    this.copies[row] = 0;
+    this.smoothedSpoke = spoke;
+    this.smoothedRow = row;
+  }
+
+  // The rows of the four nearest other spokes in one direction, nearest first
+  #receivedRows(row, step) {
+    const count = this.copies.length;
+    const received = [];
+    let r = row;
+    while (received.length < 4) {
+      do {
+        r = (r + step + count) % count;
+      } while (this.copies[r]);
+      received.push(r);
+    }
+    return received;
+  }
+
+  #updateCopies(buffer, row, maxSpokeLength) {
+    const count = this.copies.length;
+    const start = row * maxSpokeLength;
+    for (
+      let r = (row + count - 1) % count;
+      this.copies[r];
+      r = (r + count - 1) % count
+    ) {
+      buffer.copyWithin(r * maxSpokeLength, start, start + maxSpokeLength);
+    }
+  }
+
+  #smartFiltering(buffer, spoke, row, prev, next, maxSpokeLength) {
     // Smart filtering
     // - Strong signals with neighbor support get amplified aggressively (wide check ±4)
     // - Isolated weak signals (scatter) get killed
+    const { strongReturn, mediumReturn, specialStart } = this.legend;
+    const maxNormal = specialStart - 1;
+    const offset = row * maxSpokeLength;
+    const spokeLen = spoke.data.length;
 
     // Wide neighbor check for strong signals: ±4 spokes
-    const prev1Offset =
-      ((angle + spokesPerRevolution - 1) % spokesPerRevolution) *
-      maxSpokeLength;
-    const prev2Offset =
-      ((angle + spokesPerRevolution - 2) % spokesPerRevolution) *
-      maxSpokeLength;
-    const prev3Offset =
-      ((angle + spokesPerRevolution - 3) % spokesPerRevolution) *
-      maxSpokeLength;
-    const prev4Offset =
-      ((angle + spokesPerRevolution - 4) % spokesPerRevolution) *
-      maxSpokeLength;
-    const next1Offset = ((angle + 1) % spokesPerRevolution) * maxSpokeLength;
-    const next2Offset = ((angle + 2) % spokesPerRevolution) * maxSpokeLength;
-    const next3Offset = ((angle + 3) % spokesPerRevolution) * maxSpokeLength;
-    const next4Offset = ((angle + 4) % spokesPerRevolution) * maxSpokeLength;
+    const [prev1Offset, prev2Offset, prev3Offset, prev4Offset] = prev.map(
+      (r) => r * maxSpokeLength
+    );
+    const [next1Offset, next2Offset, next3Offset, next4Offset] = next.map(
+      (r) => r * maxSpokeLength
+    );
 
     for (let i = 0; i < spokeLen; i++) {
       const val = spoke.data[i];

@@ -111,3 +111,24 @@ test("Smooth drops an echo that stands alone and keeps a shared one", () => {
   for (let row = 200; row < 210; row++) write(row, 8);
   assert.ok(display.buffer[206] > 8);
 });
+
+test("Smooth does not take the copies that fill a gap for neighbours", () => {
+  const display = new SparseDisplay(SpokeProcessingMode.SMOOTH);
+  for (let sweep = 0; sweep < 4; sweep++) display.sweep(0, sweep);
+  const angleOf = (row) => Math.ceil((row * REPORTED) / display.rows);
+  display.spoke(angleOf(99), 0);
+  display.spoke(angleOf(102), 8);
+  // Weakened for standing alone, and the same in the rows passed over
+  assert.deepEqual(Array.from(display.buffer.subarray(99, 104)), [0, 6, 6, 6, 0]);
+});
+
+test("Smooth does not take a spoke repeated in north-up for its neighbour", () => {
+  const display = new SparseDisplay(SpokeProcessingMode.SMOOTH);
+  for (let sweep = 0; sweep < 4; sweep++) display.sweep(0, sweep);
+  const angleOf = (row) => Math.ceil((row * REPORTED) / display.rows);
+  const spoke = { angle: angleOf(100), data: new Uint8Array([8]) };
+  for (const row of [100, 101, 102]) {
+    display.processor.processSpoke(display.buffer, spoke, display.rows, 1, angleOf(row));
+  }
+  assert.deepEqual(Array.from(display.buffer.subarray(100, 104)), [6, 6, 6, 0]);
+});
