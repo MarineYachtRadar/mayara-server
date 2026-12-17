@@ -167,3 +167,23 @@ test("A server that answers without a time is not asked again", async () => {
   assert.equal(waits.length, 0);
   assert.equal(calls(), 1);
 });
+
+test("A server clock an hour ahead or behind is judged alike", async () => {
+  for (const offset of [3600 * 1000, -3600 * 1000]) {
+    let clock = START;
+    const now = () => clock;
+    const fetchStatus = async () => {
+      clock += 20;
+      const time = clock + offset;
+      clock += 20;
+      return { time };
+    };
+    const backlog = new SpokeBacklog();
+    backlog.setOffset(await serverClockOffset(fetchStatus, now));
+
+    const sent = clock + offset;
+    assert.equal(backlog.isLate(sent, clock + 100), false, `${offset}: on time`);
+    assert.equal(backlog.isLate(sent, clock + MAX_LATENESS_MS + 100), true, `${offset}: late`);
+    assert.equal(backlog.wantsResync(clock + MAX_LATENESS_MS + 100), false);
+  }
+});
