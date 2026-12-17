@@ -954,8 +954,6 @@ impl GarminReportReceiver {
             data.len()
         );
 
-        self.apply_hd_settings(&header.settings, range_meters);
-
         // HD packs 4 spokes per packet
         let spoke_data = &data[HD_SPOKE_HEADER_SIZE..];
         let bytes_per_spoke = scan_length / HD_SPOKES_PER_PACKET;
@@ -969,6 +967,8 @@ impl GarminReportReceiver {
             );
             return Ok(());
         }
+
+        self.apply_hd_settings(&header.settings, range_meters);
 
         self.common.new_spoke_message();
 
@@ -2197,6 +2197,25 @@ mod tests {
 
         assert!(receiver.process_report(&bytes).is_err());
         assert!(!receiver.hd_settings_seen);
+    }
+
+    #[tokio::test]
+    async fn an_hd_spoke_tells_the_settings_unless_it_is_cut_short() {
+        const SCAN_LENGTH: u16 = 1008;
+        let mut receiver = hd_receiver();
+        let mut spoke = vec![0u8; HD_SPOKE_HEADER_SIZE + SCAN_LENGTH as usize];
+        spoke[0..4].copy_from_slice(&MSG_HD_SPOKE.to_le_bytes());
+        spoke[10..12].copy_from_slice(&SCAN_LENGTH.to_le_bytes());
+        // A spoke header ends in the same settings as the settings report.
+        spoke[16..HD_SPOKE_HEADER_SIZE].copy_from_slice(&HD_SETTINGS[12..]);
+
+        receiver
+            .process_hd_spoke(&spoke[..spoke.len() - 1])
+            .unwrap();
+        assert!(!receiver.hd_settings_seen);
+
+        receiver.process_hd_spoke(&spoke).unwrap();
+        assert!(receiver.hd_settings_seen);
     }
 
     #[tokio::test]
