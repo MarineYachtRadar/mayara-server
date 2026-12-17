@@ -913,18 +913,24 @@ class PPI {
     if (!this.legend || !this.spokesPerRevolution) {
       return;
     }
-    this.spokeProcessor = SpokeProcessorFactory.create(
+    const processor = SpokeProcessorFactory.create(
       this.processingMode,
       this.spokesPerRevolution,
       this.legend,
       this.sparseSpokes
     );
+    this.spokeProcessor = processor;
 
     // Set up calibration callback for reduce processor
     // Use setTimeout to defer resize until after current spoke processing completes
-    if (this.spokeProcessor.setCalibrationCallback) {
-      this.spokeProcessor.setCalibrationCallback((actualSpokes) => {
-        setTimeout(() => this.#resizeBufferForActualSpokes(actualSpokes), 0);
+    if (processor.setCalibrationCallback) {
+      processor.setCalibrationCallback((actualSpokes) => {
+        setTimeout(() => {
+          // A mode switch in between gave the buffer to another processor
+          if (this.spokeProcessor === processor) {
+            this.#resizeBufferForActualSpokes(actualSpokes);
+          }
+        }, 0);
       });
     }
   }
