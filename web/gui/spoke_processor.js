@@ -447,6 +447,7 @@ class SmoothingSpokeProcessor extends ReduceSpokeProcessor {
     this.copies = new Uint8Array(0);
     this.smoothedSpoke = null;
     this.smoothedRow = -1;
+    this.copiesSince = 0;
   }
 
   resetWriteTracking() {
@@ -454,6 +455,9 @@ class SmoothingSpokeProcessor extends ReduceSpokeProcessor {
     this.copies = new Uint8Array(0);
     this.smoothedSpoke = null;
     this.smoothedRow = -1;
+    // The rows kept from before, after a resize or a switch between head-up
+    // and north-up, are not marked
+    this.copiesSince = this.rotationCount;
   }
 
   processRows(buffer, spoke, rows, spokesPerRevolution, maxSpokeLength) {
@@ -461,8 +465,9 @@ class SmoothingSpokeProcessor extends ReduceSpokeProcessor {
     this.#markCopies(spoke, rows, spokesPerRevolution);
 
     // Until a whole revolution has passed since a clear, some neighbours are
-    // missing to judge an echo by, so it is drawn as it arrives.
-    if (this.rotationCount < 2) {
+    // missing to judge an echo by, or not yet known to be copies, so it is
+    // drawn as it arrives.
+    if (this.rotationCount - this.copiesSince < 2) {
       return;
     }
 

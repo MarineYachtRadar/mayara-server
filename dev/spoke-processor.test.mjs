@@ -132,3 +132,21 @@ test("Smooth does not take a spoke repeated in north-up for its neighbour", () =
   }
   assert.deepEqual(Array.from(display.buffer.subarray(100, 104)), [6, 6, 6, 0]);
 });
+
+test("Smooth waits a revolution after the rows are rearranged", () => {
+  const display = new SparseDisplay(SpokeProcessingMode.SMOOTH);
+  for (let sweep = 0; sweep < 4; sweep++) display.sweep(0, sweep);
+  const angleOf = (row) => Math.ceil((row * REPORTED) / display.rows);
+  display.spoke(angleOf(99), 0);
+  display.spoke(angleOf(102), 8);
+  // A switch to north-up turns the picture and forgets which rows are copies
+  display.processor.resetWriteTracking();
+  display.spoke(angleOf(103), 8);
+  assert.equal(display.buffer[103], 8, "drawn as it arrives");
+
+  display.sweep(0, 1);
+  display.sweep(0, 2);
+  display.spoke(angleOf(99), 0);
+  display.spoke(angleOf(102), 8);
+  assert.equal(display.buffer[102], 6, "judged again");
+});
