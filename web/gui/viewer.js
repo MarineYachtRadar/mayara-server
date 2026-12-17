@@ -23,10 +23,12 @@ import {
   getCurrentRangeDisplay,
   isAcquireTargetMode,
   acquireTargetAtPosition,
+  isPlaybackMode,
 } from "./control.js";
 import {
   detectMode,
   fetchRadars,
+  fetchServerStatus,
   apiBase,
   apiFetch,
   wsBase,
@@ -38,7 +40,7 @@ import { WebGPURenderer } from "./render_webgpu.js";
 import { WebGLRenderer } from "./render_webgl.js";
 import { PPI } from "./ppi.js";
 import { localView } from "./local-view.js";
-import { SpokeBacklog } from "./spoke-backlog.js";
+import { SpokeBacklog, serverClockOffset } from "./spoke-backlog.js";
 import { TargetDataBoxes } from "./data-boxes.js";
 import { COURSE_PATHS, routeId, routePoints, coursePlot } from "./route.js";
 import { startTourIfFirstVisit } from "./tour.js";
@@ -2010,7 +2012,23 @@ function radarLoaded(r) {
   console.log("Connecting to radar stream:", spokeDataUrl);
   webSocket = new WebSocket(spokeDataUrl);
   webSocket.binaryType = "arraybuffer";
+  // A replay stamps its spokes with the time they were recorded, so its
+  // spokes are never judged late
   const backlog = new SpokeBacklog();
+  let clockReading = null;
+  const readServerClock = (resync) => {
+    if (isPlaybackMode() || clockReading) return;
+    clockReading = serverClockOffset(fetchServerStatus)
+      .then((offset) => {
+        if (offset === null) return;
+        if (resync) backlog.resync(offset);
+        else backlog.setOffset(offset);
+      })
+      .finally(() => {
+        clockReading = null;
+      });
+  };
+  readServerClock(false);
 
   webSocket.onopen = (e) => {
     console.log("websocket open: " + JSON.stringify(e));
@@ -2048,7 +2066,9 @@ function radarLoaded(r) {
       let buf = e.data;
       let bytes = new Uint8Array(buf);
       var message = RadarMessage.decode(bytes);
-      if (backlog.isLate(message.spokes?.[0]?.time, Date.now())) {
+      const now = Date.now();
+      if (backlog.isLate(message.spokes?.[0]?.time, now)) {
+        if (backlog.wantsResync(now)) readServerClock(true);
         return;
       }
       if (message.spokes && message.spokes.length > 0) {
