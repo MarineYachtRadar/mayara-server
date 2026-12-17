@@ -1160,6 +1160,28 @@ impl SharedControls {
                     cv
                 );
 
+                // A fraction for a control that only takes whole numbers is
+                // most likely a value meant for another control, so refuse it
+                // rather than truncate or round it to a setting nobody chose:
+                // 1.5 would switch an Off/On control on.
+                // A list's options are numbered whatever units come with
+                // the request; a number in explicit units is converted, and
+                // may then rightly be a fraction.
+                if c.takes_whole_numbers_only()
+                    && (c.item.data_type == ControlDataType::Enum || cv_orig.units.is_none())
+                    && let Some(f) = cv_orig
+                        .value
+                        .as_ref()
+                        .and_then(|v| Self::normalize_value(v, &c).ok())
+                        .and_then(|v| v.as_f64())
+                    && f.fract() != 0.
+                {
+                    return Err(RadarError::ControlError(ControlError::Invalid(
+                        cv_orig.id,
+                        format!("{}", f),
+                    )));
+                }
+
                 // Reject a value the control does not offer, when "nearest"
                 // would be a guess: an Enum's valid values are distinct
                 // options, not points on a scale. Numbers are snapped
@@ -3482,6 +3504,25 @@ impl Control {
     /// Return Ok(Some(())) when the value changed or it always needs
     /// to be broadcast to listeners.
     ///
+    /// Whether every value of this control is a whole number: the options of
+    /// a list, or a unitless number between whole bounds that steps by one,
+    /// such as gain. Ranges, numbers with units or a finer step, and angles in
+    /// radians such as Garmin's bearing alignment take fractions.
+    fn takes_whole_numbers_only(&self) -> bool {
+        match self.item.data_type {
+            ControlDataType::Enum => true,
+            ControlDataType::Number => {
+                let whole = |bound: Option<f64>| bound.is_none_or(|b| b.fract() == 0.);
+                self.item.step_value.unwrap_or(1.0) == 1.0
+                    && self.item.units.unwrap_or(Units::None) == Units::None
+                    && self.item.valid_values.is_none()
+                    && whole(self.item.min_value)
+                    && whole(self.item.max_value)
+            }
+            _ => false,
+        }
+    }
+
     /// The nearest value this control will accept, or `value` unchanged
     /// when it accepts anything.
     fn snap_to_valid_value(&self, value: f64) -> f64 {
@@ -4856,6 +4897,115 @@ mod test {
             ),
             "a Fault request must be refused, not rounded to Transmit: {:?}",
             result
+        );
+    }
+
+    /// A list control refuses a fraction instead of truncating it to one of
+    /// its options: 1.5 for Power would otherwise be Standby, and 0.5 for an
+    /// Off/On control Off. A whole number written with a fraction part of
+    /// zero is still that number.
+    #[test]
+    fn a_client_request_with_a_fraction_for_a_list_control_is_refused() {
+        let mut controls = test_controls();
+        controls.add(new_list(ControlId::DopplerAutoTrack, &["Off", "On"]));
+
+        // A number sent as text is read as that number, so it is refused too.
+        for (id, value) in [
+            (ControlId::Power, serde_json::json!(1.5)),
+            (ControlId::Power, serde_json::json!("1.5")),
+            (ControlId::DopplerAutoTrack, serde_json::json!(0.5)),
+        ] {
+            let result = request(&controls, ControlValue::new(id, value.clone()));
+            assert!(
+                matches!(
+                    result,
+                    Err(RadarError::ControlError(ControlError::Invalid(refused, _))) if refused == id
+                ),
+                "{id} {value}: {result:?}"
+            );
+        }
+        for value in [
+            serde_json::json!(1.0),
+            serde_json::json!("1.0"),
+            serde_json::json!("On"),
+        ] {
+            assert!(
+                request(
+                    &controls,
+                    ControlValue::new(ControlId::DopplerAutoTrack, value.clone())
+                )
+                .is_ok(),
+                "{value}"
+            );
+        }
+    }
+
+    /// A unitless number that steps by one, such as gain, refuses a fraction
+    /// as well rather than rounding it.
+    #[test]
+    fn a_client_request_with_a_fraction_for_a_whole_number_control_is_refused() {
+        let mut controls = test_controls();
+        controls.add(new_numeric(ControlId::Gain, 0., 100.));
+
+        let result = request(&controls, ControlValue::new(ControlId::Gain, 50.5.into()));
+        assert!(
+            matches!(
+                result,
+                Err(RadarError::ControlError(ControlError::Invalid(
+                    ControlId::Gain,
+                    _
+                )))
+            ),
+            "{result:?}"
+        );
+        assert!(request(&controls, ControlValue::new(ControlId::Gain, 50.into())).is_ok());
+    }
+
+    /// A list refuses a fraction whatever units the request names.
+    #[test]
+    fn a_fraction_for_a_list_control_is_refused_with_units() {
+        let controls = test_controls();
+        let cv = ControlValue {
+            units: Some(Units::Meters),
+            ..ControlValue::new(ControlId::Power, 1.5.into())
+        };
+        assert!(matches!(
+            request(&controls, cv),
+            Err(RadarError::ControlError(ControlError::Invalid(
+                ControlId::Power,
+                _
+            )))
+        ));
+    }
+
+    /// Garmin keeps its bearing alignment in radians, without units: a
+    /// fraction there is an ordinary angle.
+    #[test]
+    fn a_client_request_with_a_fraction_for_an_angle_in_radians_is_accepted() {
+        use std::f64::consts::PI;
+        let mut controls = test_controls();
+        controls.add(
+            new_numeric(ControlId::BearingAlignment, -PI, PI).wire_scale_factor(180. / PI, false),
+        );
+        let result = request(
+            &controls,
+            ControlValue::new(ControlId::BearingAlignment, 0.5.into()),
+        );
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// A range still takes a fraction, and is snapped to the nearest one the
+    /// radar offers.
+    #[test]
+    fn a_client_request_with_a_fraction_for_a_range_is_accepted() {
+        let controls = test_controls();
+        controls.add_valid_value(&ControlId::Range, 1852);
+        assert!(
+            request(
+                &controls,
+                ControlValue::new(ControlId::Range, 1851.5.into())
+            )
+            .is_ok()
         );
     }
 
