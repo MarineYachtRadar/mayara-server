@@ -477,6 +477,13 @@ pub fn set_static_nav(lat: f64, lon: f64, heading_rad: f64) {
     set_heading_true(Some(heading_rad), STATIC_SOURCE);
     store_cog(Some(heading_rad));
     store_sog(Some(0.0));
+    // Kept fresh by the periodic refresh, so the Furuno own-ship relay
+    // reports a fixed installation lying still, heading its way
+    update_external_nav(|nav| {
+        let now = std::time::Instant::now();
+        nav.cog = Some((heading_rad.rem_euclid(std::f64::consts::TAU), now));
+        nav.sog = Some((0.0, now));
+    });
 }
 
 ///
@@ -4230,6 +4237,19 @@ mod tests {
         assert_eq!(get_heading_magnetic(), None, "no vessel's magnetic heading");
         assert_eq!(get_cog(), Some(STATIC_HEADING));
         assert_eq!(get_sog(), Some(0.0));
+    }
+
+    /// A fixed installation reports its course and a speed of zero to
+    /// whoever reads course and speed from the external sources.
+    #[test]
+    fn a_static_position_reports_its_course_and_no_speed() {
+        let _globals = nav_globals();
+        set_static_nav(STATIC_LAT, STATIC_LON, STATIC_HEADING);
+
+        assert_eq!(
+            external_course_and_speed(),
+            (Some(STATIC_HEADING), Some(0.0))
+        );
     }
 
     /// An upstream dropping clears own-ship nav so a stale position stops
