@@ -32,6 +32,10 @@ use serde_json::Value;
 /// watchdog that decides it ticks at the same rate.
 const STAND_DOWN_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
+/// A silence after which a setting may have changed unheard: an HD radar
+/// reports its state every five seconds, so it missed at least two.
+const HD_SILENCE_LIMIT: Duration = Duration::from_secs(15);
+
 /// A scalar setting report: the 8-byte GMN header followed by the value.
 ///
 /// The radar sends the same logical setting as one, two or four bytes, and it
@@ -104,39 +108,76 @@ struct EnhancedSpokeHeader {
 #[derive(DekuRead, Debug, PartialEq)]
 #[deku(endian = "little")]
 struct HdSpokeHeader {
-    _packet_type: u32, //  0..4
-    _payload_len: u32, //  4..8
-    angle: u16,        //  8..10
-    scan_length: u16,  // 10..12
-    _u00: [u8; 4],     // 12..16
-    range_meters: u32, // 16..20, one less than the range it means
-    _u01: [u8; 32],    // 20..52
+    _packet_type: u32,    //  0..4
+    _payload_len: u32,    //  4..8
+    angle: u16,           //  8..10
+    scan_length: u16,     // 10..12
+    _u00: [u8; 4],        // 12..16
+    settings: HdSettings, // 16..52
 }
 
-/// The 48-byte HD state report (`0x02A5`). The bytes this leaves unread are
-/// undocumented rather than known to be empty.
+/// The 20-byte HD state report (`0x02A5`), of which the last 8 bytes are
+/// measurements mayara does not use.
 #[derive(DekuRead, Debug, PartialEq)]
 #[deku(endian = "little")]
-struct HdStatusReport {
-    _packet_type: u32,      //  0..4
-    _payload_len: u32,      //  4..8
-    scanner_state: u16,     //  8..10
-    warmup: u16,            // 10..12
-    range_meters: u32,      // 12..16, one less than the range it means
-    gain_level: u8,         // 16
-    gain_mode: u8,          // 17
-    _u00: [u8; 2],          // 18..20
-    sea_clutter_level: u8,  // 20
-    sea_clutter_mode: u8,   // 21
-    _u01: [u8; 2],          // 22..24
-    rain_clutter_level: u8, // 24
-    _u02: [u8; 3],          // 25..28
-    dome_offset: i16,       // 28..30
-    _u03: u8,               // 30
-    crosstalk_onoff: u8,    // 31
-    _u04: [u8; 8],          // 32..40
-    dome_speed: u8,         // 40
-    _u05: [u8; 7],          // 41..48
+struct HdStateReport {
+    _packet_type: u32,  //  0..4
+    _payload_len: u32,  //  4..8
+    scanner_state: u16, //  8..10
+    warmup: u16,        // 10..12, seconds
+}
+
+/// The 48-byte HD settings report (`0x02A7`).
+#[derive(DekuRead, Debug, PartialEq)]
+#[deku(endian = "little")]
+struct HdSettingsReport {
+    _packet_type: u32,    //  0..4
+    _payload_len: u32,    //  4..8
+    status: u16,          //  8..10, `HD_SETTINGS_VALID` once the rest counts
+    _u00: [u8; 2],        // 10..12
+    settings: HdSettings, // 12..48
+}
+
+/// The settings of an HD radar, which it sends in its settings report and
+/// again in the header of every spoke packet.
+#[derive(DekuRead, Debug, PartialEq)]
+#[deku(endian = "endian", ctx = "endian: deku::ctx::Endian")]
+struct HdSettings {
+    range_meters: u32,   //  0..4, one less than the range it means
+    gain_level: u8,      //  4
+    gain_auto: u8,       //  5
+    _u00: [u8; 2],       //  6..8
+    sea_level: u8,       //  8
+    sea_mode: u8,        //  9, 0 = manual, 1..=3 = auto calm, moderate, rough
+    _u01: [u8; 2],       // 10..12
+    rain_level: u8,      // 12
+    _u02: [u8; 3],       // 13..16
+    front_of_boat: i16,  // 16..18, half degrees, 0..720 or signed
+    ftc: u8,             // 18
+    crosstalk_onoff: u8, // 19
+    _u04: [u8; 8],       // 20..28
+    scan_speed: u8,      // 28
+    _u05: [u8; 7],       // 29..36
+}
+
+impl HdSettings {
+    fn range_meters(&self) -> Result<u32, Error> {
+        match self.range_meters.checked_add(1) {
+            Some(range) => Ok(range),
+            None => bail!("HD range out of bounds: {}", self.range_meters),
+        }
+    }
+
+    /// The bearing alignment in half degrees, -360 to +360.
+    fn bearing_alignment(&self) -> i16 {
+        const FULL_CIRCLE: i16 = HD_SPOKES_PER_REVOLUTION as i16;
+
+        if self.front_of_boat >= FULL_CIRCLE / 2 {
+            self.front_of_boat - FULL_CIRCLE
+        } else {
+            self.front_of_boat
+        }
+    }
 }
 
 /// Lookup table for converting raw wire pixel values to legend indices.
@@ -257,6 +298,11 @@ pub(crate) struct GarminReportReceiver {
     /// Whether the radar's broadcast range table has been applied.
     range_table_seen: bool,
 
+    /// Whether an HD radar has told us its settings, and whether to ask for
+    /// them now. It sends them only when they change or when asked.
+    hd_settings_seen: bool,
+    hd_settings_wanted: bool,
+
     // No-transmit sector state (antenna-level, not per-range).
     no_tx_1: PendingNoTxSector,
     no_tx_2: PendingNoTxSector,
@@ -363,6 +409,8 @@ impl GarminReportReceiver {
             capabilities,
             capabilities_seen: matches!(radar_type, GarminRadarType::HD),
             range_table_seen: false,
+            hd_settings_seen: false,
+            hd_settings_wanted: false,
             no_tx_1: PendingNoTxSector::default(),
             no_tx_2: PendingNoTxSector::default(),
         }
@@ -486,6 +534,18 @@ impl GarminReportReceiver {
         self.cdm_socket = Some(socket);
     }
 
+    /// Ask an HD radar for its settings report.
+    async fn request_hd_settings(&mut self) {
+        if crate::replay::is_active() {
+            return;
+        }
+        if let Some(sender) = self.command_sender.as_mut()
+            && let Err(e) = sender.request_settings_hd().await
+        {
+            log::debug!("{}: cannot ask for settings: {}", self.common.key, e);
+        }
+    }
+
     /// Take the radar's model name from its product data. True once it is in.
     fn process_cdm_reply(&mut self, packet: &[u8]) -> bool {
         let Some(name) = model_name_in_cdm_reply(packet) else {
@@ -534,6 +594,7 @@ impl GarminReportReceiver {
                         Ok((_len, _addr)) => {
                             // The report stream is shared by both ranges of a
                             // dual-range radar, so a report keeps both alive.
+                            self.note_silence(self.common.info.input_silence());
                             self.common.info.mark_input();
                             if let Some(ref cb) = self.common_b {
                                 cb.info.mark_input();
@@ -542,6 +603,9 @@ impl GarminReportReceiver {
                                 log::error!("{}: {}", self.common.key, e);
                             }
                             report_buf.clear();
+                            if std::mem::take(&mut self.hd_settings_wanted) {
+                                self.request_hd_settings().await;
+                            }
                         }
                         Err(e) => {
                             log::error!("{}: receive error: {}", self.common.key, e);
@@ -625,14 +689,27 @@ impl GarminReportReceiver {
                 Err(RadarError::Shutdown) => {
                     return Ok(());
                 }
-                _ => {
-                    self.report_socket = None;
-                    self.data_socket = None;
-                    self.cdm_socket = None;
-                }
+                _ => self.drop_sockets(),
             }
 
             sleep(Duration::from_millis(1000)).await;
+        }
+    }
+
+    /// Forgets the connection, and with it that an HD radar told us its
+    /// settings: a change made while we were not listening went unheard.
+    fn drop_sockets(&mut self) {
+        self.report_socket = None;
+        self.data_socket = None;
+        self.cdm_socket = None;
+        self.hd_settings_seen = false;
+    }
+
+    /// Has an HD radar tell its settings again when it was silent for long
+    /// before this report: it lost power, or we lost the network.
+    fn note_silence(&mut self, silence: Duration) {
+        if silence >= HD_SILENCE_LIMIT {
+            self.hd_settings_seen = false;
         }
     }
 
@@ -655,9 +732,11 @@ impl GarminReportReceiver {
             MSG_HD_SPOKE if self.radar_type == GarminRadarType::HD => {
                 self.process_hd_spoke(data)?;
             }
-            MSG_HD_STATE => self.process_hd_status(data)?,
-            MSG_HD_SETTINGS => {
-                log::trace!("{}: HD settings packet len={}", self.common.key, data.len());
+            MSG_HD_STATE if self.radar_type == GarminRadarType::HD => {
+                self.process_hd_state(data)?;
+            }
+            MSG_HD_SETTINGS if self.radar_type == GarminRadarType::HD => {
+                self.process_hd_settings(data)?;
             }
             // status reports
             MSG_RPM_MODE => self.process_scan_speed(data)?,
@@ -864,7 +943,7 @@ impl GarminReportReceiver {
         let header: HdSpokeHeader = decode_head(data)?;
         let angle = header.angle;
         let scan_length = header.scan_length as usize;
-        let range_meters = header.range_meters + 1;
+        let range_meters = header.settings.range_meters()?;
 
         log::trace!(
             "{}: HD spoke: angle={} scan_length={} range={}m data_len={}",
@@ -874,12 +953,6 @@ impl GarminReportReceiver {
             range_meters,
             data.len()
         );
-
-        if self.range_a.range_meters != range_meters {
-            self.range_a.range_meters = range_meters;
-            self.common
-                .set_value(&ControlId::Range, range_meters as f64);
-        }
 
         // HD packs 4 spokes per packet
         let spoke_data = &data[HD_SPOKE_HEADER_SIZE..];
@@ -894,6 +967,8 @@ impl GarminReportReceiver {
             );
             return Ok(());
         }
+
+        self.apply_hd_settings(&header.settings, range_meters);
 
         self.common.new_spoke_message();
 
@@ -983,43 +1058,25 @@ impl GarminReportReceiver {
         Ok(())
     }
 
-    fn process_hd_status(&mut self, data: &[u8]) -> Result<(), Error> {
-        let report: HdStatusReport = decode_head(data)?;
-
-        let scanner_state = report.scanner_state;
+    fn process_hd_state(&mut self, data: &[u8]) -> Result<(), Error> {
+        let report: HdStateReport = decode_head(data)?;
         let warmup = report.warmup;
-        let range_meters = report.range_meters + 1;
-        let gain_level = report.gain_level;
-        let gain_mode = report.gain_mode;
-        let sea_clutter_level = report.sea_clutter_level;
-        let sea_clutter_mode = report.sea_clutter_mode;
-        let rain_clutter_level = report.rain_clutter_level;
-        let dome_offset = report.dome_offset;
-        let crosstalk_onoff = report.crosstalk_onoff;
-        let dome_speed = report.dome_speed;
 
         log::debug!(
-            "{}: HD status: state={} warmup={} range={}m gain={}({}) sea={}({}) rain={} bearing={} ir={} speed={}",
+            "{}: HD state={} warmup={}",
             self.common.key,
-            scanner_state,
-            warmup,
-            range_meters,
-            gain_level,
-            gain_mode,
-            sea_clutter_level,
-            sea_clutter_mode,
-            rain_clutter_level,
-            dome_offset,
-            crosstalk_onoff,
-            dome_speed
+            report.scanner_state,
+            warmup
         );
 
-        // Update controls
-        let power = match scanner_state {
-            HD_STATE_WARMING_UP => Power::Preparing,
-            HD_STATE_STANDBY => Power::Standby,
-            HD_STATE_TRANSMIT => Power::Transmit,
-            HD_STATE_SPINNING_UP => Power::Preparing,
+        let power = match report.scanner_state {
+            HD_STATE_WARMING_UP
+            | HD_STATE_SENTRY_WARMING_UP
+            | HD_STATE_SPINNING_UP
+            | HD_STATE_SENTRY_SPINNING_UP => Power::Preparing,
+            HD_STATE_STANDBY | HD_STATE_SENTRY_STANDBY => Power::Standby,
+            HD_STATE_TRANSMIT | HD_STATE_SENTRY_TRANSMIT => Power::Transmit,
+            HD_STATE_FAULT => Power::Fault,
             _ => Power::Off,
         };
         self.note_reported_power(power);
@@ -1030,26 +1087,52 @@ impl GarminReportReceiver {
             warmup.min(u8::MAX as u16) as u8,
         );
 
+        // Repeat the request with every state report until the radar answers,
+        // as a plotter does: it may still be booting.
+        self.hd_settings_wanted = !self.hd_settings_seen;
+
+        Ok(())
+    }
+
+    fn process_hd_settings(&mut self, data: &[u8]) -> Result<(), Error> {
+        let report: HdSettingsReport = decode_head(data)?;
+
+        log::debug!("{}: HD settings: {:?}", self.common.key, report);
+        if report.status == HD_SETTINGS_VALID {
+            let range_meters = report.settings.range_meters()?;
+            self.apply_hd_settings(&report.settings, range_meters);
+        }
+
+        Ok(())
+    }
+
+    fn apply_hd_settings(&mut self, settings: &HdSettings, range_meters: u32) {
+        self.hd_settings_seen = true;
+
+        self.range_a.range_meters = range_meters;
+        self.common
+            .set_value(&ControlId::Range, range_meters as f64);
         self.common.set_value_auto(
             &ControlId::Gain,
-            gain_level as f64,
-            if gain_mode > 0 { 1 } else { 0 },
+            settings.gain_level as f64,
+            (settings.gain_auto != 0) as u8,
         );
         self.common.set_value_auto(
             &ControlId::Sea,
-            sea_clutter_level as f64,
-            if sea_clutter_mode == 2 { 1 } else { 0 },
+            settings.sea_level as f64,
+            (settings.sea_mode != 0) as u8,
         );
         self.common
-            .set_value(&ControlId::Rain, rain_clutter_level as f64);
+            .set_value(&ControlId::Rain, settings.rain_level as f64);
         self.common
-            .set_value(&ControlId::BearingAlignment, dome_offset as f64);
+            .set_value(&ControlId::BearingAlignment, settings.bearing_alignment());
+        self.common.set_value(&ControlId::Ftc, settings.ftc as f64);
+        self.common.set_value(
+            &ControlId::InterferenceRejection,
+            settings.crosstalk_onoff as f64,
+        );
         self.common
-            .set_value(&ControlId::InterferenceRejection, crosstalk_onoff as f64);
-        self.common
-            .set_value(&ControlId::ScanSpeed, dome_speed as f64);
-
-        Ok(())
+            .set_value(&ControlId::ScanSpeed, settings.scan_speed as f64);
     }
 
     // status handlers
@@ -1818,6 +1901,8 @@ fn unpack_hd_spoke(packed: &[u8], wire_to_legend: &WireToLegendTable) -> Generic
 mod tests {
     use super::*;
     use crate::brand::garmin::discovery::tests::FANTOM_18X_PRODUCT_DATA;
+    use crate::brand::garmin::tests::{RADAR, garmin_radar_at};
+    use clap::Parser;
 
     fn cdm_packet(packet_type: u32, payload: &[u8]) -> Vec<u8> {
         let header = GmnHeader {
@@ -2021,39 +2106,158 @@ mod tests {
 
         assert_eq!(header.angle, 359);
         assert_eq!(header.scan_length, 1008);
-        assert_eq!(header.range_meters + 1, 5556);
+        assert_eq!(header.settings.range_meters().unwrap(), 5556);
     }
 
     #[test]
-    fn hd_status_report_reads_its_fields() {
-        let mut bytes = [0u8; 48];
-        bytes[0..4].copy_from_slice(&MSG_HD_STATE.to_le_bytes());
-        bytes[8..10].copy_from_slice(&HD_STATE_TRANSMIT.to_le_bytes());
-        bytes[10..12].copy_from_slice(&90u16.to_le_bytes());
-        bytes[12..16].copy_from_slice(&1851u32.to_le_bytes());
-        bytes[16] = 200; // gain level
-        bytes[17] = 1; // gain mode
-        bytes[20] = 51; // sea level
-        bytes[21] = 2; // sea mode: auto
-        bytes[24] = 77; // rain
-        bytes[28..30].copy_from_slice(&(-15i16).to_le_bytes());
-        bytes[31] = 1; // crosstalk
-        bytes[40] = 2; // dome speed
+    fn hd_state_report_reads_its_fields() {
+        let bytes = HD_STATE;
 
-        let report: HdStatusReport = decode_head(&bytes).unwrap();
+        let report: HdStateReport = decode_head(&bytes).unwrap();
 
         assert_eq!(report.scanner_state, HD_STATE_TRANSMIT);
-        assert_eq!(report.warmup, 90);
-        assert_eq!(report.range_meters + 1, 1852);
-        assert_eq!(report.gain_level, 200);
-        assert_eq!(report.gain_mode, 1);
-        assert_eq!(report.sea_clutter_level, 51);
-        assert_eq!(report.sea_clutter_mode, 2);
-        assert_eq!(report.rain_clutter_level, 77);
-        assert_eq!(report.dome_offset, -15);
-        assert_eq!(report.crosstalk_onoff, 1);
-        assert_eq!(report.dome_speed, 2);
-        assert!(decode_head::<HdStatusReport>(&bytes[..47]).is_err());
+        assert_eq!(report.warmup, 0);
+    }
+
+    /// A GMR 18 HD's settings report, sent when its plotter switched to 6 NM.
+    const HD_SETTINGS: [u8; 48] = [
+        0xa7, 0x02, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, // header
+        0x02, 0x00, 0x4b, 0xb1, 0x67, 0x2b, 0x00, 0x00, // status, range
+        0x41, 0x01, 0x00, 0x00, 0x21, 0x01, 0xe7, 0x31, // gain, sea
+        0x00, 0x00, 0x84, 0x33, 0x1a, 0x00, 0x00, 0x01, // rain, bearing
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x05, 0x0f, 0x00, //
+        0x00, 0xa8, 0x4b, 0x31, 0x52, 0x06, 0x01, 0x00, // scan speed
+    ];
+
+    /// The same radar's state report while transmitting.
+    const HD_STATE: [u8; 20] = [
+        0xa5, 0x02, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, // header
+        0x04, 0x00, 0x00, 0x00, 0x1b, 0x00, 0x4c, 0x02, 0xf2, 0x07, 0x90, 0x01,
+    ];
+
+    fn hd_receiver() -> GarminReportReceiver {
+        let args = Cli::parse_from(["mayara-server"]);
+        let radars = SharedRadars::new();
+        let info = garmin_radar_at(&radars, &args, RADAR);
+        GarminReportReceiver::new(&args, info, radars)
+    }
+
+    #[tokio::test]
+    async fn an_hd_radar_is_asked_for_its_settings_again_after_a_lost_connection() {
+        let mut receiver = hd_receiver();
+        receiver.process_report(&HD_STATE).unwrap();
+        assert!(receiver.hd_settings_wanted);
+
+        receiver.process_report(&HD_SETTINGS).unwrap();
+        receiver.process_report(&HD_STATE).unwrap();
+        assert!(!receiver.hd_settings_wanted, "it told us already");
+
+        receiver.drop_sockets();
+        receiver.process_report(&HD_STATE).unwrap();
+        assert!(receiver.hd_settings_wanted);
+    }
+
+    #[tokio::test]
+    async fn an_hd_radar_is_asked_for_its_settings_again_after_a_silence() {
+        let mut receiver = hd_receiver();
+        receiver.process_report(&HD_SETTINGS).unwrap();
+
+        receiver.note_silence(Duration::from_secs(5));
+        receiver.process_report(&HD_STATE).unwrap();
+        assert!(!receiver.hd_settings_wanted, "the usual pace of reports");
+
+        receiver.note_silence(HD_SILENCE_LIMIT);
+        receiver.process_report(&HD_STATE).unwrap();
+        assert!(receiver.hd_settings_wanted);
+
+        receiver.process_report(&HD_SETTINGS).unwrap();
+        receiver.process_report(&HD_STATE).unwrap();
+        assert!(!receiver.hd_settings_wanted, "it answered");
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_hd_range_still_answers_a_client() {
+        let mut receiver = hd_receiver();
+        receiver.process_report(&HD_SETTINGS).unwrap();
+        let controls = receiver.common.info.controls.clone();
+        controls.set_refresh(&ControlId::Range);
+
+        receiver.process_report(&HD_SETTINGS).unwrap();
+
+        let range = controls.get(&ControlId::Range).unwrap();
+        assert_eq!(range.value, Some(6. * 1852.));
+        assert!(!range.needs_refresh, "the client still waits for the range");
+    }
+
+    #[tokio::test]
+    async fn an_impossible_hd_range_is_refused() {
+        let mut receiver = hd_receiver();
+        let mut bytes = HD_SETTINGS;
+        bytes[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+
+        assert!(receiver.process_report(&bytes).is_err());
+        assert!(!receiver.hd_settings_seen);
+    }
+
+    #[tokio::test]
+    async fn an_hd_spoke_tells_the_settings_unless_it_is_cut_short() {
+        const SCAN_LENGTH: u16 = 1008;
+        let mut receiver = hd_receiver();
+        let mut spoke = vec![0u8; HD_SPOKE_HEADER_SIZE + SCAN_LENGTH as usize];
+        spoke[0..4].copy_from_slice(&MSG_HD_SPOKE.to_le_bytes());
+        spoke[10..12].copy_from_slice(&SCAN_LENGTH.to_le_bytes());
+        // A spoke header ends in the same settings as the settings report.
+        spoke[16..HD_SPOKE_HEADER_SIZE].copy_from_slice(&HD_SETTINGS[12..]);
+
+        receiver
+            .process_hd_spoke(&spoke[..spoke.len() - 1])
+            .unwrap();
+        assert!(!receiver.hd_settings_seen);
+
+        receiver.process_hd_spoke(&spoke).unwrap();
+        assert!(receiver.hd_settings_seen);
+    }
+
+    #[tokio::test]
+    async fn another_kind_of_garmin_ignores_hd_reports() {
+        let mut receiver = hd_receiver();
+        receiver.radar_type = GarminRadarType::XHD;
+        receiver.process_report(&HD_STATE).unwrap();
+        receiver.process_report(&HD_SETTINGS).unwrap();
+
+        assert!(!receiver.hd_settings_wanted);
+        assert!(!receiver.hd_settings_seen);
+    }
+
+    #[test]
+    fn hd_settings_report_reads_its_fields() {
+        let bytes = HD_SETTINGS;
+
+        let report: HdSettingsReport = decode_head(&bytes).unwrap();
+
+        assert_eq!(report.status, HD_SETTINGS_VALID);
+        let settings = report.settings;
+        assert_eq!(settings.range_meters().unwrap(), 6 * 1852);
+        assert_eq!((settings.gain_level, settings.gain_auto), (65, 1));
+        assert_eq!((settings.sea_level, settings.sea_mode), (33, 1));
+        assert_eq!(settings.rain_level, 0);
+        assert_eq!(settings.bearing_alignment(), 26);
+        assert_eq!(settings.ftc, 0);
+        assert_eq!(settings.crosstalk_onoff, 1);
+        assert_eq!(settings.scan_speed, 0);
+        assert!(decode_head::<HdSettingsReport>(&bytes[..47]).is_err());
+    }
+
+    /// An alignment to port comes as a negative number or as one past half a
+    /// revolution.
+    #[test]
+    fn hd_bearing_alignment_is_in_half_degrees() {
+        for (wire, half_degrees) in [(0i16, 0), (26, 26), (-30, -30), (690, -30)] {
+            let mut bytes = [0u8; 48];
+            bytes[28..30].copy_from_slice(&wire.to_le_bytes());
+            let report: HdSettingsReport = decode_head(&bytes).unwrap();
+            assert_eq!(report.settings.bearing_alignment(), half_degrees, "{wire}");
+        }
     }
 
     fn identity_lookup() -> WireToLegendTable {
