@@ -8,7 +8,7 @@ use crate::{
     radar::RadarInfo,
     radar::settings::{
         AutomaticValue, ControlBuilder, ControlId, HAS_AUTO_NOT_ADJUSTABLE, SharedControls,
-        new_auto, new_auto_standby, new_list, new_numeric, new_sector, new_string,
+        new_auto, new_auto_standby, new_button, new_list, new_numeric, new_sector, new_string,
     },
     radar::units::Units,
     stream::SignalKDelta,
@@ -140,6 +140,9 @@ pub(crate) fn update_when_model_known(
     }
 
     if model.is_halo() {
+        // Confirmed for HALO in both MFD generations; a BR24/3G/4G is
+        // left out until one is seen to take it
+        controls.add(new_button(ControlId::RestoreDefaults));
         controls.add(new_list(ControlId::Mode, HaloMode::VARIANTS));
         controls.add(new_list(
             ControlId::AccentLight,
@@ -311,6 +314,24 @@ mod tests {
         let tx = tokio::sync::broadcast::Sender::new(1);
         let controls = new("nav1234".to_string(), tx, &args, None);
         assert_eq!(controls.auto_standby(), Some(Duration::from_secs(60)));
+    }
+
+    /// Restore defaults is offered where the plotters are seen to send it:
+    /// on every HALO, and not on the older radomes.
+    #[test]
+    fn restore_defaults_is_offered_on_a_halo() {
+        for (model, offered) in [
+            (Model::Halo20Plus, true),
+            (Model::Halo3000, true),
+            (Model::Gen4, false),
+            (Model::BR24, false),
+        ] {
+            assert_eq!(
+                controls_for(model, None).contains_key(&ControlId::RestoreDefaults),
+                offered,
+                "{model}"
+            );
+        }
     }
 
     fn controls_for(model: Model, caps: Option<&[u8]>) -> SharedControls {
