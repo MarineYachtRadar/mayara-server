@@ -661,7 +661,7 @@ impl RadarInfo {
         let sk_client_tx = radars.radars.read().unwrap().sk_client_tx.clone();
         let controls = controls_fn(key.clone(), sk_client_tx);
         if sparse_spokes {
-            controls.add_spoke_processing();
+            controls.add_spoke_processing(true);
         }
 
         let info = RadarInfo {
@@ -886,13 +886,12 @@ impl RadarInfo {
     }
 
     /// Resample the picture clients get onto `picture`. Its coarser grids
-    /// send fewer spokes than it declares.
+    /// send fewer spokes than it declares, always far apart, so a client
+    /// fills the angles between them: Clean is not offered.
     pub(crate) fn set_picture(&mut self, picture: Picture) {
         self.picture = Some(picture);
-        if !self.sparse_spokes {
-            self.sparse_spokes = true;
-            self.controls.add_spoke_processing();
-        }
+        self.sparse_spokes = true;
+        self.controls.add_spoke_processing(false);
     }
 
     /// Whether mayara resamples the picture clients get.
@@ -3955,7 +3954,29 @@ mod tests {
             (2048, 512)
         );
         assert!(info.sparse_spokes);
-        assert!(info.controls.get(&ControlId::SpokeProcessing).is_some());
+    }
+
+    /// The spokes of a picture are always far apart, so they are drawn
+    /// filled: smoothed by default, and Clean is not on offer.
+    #[test]
+    fn a_picture_is_drawn_filled() {
+        use crate::radar::settings::SPOKE_PROCESSING_SMOOTH;
+        const CLEAN: i32 = 0;
+        let (common, _) = picture_rig(0);
+        let controls = &common.info.controls;
+        let spoke_processing = controls.get(&ControlId::SpokeProcessing).unwrap();
+
+        assert_eq!(controls.spoke_processing(), SPOKE_PROCESSING_SMOOTH);
+        assert!(
+            !spoke_processing
+                .item()
+                .valid_values
+                .clone()
+                .unwrap()
+                .contains(&CLEAN)
+        );
+        controls.set_spoke_processing(CLEAN);
+        assert_eq!(controls.spoke_processing(), SPOKE_PROCESSING_SMOOTH);
     }
 
     #[test]

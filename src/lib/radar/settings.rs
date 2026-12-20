@@ -2056,21 +2056,34 @@ impl SharedControls {
     }
 
     /// Spoke processing exists for a radar that reports more spokes than it
-    /// sends; one that sends every spoke is drawn as it arrives.
-    pub(crate) fn add_spoke_processing(&self) {
-        let (id, control) = new_list(
+    /// sends; one that sends every spoke is drawn as it arrives. Clean draws
+    /// only the spokes sent, which is no choice where they are always far
+    /// apart.
+    pub(crate) fn add_spoke_processing(&self, offer_clean: bool) {
+        let mut builder = new_list(
             ControlId::SpokeProcessing,
             &["Clean", "Fill", "Reduce", "Smooth"],
-        )
-        .take();
+        );
+        if !offer_clean {
+            builder = builder
+                .set_valid_values(SPOKE_PROCESSING_FILLED.to_vec())
+                .default_value(SPOKE_PROCESSING_SMOOTH as f64);
+        }
+        let (id, control) = builder.take();
         // Straight into the map: a display setting stays settable on a replay.
         self.controls.write().unwrap().controls.insert(id, control);
     }
 
-    /// No-op on a radar that does not offer the control.
+    /// No-op on a radar that does not offer the control or that value.
     pub fn set_spoke_processing(&self, value: i32) {
         let mut locked = self.controls.write().unwrap();
-        if let Some(control) = locked.controls.get_mut(&ControlId::SpokeProcessing) {
+        if let Some(control) = locked.controls.get_mut(&ControlId::SpokeProcessing)
+            && control
+                .item
+                .valid_values
+                .as_ref()
+                .is_none_or(|valid| valid.contains(&value))
+        {
             let _ = control.set(value as f64, None, None, None);
         }
     }
@@ -3018,6 +3031,11 @@ const AUTO_STANDBY_CHOICES: [(&str, Option<Duration>); 5] = [
     ("30 min", Some(Duration::from_secs(30 * 60))),
 ];
 pub(crate) const DEFAULT_AUTO_STANDBY: usize = 1;
+
+/// Spoke processing that fills the angles between the spokes sent: all but
+/// Clean, which leaves them empty. Smooth draws far-apart spokes nicest.
+pub(crate) const SPOKE_PROCESSING_SMOOTH: i32 = 3;
+const SPOKE_PROCESSING_FILLED: [i32; 3] = [1, 2, SPOKE_PROCESSING_SMOOTH];
 
 // RangeUnits values. Every brand with the control offers nautical and
 // metric; statute miles and kiloyards only where the radar ranges in them.

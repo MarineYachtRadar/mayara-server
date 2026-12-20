@@ -1565,6 +1565,9 @@ function setControlValue(cv) {
       if (cv.id === "spokeProcessing" && window.ppi?.setProcessingMode) {
         window.ppi.setProcessingMode(SpokeProcessingMode.fromIndex(cv.value));
       }
+      if (cv.id === "imageResolution" && window.ppi?.setImageResolution) {
+        window.ppi.setImageResolution(cv.value);
+      }
 
       // Handle allowed/disallowed state
       if (cv.hasOwnProperty("allowed")) {

@@ -647,26 +647,44 @@ class PPI {
           `spokes: ${this.spokesPerRevolution}, reported: ${this.reportedSpokesPerRevolution}`
       );
 
-      // If switching away from reduce mode, restore original spoke count
-      if (
-        this.spokesPerRevolution !== this.reportedSpokesPerRevolution &&
-        this.reportedSpokesPerRevolution > 0
-      ) {
-        console.log(
-          `PPI: Restoring spoke count from ${this.spokesPerRevolution} to ${this.reportedSpokesPerRevolution}`
-        );
-        this.spokesPerRevolution = this.reportedSpokesPerRevolution;
-        this.data = new Uint8Array(this.spokesPerRevolution * this.maxspokelength);
-
-        if (this.renderer && this.renderer.setSpokes) {
-          this.renderer.setSpokes(this.spokesPerRevolution, this.maxspokelength);
-        }
-      }
-
       this.processingMode = mode;
-      this.#createSpokeProcessor();
-      this.clearRadarDisplay();
+      this.#restartSpokeProcessing();
     }
+  }
+
+  /**
+   * A radar whose picture mayara resamples sends another number of spokes a
+   * turn when its image resolution changes, so spoke processing that counted
+   * them counts again.
+   */
+  setImageResolution(resolution) {
+    const changed =
+      this.imageResolution !== undefined && this.imageResolution !== resolution;
+    this.imageResolution = resolution;
+    if (changed) {
+      this.#restartSpokeProcessing();
+    }
+  }
+
+  #restartSpokeProcessing() {
+    // A reduced buffer goes back to a row per reported spoke
+    if (
+      this.spokesPerRevolution !== this.reportedSpokesPerRevolution &&
+      this.reportedSpokesPerRevolution > 0
+    ) {
+      console.log(
+        `PPI: Restoring spoke count from ${this.spokesPerRevolution} to ${this.reportedSpokesPerRevolution}`
+      );
+      this.spokesPerRevolution = this.reportedSpokesPerRevolution;
+      this.data = new Uint8Array(this.spokesPerRevolution * this.maxspokelength);
+
+      if (this.renderer && this.renderer.setSpokes) {
+        this.renderer.setSpokes(this.spokesPerRevolution, this.maxspokelength);
+      }
+    }
+
+    this.#createSpokeProcessor();
+    this.clearRadarDisplay();
   }
 
   setGuardZone(index, zone) {

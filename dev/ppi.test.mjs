@@ -20,14 +20,19 @@ function countedDisplay(mode) {
   ppi.powerMode = "transmit";
   ppi.setSpokes(REPORTED, 1, true);
   ppi.waitForRotation = false;
+  countSpokes(ppi, STEP);
+  return ppi;
+}
+
+// Send every `step`th angle until the display has counted them.
+function countSpokes(ppi, step) {
   for (let sweep = 0; !ppi.spokeProcessor.isCalibrated(); sweep++) {
     assert.ok(sweep < 4, "the spokes are never counted");
-    for (let angle = 0; angle < REPORTED; angle += STEP) {
+    for (let angle = 0; angle < REPORTED; angle += step) {
       ppi.drawSpoke({ angle, range: 1852, data: new Uint8Array([5]) });
       if (ppi.spokeProcessor.isCalibrated()) break;
     }
   }
-  return ppi;
 }
 
 test("The buffer shrinks to the spokes the radar sends", async () => {
@@ -46,3 +51,17 @@ for (const mode of ["clean", "fill", "reduce"]) {
     assert.equal(ppi.data.length, REPORTED);
   });
 }
+
+test("A new image resolution has the spokes counted again", async () => {
+  const ppi = countedDisplay("smooth");
+  ppi.setImageResolution(0);
+  await timers();
+  assert.equal(ppi.spokesPerRevolution, REPORTED / STEP);
+
+  ppi.setImageResolution(2);
+  countSpokes(ppi, STEP / 4);
+  await timers();
+
+  assert.equal(ppi.spokesPerRevolution, (REPORTED / STEP) * 4);
+  assert.equal(ppi.data.length, (REPORTED / STEP) * 4);
+});

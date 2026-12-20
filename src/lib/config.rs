@@ -1181,11 +1181,9 @@ mod tests {
             grid: FINE,
             resolutions: &[("Native", None), ("Fine", Some(FINE))],
         });
-        info.controls.set_spoke_processing(FILL);
         info
     }
 
-    const CLEAN: i32 = 0;
     const FILL: i32 = 1;
     const SMOOTH: i32 = 3;
 
@@ -1203,7 +1201,7 @@ mod tests {
     /// Settings from before a Quantum's picture was resampled hold the Clean
     /// every radar saved, which would leave its native picture full of gaps.
     #[test]
-    fn a_picture_keeps_fill_over_the_clean_every_radar_saved() {
+    fn a_picture_keeps_its_default_over_the_clean_every_radar_saved() {
         let mut info = radar_with_a_picture();
 
         let p = restored(
@@ -1211,9 +1209,9 @@ mod tests {
             r#"{"id": 1, "user_name": "", "spoke_processing": 0}"#,
         );
 
-        assert_eq!(info.controls.spoke_processing(), FILL);
+        assert_eq!(info.controls.spoke_processing(), SMOOTH);
         let saved = serde_json::to_string(&p.config.radars[&info.key()]).unwrap();
-        assert!(saved.contains(r#""spoke_processing_mode":1"#), "{saved}");
+        assert!(saved.contains(r#""spoke_processing_mode":3"#), "{saved}");
         assert!(!saved.contains(r#""spoke_processing":"#), "{saved}");
     }
 
@@ -1236,10 +1234,23 @@ mod tests {
 
         restored(
             &mut info,
+            r#"{"id": 1, "user_name": "", "spoke_processing_mode": 1}"#,
+        );
+
+        assert_eq!(info.controls.spoke_processing(), FILL);
+    }
+
+    /// A picture offers no Clean, so a Clean saved for it is not taken up.
+    #[test]
+    fn a_picture_never_restores_clean() {
+        let mut info = radar_with_a_picture();
+
+        restored(
+            &mut info,
             r#"{"id": 1, "user_name": "", "spoke_processing_mode": 0}"#,
         );
 
-        assert_eq!(info.controls.spoke_processing(), CLEAN);
+        assert_eq!(info.controls.spoke_processing(), SMOOTH);
     }
 
     /// install does.
