@@ -100,20 +100,26 @@ pub(crate) fn new(
             .build(&mut controls);
 
         if capabilities.has(super::capabilities::cap::FRONT_OF_BOAT) {
+            let steps_per_degree = match radar_type {
+                GarminRadarType::HD => 2.,
+                _ => 1.,
+            };
             new_numeric(ControlId::BearingAlignment, -PI, PI)
-                .wire_scale_factor(180. / PI, false)
+                .wire_scale_factor(steps_per_degree * 180. / PI, true)
                 .build(&mut controls);
         }
 
-        if capabilities.has(super::capabilities::cap::PARK_POSITION) {
+        if capabilities.has(super::capabilities::cap::PARK_POSITION)
+            && radar_type == GarminRadarType::XHD
+        {
             new_numeric(ControlId::ParkPosition, -PI, PI)
-                .wire_scale_factor(180. / PI, false)
+                .wire_scale_factor(180. / PI, true)
                 .build(&mut controls);
         }
 
         // AFC tune: auto/manual mode. The trigger (0x092f) is sent
         // when transitioning from auto to manual.
-        if capabilities.has_afc() {
+        if capabilities.has_afc() && radar_type == GarminRadarType::XHD {
             new_auto(ControlId::Tune, 0., 100., HAS_AUTO_NOT_ADJUSTABLE).build(&mut controls);
         }
 
@@ -125,15 +131,25 @@ pub(crate) fn new(
         if capabilities.has(super::capabilities::cap::DITHER_MODE)
             || capabilities.has(super::capabilities::cap::NOISE_BLANKER_MODE)
         {
-            new_numeric(ControlId::InterferenceRejection, 0., 100.).build(&mut controls);
+            match radar_type {
+                GarminRadarType::HD => {
+                    new_list(ControlId::InterferenceRejection, &["Off", "On"]).build(&mut controls)
+                }
+                _ => new_numeric(ControlId::InterferenceRejection, 0., 100.).build(&mut controls),
+            };
         }
 
         if capabilities.has(super::capabilities::cap::RPM_MODE) {
-            new_numeric(ControlId::ScanSpeed, 0., 10.).build(&mut controls);
+            match radar_type {
+                GarminRadarType::HD => {
+                    new_list(ControlId::ScanSpeed, &["Normal", "Fast"]).build(&mut controls)
+                }
+                _ => new_numeric(ControlId::ScanSpeed, 0., 10.).build(&mut controls),
+            };
         }
 
         if radar_type == GarminRadarType::HD {
-            new_list(ControlId::TargetExpansion, &["Off", "On"]).build(&mut controls);
+            new_list(ControlId::Ftc, &["Off", "Low", "Medium", "High"]).build(&mut controls);
         }
 
         if capabilities.has_no_tx_zone_1() && radar_type == GarminRadarType::XHD {
@@ -222,6 +238,69 @@ mod tests {
     use clap::Parser;
     use serde_json::json;
     use std::time::Duration;
+
+    /// An HD only offers what mayara can set on it, and its switches as lists
+    /// of the values it knows.
+    #[test]
+    fn hd_offers_the_controls_it_honours() {
+        let args = Cli::parse_from(["mayara-server"]);
+        let tx = tokio::sync::broadcast::Sender::new(1);
+        let caps = GarminCapabilities::for_legacy_hd();
+        let hd = new(
+            "gar1234".to_string(),
+            tx,
+            &args,
+            GarminRadarType::HD,
+            &caps,
+            false,
+        );
+        for id in [
+            ControlId::ParkPosition,
+            ControlId::Tune,
+            ControlId::TargetExpansion,
+        ] {
+            assert!(!hd.contains_key(&id), "{id}");
+        }
+        for (id, highest) in [
+            (ControlId::InterferenceRejection, 1),
+            (ControlId::ScanSpeed, 1),
+            (ControlId::Ftc, 3),
+        ] {
+            hd.set_value_auto_enabled(&id, highest, None, None).unwrap();
+            assert!(
+                hd.set_value_auto_enabled(&id, highest + 1, None, None)
+                    .is_err(),
+                "{id}"
+            );
+        }
+    }
+
+    /// An alignment is kept to the step the radar has, not to whole radians.
+    #[test]
+    fn bearing_alignment_keeps_its_degrees() {
+        let args = Cli::parse_from(["mayara-server"]);
+        let every_capability = GarminCapabilities::parse(&[0xff; 48]).unwrap();
+        for (radar_type, wire, degrees) in [
+            (GarminRadarType::HD, 27., 13.5f64),
+            (GarminRadarType::XHD, -13., -13.),
+        ] {
+            let tx = tokio::sync::broadcast::Sender::new(1);
+            let controls = new(
+                "gar1234".to_string(),
+                tx,
+                &args,
+                radar_type,
+                &every_capability,
+                false,
+            );
+            let id = ControlId::BearingAlignment;
+            controls
+                .set_value_auto_enabled(&id, wire, None, None)
+                .unwrap();
+            let value = controls.get(&id).unwrap().value.unwrap();
+            assert!((value.to_degrees() - degrees).abs() < 1e-6, "{value}");
+        }
+    }
 
     /// The receiver sends a Standby for a transmit that was ours while
     /// standing down, so the control is offered on every Garmin, enabled at

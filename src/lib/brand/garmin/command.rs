@@ -109,6 +109,13 @@ impl Command {
         self.send_9(MSG_TRANSMIT_MODE, if on { 1 } else { 0 }).await
     }
 
+    /// Ask an HD radar for its settings report.
+    pub(crate) async fn request_settings_hd(&mut self) -> io::Result<()> {
+        let buf = build_request(CMD_HD_REQUEST_SETTINGS);
+        self.ensure_socket().await?.send(&buf).await?;
+        Ok(())
+    }
+
     async fn set_range_hd(&mut self, meters: u32) -> io::Result<()> {
         // HD wire encodes meters - 1.
         self.send_12(CMD_HD_SET_RANGE_A, meters.saturating_sub(1))
@@ -161,9 +168,7 @@ impl Command {
     }
 
     async fn set_bearing_alignment_hd(&mut self, radians: f64) -> io::Result<()> {
-        // HD: signed 16-bit degrees on the wire.
-        let degrees = radians.to_degrees() as i16;
-        self.send_10(CMD_HD_SET_BEARING_ALIGNMENT, degrees as u16)
+        self.send_10(CMD_HD_SET_BEARING_ALIGNMENT, hd_bearing_alignment(radians))
             .await
     }
 
@@ -177,7 +182,7 @@ impl Command {
     }
 
     async fn set_interference_hd(&mut self, value: u8) -> io::Result<()> {
-        // HD interference rejection is the dither toggle (0x02BE).
+        // HD interference rejection is the dither toggle.
         self.send_9(CMD_HD_SET_DITHER, value).await
     }
 
@@ -206,17 +211,13 @@ impl Command {
     }
 
     async fn set_sea_hd(&mut self, auto: bool, value: u8) -> io::Result<()> {
-        let buf = encode(&CommandSeaHd {
-            header: GmnHeader {
-                packet_type: CMD_HD_SET_SEA,
-                payload_len: PAYLOAD_LEN_SEA_HD,
-            },
-            gain: value as u32,
-            mode: if auto { 2 } else { 1 },
-        });
-        let socket = self.ensure_socket().await?;
-        socket.send(&buf).await?;
-        Ok(())
+        // As a plotter does: sea clutter has a switch of its own.
+        self.send_12(
+            CMD_HD_SWITCH,
+            u32::from_le_bytes([HD_SWITCH_SEA_CLUTTER, 1, 0, 0]),
+        )
+        .await?;
+        self.send_12(CMD_HD_SET_SEA, hd_sea(auto, value)).await
     }
 
     async fn set_sea(&mut self, auto: bool, auto_level: u8, value: u8) -> io::Result<()> {
@@ -245,7 +246,6 @@ impl Command {
     }
 
     async fn set_scan_speed_hd(&mut self, value: u8) -> io::Result<()> {
-        // HD scan speed is the RPM mode toggle (0x02B9, 0=normal, 1=slow).
         self.send_9(CMD_HD_SET_RPM_MODE, value).await
     }
 
@@ -254,24 +254,8 @@ impl Command {
         self.send_9(MSG_RPM_MODE, value * 2).await
     }
 
-    async fn set_target_expansion_hd(&mut self, on: bool) -> io::Result<()> {
-        // We model FTC as a simple on/off list control, so the gain byte is
-        // fixed to a mid-range value (matches what radar_pi sends when
-        // toggled).
-        const FTC_GAIN: u8 = 50;
-
-        let buf = encode(&CommandTargetExpansionHd {
-            header: GmnHeader {
-                packet_type: CMD_HD_SET_FTC,
-                payload_len: PAYLOAD_LEN_FTC_HD,
-            },
-            gain: FTC_GAIN,
-            on: if on { 1 } else { 0 },
-        });
-        let socket = self.ensure_socket().await?;
-        socket.send(&buf).await?;
-        log::debug!("Garmin {}: sent FTC command on={}", self.radar_type, on);
-        Ok(())
+    async fn set_ftc_hd(&mut self, value: u8) -> io::Result<()> {
+        self.send_9(CMD_HD_SET_FTC, value).await
     }
 
     async fn set_sentry_mode(&mut self, on: bool) -> io::Result<()> {
@@ -445,9 +429,7 @@ impl CommandSender for Command {
                 self.set_no_transmit_zone(NoTxZone::Two, enabled, start_rad, end_rad)
                     .await
             }
-            (ControlId::TargetExpansion, GarminRadarType::HD) => {
-                self.set_target_expansion_hd(value != 0).await
-            }
+            (ControlId::Ftc, GarminRadarType::HD) => self.set_ftc_hd(value as u8).await,
             (ControlId::TargetExpansion, GarminRadarType::XHD) => {
                 // Pulse expansion (xHD2+): on/off
                 let msg = if self.range_b {
@@ -545,11 +527,24 @@ const PAYLOAD_LEN_U8: u32 = 1;
 const PAYLOAD_LEN_U16: u32 = 2;
 const PAYLOAD_LEN_U32: u32 = 4;
 
-/// `0x02B5` carries a gain and a mode, both u32.
-const PAYLOAD_LEN_SEA_HD: u32 = 8;
+/// The sea clutter setting in a `CMD_HD_SWITCH` command.
+const HD_SWITCH_SEA_CLUTTER: u8 = 0;
 
-/// `0x02FC` carries a gain byte and an on/off byte.
-const PAYLOAD_LEN_FTC_HD: u32 = 2;
+/// The gain and mode a plotter sends for automatic sea clutter, calm sea.
+const HD_SEA_AUTO_CALM: [u8; 2] = [33, 1];
+
+/// The payload of `CMD_HD_SET_SEA`.
+fn hd_sea(auto: bool, value: u8) -> u32 {
+    let [gain, mode] = if auto { HD_SEA_AUTO_CALM } else { [value, 0] };
+    u32::from_le_bytes([gain, mode, 0, 0])
+}
+
+/// A bearing alignment in half degrees, where one to port counts back from a
+/// full revolution.
+fn hd_bearing_alignment(radians: f64) -> u16 {
+    let half_degrees = (radians.to_degrees() * 2.).round() as i32;
+    half_degrees.rem_euclid(HD_SPOKES_PER_REVOLUTION as i32) as u16
+}
 
 /// A command frame carrying one byte: `[u32 packet_type][u32 len=1][u8]`.
 ///
@@ -579,23 +574,12 @@ struct CommandU32 {
     value: u32,
 }
 
-/// `0x02B5` — HD sea clutter, the one command with an 8-byte payload.
-#[derive(DekuWrite, Debug, PartialEq)]
-#[deku(endian = "little")]
-struct CommandSeaHd {
-    header: GmnHeader,
-    gain: u32,
-    mode: u32,
-}
-
-/// `0x02FC` — HD FTC, whose payload is a gain byte the radar expects even
-/// though mayara models FTC as a plain on/off control.
-#[derive(DekuWrite, Debug, PartialEq)]
-#[deku(endian = "little")]
-struct CommandTargetExpansionHd {
-    header: GmnHeader,
-    gain: u8,
-    on: u8,
+/// Build a command frame without a payload: `[u32 LE packet_type][u32 LE len=0]`.
+fn build_request(packet_type: u32) -> Vec<u8> {
+    encode(&GmnHeader {
+        packet_type,
+        payload_len: 0,
+    })
 }
 
 /// Build a 9-byte command frame: `[u32 LE packet_type][u32 LE len=1][u8 value]`.
@@ -659,51 +643,28 @@ mod tests {
     }
 
     #[test]
-    fn hd_sea_frame_layout() {
-        // 0x02B5 is the one command with an 8-byte payload: gain, then the
-        // mode (2 = auto, 1 = manual). It bypasses the three builders, so
-        // nothing else pins its bytes.
-        let buf = encode(&CommandSeaHd {
-            header: GmnHeader {
-                packet_type: CMD_HD_SET_SEA,
-                payload_len: PAYLOAD_LEN_SEA_HD,
-            },
-            gain: 51,
-            mode: 2,
-        });
-
-        assert_eq!(
-            buf,
-            [
-                0xb5, 0x02, 0x00, 0x00, // packet_type = 0x02b5
-                0x08, 0x00, 0x00, 0x00, // payload_len = 8
-                0x33, 0x00, 0x00, 0x00, // gain = 51
-                0x02, 0x00, 0x00, 0x00, // mode = auto
-            ]
-        );
+    fn hd_sea_is_manual_or_an_automatic_preset() {
+        assert_eq!(hd_sea(false, 51).to_le_bytes(), [51, 0, 0, 0]);
+        // Automatic sends the preset of a calm sea, not the manual level.
+        assert_eq!(hd_sea(true, 51).to_le_bytes(), [33, 1, 0, 0]);
     }
 
     #[test]
-    fn hd_ftc_frame_layout() {
-        // 0x02FC carries a gain byte the radar expects even though mayara
-        // models FTC as a plain on/off control.
-        let buf = encode(&CommandTargetExpansionHd {
-            header: GmnHeader {
-                packet_type: CMD_HD_SET_FTC,
-                payload_len: PAYLOAD_LEN_FTC_HD,
-            },
-            gain: 50,
-            on: 1,
-        });
+    fn hd_bearing_alignment_counts_half_degrees_from_the_bow() {
+        for (degrees, wire) in [(0., 0), (13., 26), (5.5, 11), (-15., 690), (-0.1, 0)] {
+            assert_eq!(
+                hd_bearing_alignment(f64::to_radians(degrees)),
+                wire,
+                "{degrees}"
+            );
+        }
+    }
 
+    #[test]
+    fn build_request_layout() {
         assert_eq!(
-            buf,
-            [
-                0xfc, 0x02, 0x00, 0x00, // packet_type = 0x02fc
-                0x02, 0x00, 0x00, 0x00, // payload_len = 2
-                0x32, // gain = 50
-                0x01, // on
-            ]
+            build_request(CMD_HD_REQUEST_SETTINGS),
+            [0xee, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
         );
     }
 
