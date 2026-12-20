@@ -350,10 +350,12 @@ pub(crate) const RD_SPOKES_PER_REVOLUTION: u16 = 2048;
 /// Quantum: maximum 252 samples per spoke.
 pub(crate) const QUANTUM_MAX_SPOKE_LEN: usize = 252;
 
-/// The plotter's own resampling grid for a Quantum, and mayara's finest.
+/// mayara's finest grid for a Quantum, as fine as the plotter's 2048 × 1024.
+/// Every grid is a whole multiple of the 250 spokes and 252 samples, so each
+/// real spoke and sample keeps its own place and the cells are even.
 const QUANTUM_IMAGE: Grid = Grid {
-    spokes: 2048,
-    samples: 1024,
+    spokes: 2000,
+    samples: 1008,
 };
 
 /// The Quantum image resolutions, samples per spoke × spokes a turn, and the
@@ -361,17 +363,17 @@ const QUANTUM_IMAGE: Grid = Grid {
 pub(crate) const QUANTUM_RESOLUTIONS: [(&str, Option<Grid>); 3] = [
     ("Native (252 × 250)", None),
     (
-        "512 × 1024",
+        "504 × 1000",
         Some(Grid {
-            spokes: 1024,
-            samples: 512,
+            spokes: 1000,
+            samples: 504,
         }),
     ),
-    ("1024 × 2048", Some(QUANTUM_IMAGE)),
+    ("1008 × 2000", Some(QUANTUM_IMAGE)),
 ];
 
-/// Clients get a Quantum's picture on the plotter's grid whatever resolution
-/// is chosen; a coarser one, the native picture included, sends fewer spokes.
+/// Clients get a Quantum's picture on the finest grid whatever resolution is
+/// chosen; a coarser one, the native picture included, sends fewer spokes.
 pub(crate) const QUANTUM_PICTURE: Picture = Picture {
     grid: QUANTUM_IMAGE,
     resolutions: &QUANTUM_RESOLUTIONS,

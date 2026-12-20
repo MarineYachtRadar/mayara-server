@@ -2,8 +2,9 @@
 //!
 //! A Raymarine Quantum sends 250 spokes of 252 samples a turn. Drawn cell for
 //! cell, an echo is a stack of 1.44° wedges. Its own plotter resamples the
-//! picture onto 2048 spokes × 1024 samples before drawing it, and so can
-//! mayara, for every client at once.
+//! picture onto 2048 spokes × 1024 samples before drawing it. mayara does so
+//! too, for every client at once, onto a grid that is a whole multiple of the
+//! radar's so that every real spoke keeps its own angle.
 //!
 //! Only the picture sent to clients is resampled: target tracking, trails and
 //! exclusion zones work on the spokes as the radar sent them. Clients get one
@@ -184,7 +185,7 @@ mod tests {
     use super::*;
 
     const NATIVE: u16 = 250;
-    const OUT: u16 = 2048;
+    const OUT: u16 = 2000;
     const LEVELS: u8 = 128;
     const DOPPLER: u8 = 200;
 
@@ -223,7 +224,7 @@ mod tests {
 
         let mut resampler = resampler();
         let sent = resampler.push(spoke(1, 1852, vec![1, 2, 3]), None, LEVELS);
-        // 2048 / 250 is 8.192
+        // 2000 / 250 is 8
         let mut expected = spoke(1, 1852, vec![1, 2, 3]);
         expected.angle = 8;
         assert_eq!(sent, [expected]);
@@ -233,7 +234,7 @@ mod tests {
     /// angles.
     #[test]
     fn a_grid_sends_its_own_spokes_once_a_turn() {
-        for spokes in [1024, 2048] {
+        for spokes in [1000, 2000] {
             let grid = Some(Grid {
                 spokes,
                 samples: 512,
@@ -248,7 +249,7 @@ mod tests {
     #[test]
     fn a_spoke_waits_for_the_next_and_blends_into_it() {
         let grid = Some(Grid {
-            spokes: 2048,
+            spokes: 2000,
             samples: 4,
         });
         let mut resampler = resampler();
@@ -275,7 +276,7 @@ mod tests {
     fn a_resampled_spoke_keeps_the_heading_of_its_turn() {
         let east = NATIVE as u32 / 4;
         let grid = Some(Grid {
-            spokes: 2048,
+            spokes: 2000,
             samples: 2,
         });
         let mut resampler = resampler();
@@ -316,7 +317,7 @@ mod tests {
     #[test]
     fn a_spoke_waiting_when_the_grid_is_left_still_goes_out() {
         let grid = Some(Grid {
-            spokes: 2048,
+            spokes: 2000,
             samples: 4,
         });
         let mut resampler = resampler();
@@ -331,7 +332,7 @@ mod tests {
     #[test]
     fn a_missing_spoke_or_a_new_range_is_not_blended_across() {
         let grid = Some(Grid {
-            spokes: 2048,
+            spokes: 2000,
             samples: 2,
         });
         for (angle, range) in [(2, 1852), (1, 3704)] {
