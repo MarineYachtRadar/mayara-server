@@ -657,7 +657,9 @@ class PPI {
    * turn when its image resolution changes, so spoke processing that counted
    * them counts again.
    */
-  setImageResolution(resolution) {
+  setImageResolution(value) {
+    // The GUI's own control sends text, the radar a number
+    const resolution = Number(value);
     const changed =
       this.imageResolution !== undefined && this.imageResolution !== resolution;
     this.imageResolution = resolution;

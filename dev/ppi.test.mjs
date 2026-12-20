@@ -65,3 +65,14 @@ test("A new image resolution has the spokes counted again", async () => {
   assert.equal(ppi.spokesPerRevolution, (REPORTED / STEP) * 4);
   assert.equal(ppi.data.length, (REPORTED / STEP) * 4);
 });
+
+test("A resolution confirmed by the radar is no second change", () => {
+  const ppi = countedDisplay("smooth");
+  ppi.setImageResolution(0);
+  ppi.setImageResolution("2");
+  const processor = ppi.spokeProcessor;
+
+  ppi.setImageResolution(2);
+
+  assert.equal(ppi.spokeProcessor, processor);
+});

@@ -61,8 +61,13 @@ pub(crate) struct Radar {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spoke_processing_mode: Option<i32>, // 0 = Clean, 1 = Fill, 2 = Reduce, 3 = Smooth
     /// The setting `spoke_processing_mode` replaced, which every radar saved:
-    /// Clean where it offered no choice. Read, never written.
-    #[serde(default, rename = "spoke_processing", skip_serializing)]
+    /// Clean where it offered no choice. Kept for a radar not found since,
+    /// until it is.
+    #[serde(
+        default,
+        rename = "spoke_processing",
+        skip_serializing_if = "Option::is_none"
+    )]
     legacy_spoke_processing: Option<i32>,
     #[serde(default = "default_range_units")]
     pub range_units: i32, // 0 = Nautical, 1 = Metric, 2 = Mixed, 3 = Statute, 4 = Kiloyards
@@ -511,6 +516,7 @@ impl Persistence {
             .map(|_| radar_info.controls.spoke_processing());
         if spoke_processing.is_some() && radar.spoke_processing_mode != spoke_processing {
             radar.spoke_processing_mode = spoke_processing;
+            radar.legacy_spoke_processing = None;
             modified = true;
         }
         let range_units = radar_info.controls.range_units();
@@ -1213,6 +1219,18 @@ mod tests {
         let saved = serde_json::to_string(&p.config.radars[&info.key()]).unwrap();
         assert!(saved.contains(r#""spoke_processing_mode":3"#), "{saved}");
         assert!(!saved.contains(r#""spoke_processing":"#), "{saved}");
+    }
+
+    /// A radar not found since the upgrade keeps its old setting through
+    /// whatever else is saved in the meantime.
+    #[test]
+    fn an_old_setting_waits_for_its_radar() {
+        let saved = r#"{"id": 1, "user_name": "", "spoke_processing": 3}"#;
+        let radar: Radar = serde_json::from_str(saved).unwrap();
+
+        let rewritten = serde_json::to_string(&radar).unwrap();
+
+        assert!(rewritten.contains(r#""spoke_processing":3"#), "{rewritten}");
     }
 
     /// What a user chose on a radar that already offered the choice is kept.
