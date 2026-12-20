@@ -69,7 +69,10 @@ impl SpokeResampler {
     ) -> Vec<Spoke> {
         let mut out = Vec::new();
         let Some(grid) = grid else {
-            self.held = None;
+            // A spoke still waiting from a grid just left goes out as it came
+            if let Some(previous) = self.held.take() {
+                out.push(self.at_own_angle(&previous, previous.data.clone()));
+            }
             out.push(self.at_own_angle(&spoke, spoke.data.clone()));
             return out;
         };
@@ -308,6 +311,21 @@ mod tests {
         );
         // Next to the Doppler cell, the blend leans on it as a strong echo
         assert!(cells.iter().any(|&c| c > 0 && c < LEVELS));
+    }
+
+    #[test]
+    fn a_spoke_waiting_when_the_grid_is_left_still_goes_out() {
+        let grid = Some(Grid {
+            spokes: 2048,
+            samples: 4,
+        });
+        let mut resampler = resampler();
+        resampler.push(spoke(0, 1852, vec![50; 2]), grid, LEVELS);
+
+        let sent = resampler.push(spoke(1, 1852, vec![60; 2]), None, LEVELS);
+
+        let angles: Vec<_> = sent.iter().map(|s| (s.angle, s.data.clone())).collect();
+        assert_eq!(angles, [(0, vec![50, 50]), (8, vec![60, 60])]);
     }
 
     #[test]

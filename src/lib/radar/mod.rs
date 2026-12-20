@@ -895,6 +895,11 @@ impl RadarInfo {
         }
     }
 
+    /// Whether mayara resamples the picture clients get.
+    pub(crate) fn has_picture(&self) -> bool {
+        self.picture.is_some()
+    }
+
     /// Spokes a turn in the picture clients get.
     pub fn picture_spokes(&self) -> u16 {
         self.picture
