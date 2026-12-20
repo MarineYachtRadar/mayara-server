@@ -135,8 +135,9 @@ div.myr_ppi {
 
 /* Non-blocking banner across the top of the PPI, shown when mayara reports
    its upstream SignalK nav/AIS is unavailable (e.g. an unapproved device
-   token). Auto-clears once the condition resolves. Amber so it reads as a
-   notice, not a hard error, over the green radar aesthetic. */
+   token). Auto-clears once the condition resolves, or the user closes it.
+   Amber so it reads as a notice, not a hard error, over the green radar
+   aesthetic. */
 .myr_status_banner {
   position: absolute;
   top: 12px;
@@ -155,6 +156,24 @@ div.myr_ppi {
   text-align: center;
   z-index: 150;
   pointer-events: none;
+}
+
+/* The banner lets clicks through to the PPI; only its close button takes them */
+.myr_status_banner_close {
+  pointer-events: auto;
+  margin-left: 10px;
+  padding: 0 4px;
+  background: transparent;
+  border: none;
+  color: inherit;
+  font: inherit;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.myr_status_banner_close:hover {
+  color: #ffffff;
 }
 
 .myr_position_box .myr_pos_label {
