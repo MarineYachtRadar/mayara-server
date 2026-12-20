@@ -337,6 +337,12 @@ function updateTickMarks(slider) {
   });
 }
 
+// Buttons whose action cannot be taken back ask first
+const BUTTON_CONFIRMATIONS = {
+  restoreDefaults:
+    "Put the radar's own settings back to factory defaults?\n\nThis cannot be undone.",
+};
+
 const ButtonValue = (id, name) =>
   div(
     { class: "myr_control myr_button_control" },
@@ -345,7 +351,11 @@ const ButtonValue = (id, name) =>
         type: "button",
         class: "myr_action_button",
         id: control_prefix + id,
-        onclick: (e) => do_change(e.target),
+        onclick: (e) => {
+          const question = BUTTON_CONFIRMATIONS[id];
+          if (question && !confirm(question)) return;
+          do_change(e.target);
+        },
       },
       name
     )

@@ -105,9 +105,12 @@ fn load_tls_config(
     let key = rustls_pemfile::private_key(&mut io::BufReader::new(key_file))?
         .ok_or_else(|| WebError::NoPrivateKey(key_path.display().to_string()))?;
 
-    let config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)?;
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)?;
 
     Ok(config)
 }

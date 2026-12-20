@@ -50,12 +50,26 @@ pub(crate) enum RadarSocket {
     Replay(ReplayReceiver),
 }
 
+/// The largest payload a UDP datagram over IPv4 can carry.
+const MAX_UDP_PAYLOAD: usize = 65_507;
+
 impl RadarSocket {
     /// Receive a packet, matching the `UdpSocket::recv_buf_from` API.
+    ///
+    /// There is always room for the largest datagram: Windows refuses one
+    /// that does not fit (WSAEMSGSIZE) instead of cutting it short, and a
+    /// receiver that takes that error for a broken socket starts over. The
+    /// room is reserved once; receivers clear and reuse their buffer.
     pub async fn recv_buf_from(&mut self, buf: &mut Vec<u8>) -> io::Result<(usize, SocketAddr)> {
         match self {
-            RadarSocket::Udp(sock) => sock.recv_buf_from(buf).await,
-            RadarSocket::SharedUdp(sock) => sock.recv_buf_from(buf).await,
+            RadarSocket::Udp(sock) => {
+                buf.reserve(MAX_UDP_PAYLOAD);
+                sock.recv_buf_from(buf).await
+            }
+            RadarSocket::SharedUdp(sock) => {
+                buf.reserve(MAX_UDP_PAYLOAD);
+                sock.recv_buf_from(buf).await
+            }
             RadarSocket::Replay(rx) => rx.recv_buf_from(buf).await,
         }
     }
@@ -679,5 +693,29 @@ mod tests {
              received nothing"
         );
         fs::remove_dir_all(&dir).expect("clean up");
+    }
+}
+
+#[cfg(test)]
+mod socket_tests {
+    use super::*;
+
+    /// A datagram larger than the buffer a receiver starts with arrives
+    /// whole: cut short on Linux and macOS, and refused on Windows.
+    #[tokio::test]
+    async fn a_datagram_larger_than_the_buffer_arrives_whole() {
+        const SENT: usize = 4000;
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = receiver.local_addr().unwrap();
+        let mut socket = RadarSocket::Udp(receiver);
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let datagram: Vec<u8> = (0..SENT).map(|i| i as u8).collect();
+        sender.send_to(&datagram, addr).await.unwrap();
+
+        let mut buf = Vec::with_capacity(72);
+        let (len, _) = socket.recv_buf_from(&mut buf).await.unwrap();
+
+        assert_eq!(len, SENT);
+        assert_eq!(buf, datagram);
     }
 }

@@ -23,10 +23,12 @@ import {
   getCurrentRangeDisplay,
   isAcquireTargetMode,
   acquireTargetAtPosition,
+  isPlaybackMode,
 } from "./control.js";
 import {
   detectMode,
   fetchRadars,
+  fetchServerStatus,
   apiBase,
   apiFetch,
   wsBase,
@@ -38,6 +40,7 @@ import { WebGPURenderer } from "./render_webgpu.js";
 import { WebGLRenderer } from "./render_webgl.js";
 import { PPI } from "./ppi.js";
 import { localView } from "./local-view.js";
+import { SpokeBacklog, ClockReader, dropLateSpokes } from "./spoke-backlog.js";
 import { TargetDataBoxes } from "./data-boxes.js";
 import { COURSE_PATHS, routeId, routePoints, coursePlot } from "./route.js";
 import { startTourIfFirstVisit } from "./tour.js";
@@ -2009,6 +2012,11 @@ function radarLoaded(r) {
   console.log("Connecting to radar stream:", spokeDataUrl);
   webSocket = new WebSocket(spokeDataUrl);
   webSocket.binaryType = "arraybuffer";
+  // A replay stamps its spokes with the time they were recorded, so its
+  // spokes are never judged late
+  const backlog = new SpokeBacklog();
+  const serverClock = new ClockReader(backlog, fetchServerStatus);
+  if (!isPlaybackMode()) serverClock.read();
 
   webSocket.onopen = (e) => {
     console.log("websocket open: " + JSON.stringify(e));
@@ -2046,6 +2054,9 @@ function radarLoaded(r) {
       let buf = e.data;
       let bytes = new Uint8Array(buf);
       var message = RadarMessage.decode(bytes);
+      if (dropLateSpokes(backlog, serverClock, message.spokes?.[0]?.time, Date.now())) {
+        return;
+      }
       if (message.spokes && message.spokes.length > 0) {
         let lastSpoke = null;
         for (let i = 0; i < message.spokes.length; i++) {

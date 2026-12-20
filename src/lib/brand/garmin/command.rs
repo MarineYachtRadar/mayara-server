@@ -111,8 +111,18 @@ impl Command {
 
     /// Ask an HD radar for its settings report.
     pub(crate) async fn request_settings_hd(&mut self) -> io::Result<()> {
-        let buf = build_request(CMD_HD_REQUEST_SETTINGS);
+        self.send_request(CMD_HD_REQUEST_SETTINGS).await
+    }
+
+    /// Send a command that carries no payload.
+    async fn send_request(&mut self, packet_type: u32) -> io::Result<()> {
+        let buf = build_request(packet_type);
         self.ensure_socket().await?.send(&buf).await?;
+        log::debug!(
+            "Garmin {}: sent command {:04X}",
+            self.radar_type,
+            packet_type
+        );
         Ok(())
     }
 
@@ -177,7 +187,7 @@ impl Command {
         // through send_12_signed so that negative offsets (e.g. a port-side
         // antenna) are not silently mangled by an i32→u32 cast on a value
         // computed from a chained multiplication.
-        let value = (radians.to_degrees() as i32) * DEGREE_SCALE;
+        let value = xhd_angle(radians);
         self.send_12_signed(MSG_BEARING_ALIGNMENT, value).await
     }
 
@@ -310,8 +320,8 @@ impl Command {
         if enabled {
             // No-TX zone bounds are signed int32 deg × 32 in the range
             // [-180°, +180°]. Use send_12_signed so the sign is preserved.
-            let start = (start_rad.to_degrees() as i32) * DEGREE_SCALE;
-            let end = (end_rad.to_degrees() as i32) * DEGREE_SCALE;
+            let start = xhd_angle(start_rad);
+            let end = xhd_angle(end_rad);
             self.send_9(mode, 1).await?;
             self.send_12_signed(start_op, start).await?;
             self.send_12_signed(stop_op, end).await
@@ -471,9 +481,15 @@ impl CommandSender for Command {
                 self.set_sentry_transmit_time(seconds).await
             }
             (ControlId::Doppler, GarminRadarType::XHD) => self.set_motionscope(value != 0).await,
+            (ControlId::RestoreDefaults, GarminRadarType::HD) => {
+                self.send_request(CMD_HD_RESTORE_DEFAULTS).await
+            }
+            (ControlId::RestoreDefaults, GarminRadarType::XHD) => {
+                self.send_request(MSG_RESTORE_DEFAULTS).await
+            }
             (ControlId::ParkPosition, GarminRadarType::XHD) => {
                 let radians = cv.as_f64().unwrap_or(0.0);
-                let value = (radians.to_degrees() as i32) * DEGREE_SCALE;
+                let value = xhd_angle(radians);
                 self.send_12_signed(MSG_PARK_POSITION, value).await
             }
             (ControlId::Tune, GarminRadarType::XHD) => {
@@ -537,6 +553,12 @@ const HD_SEA_AUTO_CALM: [u8; 2] = [33, 1];
 fn hd_sea(auto: bool, value: u8) -> u32 {
     let [gain, mode] = if auto { HD_SEA_AUTO_CALM } else { [value, 0] };
     u32::from_le_bytes([gain, mode, 0, 0])
+}
+
+/// An angle as an xHD takes it: whole degrees x 32. Rounded, as some whole
+/// degrees come back from radians a hair short of themselves.
+fn xhd_angle(radians: f64) -> i32 {
+    (radians.to_degrees().round() as i32) * DEGREE_SCALE
 }
 
 /// A bearing alignment in half degrees, where one to port counts back from a
@@ -642,11 +664,69 @@ mod tests {
         }
     }
 
+    /// Restore Defaults, pressed in a client, reaches the radar as the
+    /// plotter sends it: a command without a payload.
+    #[tokio::test]
+    async fn restore_defaults_reaches_the_radar() {
+        use crate::brand::garmin::capabilities::GarminCapabilities;
+        use clap::Parser;
+
+        let args = crate::Cli::parse_from(["mayara-server"]);
+        let radar = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let std::net::SocketAddr::V4(addr) = radar.local_addr().unwrap() else {
+            unreachable!("bound to IPv4");
+        };
+
+        for (radar_type, caps, opcode) in [
+            (
+                GarminRadarType::HD,
+                GarminCapabilities::for_legacy_hd(),
+                CMD_HD_RESTORE_DEFAULTS,
+            ),
+            (
+                GarminRadarType::XHD,
+                GarminCapabilities::parse(&[0xff; 48]).unwrap(),
+                MSG_RESTORE_DEFAULTS,
+            ),
+        ] {
+            let controls = crate::brand::garmin::settings::new(
+                "gar1234".to_string(),
+                tokio::sync::broadcast::Sender::new(1),
+                &args,
+                radar_type,
+                &caps,
+                false,
+            );
+            let mut to_radar = controls.control_update_subscribe();
+            let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(8);
+            let press = ControlValue::new(ControlId::RestoreDefaults, "".into());
+            controls.process_client_request(press, reply_tx).unwrap();
+            let cv = to_radar.try_recv().unwrap().control_value;
+
+            let mut command = Command::new(radar_type, addr);
+            command.set_control(&cv, &controls).await.unwrap();
+            let mut sent = [0u8; 16];
+            let len = radar.recv(&mut sent).await.unwrap();
+            assert_eq!(sent[..len], build_request(opcode), "{radar_type}");
+        }
+    }
+
     #[test]
     fn hd_sea_is_manual_or_an_automatic_preset() {
         assert_eq!(hd_sea(false, 51).to_le_bytes(), [51, 0, 0, 0]);
         // Automatic sends the preset of a calm sea, not the manual level.
         assert_eq!(hd_sea(true, 51).to_le_bytes(), [33, 1, 0, 0]);
+    }
+
+    #[test]
+    fn xhd_angle_keeps_every_whole_degree() {
+        for degrees in -180..=180 {
+            assert_eq!(
+                xhd_angle(f64::from(degrees).to_radians()),
+                degrees * DEGREE_SCALE,
+                "{degrees}"
+            );
+        }
     }
 
     #[test]
@@ -767,5 +847,58 @@ mod tests {
         // that hit the wire and they're easy to typo.
         assert_eq!(NoTxZone::One.opcodes(), (0x093f, 0x0940, 0x0941));
         assert_eq!(NoTxZone::Two.opcodes(), (0x096a, 0x096b, 0x096c));
+    }
+
+    /// A client's angle in radians reaches the radar as the radar's own
+    /// steps: half degrees on an HD, degrees x 32 on an xHD.
+    #[tokio::test]
+    async fn client_radians_reach_the_radar_in_its_steps() {
+        use crate::brand::garmin::capabilities::GarminCapabilities;
+        use clap::Parser;
+
+        let args = crate::Cli::parse_from(["mayara-server"]);
+        let caps = GarminCapabilities::parse(&[0xff; 48]).expect("a full 0x09B1 body");
+        let radar = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let std::net::SocketAddr::V4(radar_addr) = radar.local_addr().unwrap() else {
+            unreachable!("bound to an IPv4 address")
+        };
+
+        for (radar_type, id, expected) in [
+            (
+                GarminRadarType::HD,
+                ControlId::BearingAlignment,
+                build_packet_10(CMD_HD_SET_BEARING_ALIGNMENT, 720 - 40),
+            ),
+            (
+                GarminRadarType::XHD,
+                ControlId::BearingAlignment,
+                build_packet_12(MSG_BEARING_ALIGNMENT, (-20 * DEGREE_SCALE) as u32),
+            ),
+            (
+                GarminRadarType::XHD,
+                ControlId::ParkPosition,
+                build_packet_12(MSG_PARK_POSITION, (-20 * DEGREE_SCALE) as u32),
+            ),
+        ] {
+            let controls = crate::brand::garmin::settings::new(
+                "gar1234".to_string(),
+                tokio::sync::broadcast::Sender::new(1),
+                &args,
+                radar_type,
+                &caps,
+                false,
+            );
+            let mut to_radar = controls.control_update_subscribe();
+            let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(8);
+            let request = ControlValue::new(id, (-20f64).to_radians().into());
+            controls.process_client_request(request, reply_tx).unwrap();
+            let cv = to_radar.try_recv().unwrap().control_value;
+
+            let mut command = Command::new(radar_type, radar_addr);
+            command.set_control(&cv, &controls).await.unwrap();
+            let mut buf = [0u8; 64];
+            let len = radar.recv(&mut buf).await.unwrap();
+            assert_eq!(&buf[..len], expected.as_slice(), "{radar_type} {id}");
+        }
     }
 }

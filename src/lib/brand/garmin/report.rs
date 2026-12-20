@@ -124,7 +124,8 @@ struct HdStateReport {
     _packet_type: u32,  //  0..4
     _payload_len: u32,  //  4..8
     scanner_state: u16, //  8..10
-    warmup: u16,        // 10..12, seconds
+    /// Seconds left of the warm-up, or the error code in the fault state
+    countdown_or_error: u8, // 10
 }
 
 /// The 48-byte HD settings report (`0x02A7`).
@@ -312,6 +313,8 @@ pub(crate) struct GarminReportReceiver {
     /// them now. It sends them only when they change or when asked.
     hd_settings_seen: bool,
     hd_settings_wanted: bool,
+    /// The error code an HD radar in its fault state reports
+    hd_error: Option<u8>,
 
     // No-transmit sector state (antenna-level, not per-range).
     no_tx_1: PendingNoTxSector,
@@ -421,6 +424,7 @@ impl GarminReportReceiver {
             range_table_seen: false,
             hd_settings_seen: false,
             hd_settings_wanted: false,
+            hd_error: None,
             no_tx_1: PendingNoTxSector::default(),
             no_tx_2: PendingNoTxSector::default(),
         }
@@ -1070,14 +1074,21 @@ impl GarminReportReceiver {
 
     fn process_hd_state(&mut self, data: &[u8]) -> Result<(), Error> {
         let report: HdStateReport = decode_head(data)?;
-        let warmup = report.warmup;
+        let error = (report.scanner_state == HD_STATE_FAULT).then_some(report.countdown_or_error);
+        let warmup = if error.is_some() {
+            0
+        } else {
+            report.countdown_or_error
+        };
 
         log::debug!(
-            "{}: HD state={} warmup={}",
+            "{}: HD state={} warmup={} error={:?}",
             self.common.key,
             report.scanner_state,
-            warmup
+            warmup,
+            error
         );
+        self.note_hd_error(error);
 
         let power = match report.scanner_state {
             HD_STATE_WARMING_UP
@@ -1091,17 +1102,33 @@ impl GarminReportReceiver {
         };
         self.note_reported_power(power);
 
-        self.common.set_value_enabled(
-            &ControlId::WarmupTime,
-            warmup as f64,
-            warmup.min(u8::MAX as u16) as u8,
-        );
+        self.common
+            .set_value_enabled(&ControlId::WarmupTime, warmup as f64, warmup);
 
         // Repeat the request with every state report until the radar answers,
         // as a plotter does: it may still be booting.
         self.hd_settings_wanted = !self.hd_settings_seen;
 
         Ok(())
+    }
+
+    /// Raise an alarm for the error code an HD radar reports in its fault
+    /// state, and clear it once the code changes or the fault is over. What
+    /// the codes mean is not known; the code is for the owner to quote.
+    fn note_hd_error(&mut self, error: Option<u8>) {
+        if error == self.hd_error {
+            return;
+        }
+        let controls = &self.common.info.controls;
+        if let Some(old) = self.hd_error {
+            log::info!("{}: radar error {} cleared", self.common.key, old);
+            controls.send_radar_error_notification(old as u32, None, false);
+        }
+        if let Some(new) = error {
+            log::warn!("{}: radar reports error {}", self.common.key, new);
+            controls.send_radar_error_notification(new as u32, None, true);
+        }
+        self.hd_error = error;
     }
 
     fn process_hd_settings(&mut self, data: &[u8]) -> Result<(), Error> {
@@ -2114,7 +2141,7 @@ mod tests {
         let report: HdStateReport = decode_head(&bytes).unwrap();
 
         assert_eq!(report.scanner_state, HD_STATE_TRANSMIT);
-        assert_eq!(report.warmup, 0);
+        assert_eq!(report.countdown_or_error, 0);
     }
 
     /// A GMR 18 HD's settings report, sent when its plotter switched to 6 NM.
@@ -2138,6 +2165,50 @@ mod tests {
         let radars = SharedRadars::new();
         let info = garmin_radar_at(&radars, &args, RADAR);
         GarminReportReceiver::new(&args, info, radars)
+    }
+
+    /// A GMR 18 HD's state report in its fault state, with error code 6.
+    const HD_STATE_FAULT_6: [u8; 20] = [
+        0xa5, 0x02, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, // header
+        0x06, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+
+    #[tokio::test]
+    async fn an_hd_fault_raises_its_error_code_until_it_clears() {
+        let args = Cli::parse_from(["mayara-server"]);
+        let radars = SharedRadars::new();
+        let mut deltas = radars.new_sk_client_subscription();
+        let info = garmin_radar_at(&radars, &args, RADAR);
+        let mut receiver = GarminReportReceiver::new(&args, info, radars);
+        let controls = receiver.common.info.controls.clone();
+        let mut notifications = move || {
+            std::iter::from_fn(|| deltas.try_recv().ok())
+                .map(|d| serde_json::to_string(&d).unwrap())
+                .filter(|d| d.contains("notifications.radar."))
+                .collect::<Vec<_>>()
+        };
+
+        receiver.process_report(&HD_STATE_FAULT_6).unwrap();
+        let raised = notifications();
+        assert_eq!(raised.len(), 1, "{raised:?}");
+        assert!(raised[0].contains(".error.0x6") && raised[0].contains("alarm"));
+        assert_eq!(
+            controls.get(&ControlId::Power).unwrap().value,
+            Some(Power::Fault as i32 as f64)
+        );
+        assert_eq!(
+            controls.get(&ControlId::WarmupTime).unwrap().value,
+            Some(0.),
+            "the error code is not a countdown"
+        );
+
+        receiver.process_report(&HD_STATE_FAULT_6).unwrap();
+        assert!(notifications().is_empty(), "raised once");
+
+        receiver.process_report(&HD_STATE).unwrap();
+        let cleared = notifications();
+        assert_eq!(cleared.len(), 1, "{cleared:?}");
+        assert!(cleared[0].contains(".error.0x6") && cleared[0].contains("normal"));
     }
 
     #[tokio::test]

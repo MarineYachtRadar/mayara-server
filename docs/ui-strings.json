@@ -276,6 +276,11 @@
       "description": "Which unit system to use for range values"
     },
     {
+      "id": "restoreDefaults",
+      "name": "Restore defaults",
+      "description": "Put the radar's own settings back to factory defaults"
+    },
+    {
       "id": "rotationSpeed",
       "name": "Rotation speed",
       "description": "How quickly the radar antenna rotates"

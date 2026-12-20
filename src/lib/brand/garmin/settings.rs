@@ -8,7 +8,7 @@ use crate::{
     radar::{
         settings::{
             ControlId, HAS_AUTO_NOT_ADJUSTABLE, SharedControls, new_auto, new_auto_standby,
-            new_list, new_numeric, new_sector, new_string,
+            new_button, new_list, new_numeric, new_sector, new_string,
         },
         units::Units,
     },
@@ -106,7 +106,15 @@ pub(crate) fn new(
             };
             new_numeric(ControlId::BearingAlignment, -PI, PI)
                 .wire_scale_factor(steps_per_degree * 180. / PI, true)
+                .wire_units(Units::Radians)
                 .build(&mut controls);
+        }
+
+        // An HD has no capability report, and its plotter always offers it
+        if radar_type == GarminRadarType::HD
+            || capabilities.has(super::capabilities::cap::RESTORE_DEFAULTS)
+        {
+            new_button(ControlId::RestoreDefaults).build(&mut controls);
         }
 
         if capabilities.has(super::capabilities::cap::PARK_POSITION)
@@ -114,6 +122,7 @@ pub(crate) fn new(
         {
             new_numeric(ControlId::ParkPosition, -PI, PI)
                 .wire_scale_factor(180. / PI, true)
+                .wire_units(Units::Radians)
                 .build(&mut controls);
         }
 
@@ -275,6 +284,40 @@ mod tests {
         }
     }
 
+    /// Bearing alignment and park position say they are radians, so a
+    /// client can show them in degrees.
+    #[test]
+    fn angles_carry_their_units() {
+        let args = Cli::parse_from(["mayara-server"]);
+        let every_capability = GarminCapabilities::parse(&[0xff; 48]).unwrap();
+        for (radar_type, ids) in [
+            (GarminRadarType::HD, &[ControlId::BearingAlignment][..]),
+            (
+                GarminRadarType::XHD,
+                &[ControlId::BearingAlignment, ControlId::ParkPosition][..],
+            ),
+        ] {
+            let tx = tokio::sync::broadcast::Sender::new(1);
+            let controls = new(
+                "gar1234".to_string(),
+                tx,
+                &args,
+                radar_type,
+                &every_capability,
+                false,
+            );
+            for id in ids {
+                let item = controls.get(id).expect("offered").item().clone();
+                assert_eq!(item.units, Some(Units::Radians), "{radar_type} {id}");
+                assert_eq!(
+                    (item.min_value, item.max_value),
+                    (Some(-PI), Some(PI)),
+                    "{radar_type} {id}"
+                );
+            }
+        }
+    }
+
     /// An alignment is kept to the step the radar has, not to whole radians.
     #[test]
     fn bearing_alignment_keeps_its_degrees() {
@@ -299,6 +342,34 @@ mod tests {
                 .unwrap();
             let value = controls.get(&id).unwrap().value.unwrap();
             assert!((value.to_degrees() - degrees).abs() < 1e-6, "{value}");
+        }
+    }
+
+    /// Restore Defaults is offered on every HD, whose plotter always has it,
+    /// and on a newer radar that says it can.
+    #[test]
+    fn restore_defaults_is_offered_where_the_radar_has_it() {
+        let args = Cli::parse_from(["mayara-server"]);
+        for (radar_type, caps, offered) in [
+            (
+                GarminRadarType::HD,
+                GarminCapabilities::for_legacy_hd(),
+                true,
+            ),
+            (
+                GarminRadarType::XHD,
+                GarminCapabilities::parse(&[0xff; 48]).unwrap(),
+                true,
+            ),
+            (GarminRadarType::XHD, GarminCapabilities::empty(), false),
+        ] {
+            let tx = tokio::sync::broadcast::Sender::new(1);
+            let controls = new("gar1234".to_string(), tx, &args, radar_type, &caps, false);
+            assert_eq!(
+                controls.contains_key(&ControlId::RestoreDefaults),
+                offered,
+                "{radar_type}"
+            );
         }
     }
 

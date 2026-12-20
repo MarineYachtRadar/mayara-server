@@ -14,7 +14,9 @@ use super::{LocatorId, RadarLocator};
 
 mod command;
 mod heading;
+mod own_ship;
 mod protocol;
+mod relay;
 mod report;
 mod settings;
 
@@ -156,8 +158,8 @@ mod tests {
 struct FurunoLocator {
     args: Cli,
     half_found: HashMap<SocketAddrV4, RadarInfo>, // When the first of the two reports is found
-    /// The interfaces a heading sender runs on, shared by every clone.
-    heading_senders: Arc<Mutex<HashSet<Ipv4Addr>>>,
+    /// The relays that run, by interface and name, shared by every clone.
+    relays: Arc<Mutex<HashSet<(Ipv4Addr, &'static str)>>>,
 }
 
 impl RadarLocator for FurunoLocator {
@@ -182,26 +184,29 @@ impl FurunoLocator {
         FurunoLocator {
             args,
             half_found: HashMap::new(),
-            heading_senders: Arc::new(Mutex::new(HashSet::new())),
+            relays: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
-    /// Starts relaying the heading on `nic_addr` unless that already runs.
-    /// It serves every radar on the link, so it lives as long as the
-    /// locator rather than as long as the radar that started it.
-    fn start_heading_sender(&self, nic_addr: Ipv4Addr, subsys: &SubsystemHandle) {
-        if !self.heading_senders.lock().unwrap().insert(nic_addr) {
-            return;
+    /// Starts relaying the vessel's navigation data on `nic_addr` unless that
+    /// already runs. It serves every radar on the link, so it lives as long
+    /// as the locator rather than as long as the radar that started it.
+    fn start_relays(&self, nic_addr: Ipv4Addr, subsys: &SubsystemHandle) {
+        for relay in [&heading::RELAY, &own_ship::RELAY] {
+            let id = (nic_addr, relay.name);
+            if !self.relays.lock().unwrap().insert(id) {
+                continue;
+            }
+            let relays = self.relays.clone();
+            subsys.start(SubsystemBuilder::new(
+                format!("{} {}", nic_addr, relay.name),
+                async move |s: &mut SubsystemHandle| {
+                    relay.run(s, nic_addr).await;
+                    relays.lock().unwrap().remove(&id);
+                    Ok::<(), anyhow::Error>(())
+                },
+            ));
         }
-        let senders = self.heading_senders.clone();
-        subsys.start(SubsystemBuilder::new(
-            format!("{}-heading", nic_addr),
-            async move |s: &mut SubsystemHandle| {
-                heading::run(s, nic_addr).await;
-                senders.lock().unwrap().remove(&nic_addr);
-                Ok::<(), anyhow::Error>(())
-            },
-        ));
     }
 
     fn found(
@@ -240,7 +245,7 @@ impl FurunoLocator {
             info.start_forwarding_radar_messages_to_stdout(subsys);
 
             if !self.args.is_replay() {
-                self.start_heading_sender(info.nic_addr, subsys);
+                self.start_relays(info.nic_addr, subsys);
             }
 
             // The model from the original beacon string, not from controls,
