@@ -26,6 +26,7 @@ use utoipa::ToSchema;
 pub mod cpa;
 pub mod exclusion;
 pub mod range;
+pub(crate) mod resample;
 pub mod settings;
 pub mod spoke;
 pub mod target;
@@ -37,6 +38,8 @@ pub(crate) mod units;
 use crate::brand::CommandSender;
 use crate::config::{Consent, KnownRadar, Persistence, SettingsStorage};
 use crate::protos::RadarMessage::RadarMessage;
+use crate::protos::RadarMessage::radar_message::Spoke;
+use crate::radar::resample::{Grid, Picture, SpokeResampler};
 use crate::radar::settings::{
     ControlDestination, ControlError, ControlId, ControlUpdate, ControlValue, SharedControls,
 };
@@ -445,6 +448,9 @@ pub struct RadarInfo {
     pub stationary: bool,                // Is radar stationary (shore-based)?
     rotation_timestamp: Instant,
 
+    /// The grid mayara resamples the picture onto for clients, when it does.
+    picture: Option<Picture>,
+
     /// The address the radar was keyed by before it had a hardware
     /// identity, to find settings saved under that key. `addr` unless the
     /// brand used another.
@@ -686,6 +692,7 @@ impl RadarInfo {
             has_rain_class,
             dual_range: false,
             sparse_spokes,
+            picture: None,
             stationary: args.stationary,
             rotation_timestamp: Instant::now() - Duration::from_secs(2),
             // Start non-idle so the first ~5s of operation always processes
@@ -876,6 +883,28 @@ impl RadarInfo {
 
     pub fn targets(&self) -> TargetMode {
         self.targets.clone()
+    }
+
+    /// Resample the picture clients get onto `picture`. Its coarser grids
+    /// send fewer spokes than it declares.
+    pub(crate) fn set_picture(&mut self, picture: Picture) {
+        self.picture = Some(picture);
+        if !self.sparse_spokes {
+            self.sparse_spokes = true;
+            self.controls.add_spoke_processing();
+        }
+    }
+
+    /// Spokes a turn in the picture clients get.
+    pub fn picture_spokes(&self) -> u16 {
+        self.picture
+            .map_or(self.spokes_per_revolution, |p| p.grid.spokes)
+    }
+
+    /// Samples a spoke in the picture clients get.
+    pub fn picture_spoke_len(&self) -> u16 {
+        self.picture
+            .map_or(self.max_spoke_len, |p| p.grid.samples as u16)
     }
 
     pub fn doppler_levels(&self) -> u8 {
@@ -2103,7 +2132,14 @@ pub(crate) struct CommonRadar {
     trails: TrailBuffer,
     blob_detector: Option<BlobDetector>,
     arpa_tx: Option<mpsc::Sender<TrackerInput>>,
+    /// Puts the picture clients get on the image resolution chosen.
+    picture: Option<SpokeResampler>,
+    /// The last angle sent in the picture, to start a batch on each turn.
+    prev_picture_angle: u32,
     spoke_message: Option<RadarMessage>,
+    /// Spokes from the radar in the current batch, which `send_spoke_message`
+    /// counts: a resampled picture can carry more.
+    batch_spokes: usize,
     spoke_time: u64,
     prev_angle: SpokeBearing,
     spoke_count: u32,
@@ -2146,6 +2182,9 @@ impl CommonRadar {
     ) -> Self {
         let trails = TrailBuffer::new(&info);
         let spoke_message = None;
+        let picture = info
+            .picture
+            .map(|picture| SpokeResampler::new(info.spokes_per_revolution, picture.grid.spokes));
 
         // Create blob detector if ARPA mode is enabled
         let blob_detector = if info.targets == TargetMode::Arpa {
@@ -2194,7 +2233,10 @@ impl CommonRadar {
             trails,
             blob_detector,
             arpa_tx,
+            picture,
+            prev_picture_angle: 0,
             spoke_message,
+            batch_spokes: 0,
             spoke_time: 0,
             prev_angle: 0,
             spoke_count: 0,
@@ -2486,6 +2528,42 @@ impl CommonRadar {
             self.info.broadcast_radar_message(message);
         }
         self.batch_range = None;
+        self.batch_spokes = 0;
+    }
+
+    /// The grid of the image resolution chosen; `None` sends the spokes as
+    /// they are.
+    fn picture_grid(&self) -> Option<Grid> {
+        let picture = self.info.picture?;
+        let index = self
+            .info
+            .controls
+            .get(&ControlId::ImageResolution)
+            .and_then(|c| c.value)
+            .unwrap_or(0.) as usize;
+        picture.resolutions.get(index).and_then(|(_, grid)| *grid)
+    }
+
+    /// Add a resampled spoke to the batch, starting a new batch on a new
+    /// range or turn as `add_spoke` does for the spokes it resamples. A batch
+    /// `add_spoke` has only just started is kept, with its time.
+    fn push_picture_spoke(&mut self, spoke: Spoke) {
+        let batch_has_spokes = self
+            .spoke_message
+            .as_ref()
+            .is_some_and(|m| !m.spokes.is_empty());
+        if batch_has_spokes
+            && (self.batch_range.is_some_and(|r| r != spoke.range)
+                || spoke.angle < self.prev_picture_angle)
+        {
+            self.flush_spoke_message();
+        }
+        self.prev_picture_angle = spoke.angle;
+        self.new_spoke_message();
+        self.batch_range = Some(spoke.range);
+        if let Some(message) = &mut self.spoke_message {
+            message.spokes.push(spoke);
+        }
     }
 
     /// Refresh exclusion mask when range or spoke length changes.
@@ -2560,6 +2638,8 @@ impl CommonRadar {
         if self.info.stationary {
             self.refresh_exclusion_mask(range, generic_spoke.len());
         }
+        let picture_grid = self.picture_grid();
+        let mut picture = Vec::new();
 
         // End the current batch BEFORE pushing this spoke if:
         //   - range changed (would mix two ranges into one broadcast), or
@@ -2622,6 +2702,7 @@ impl CommonRadar {
         // a fresh one if we just flushed, or reuses the existing one).
         self.new_spoke_message();
         self.batch_range = Some(range);
+        self.batch_spokes += 1;
 
         if let Some(message) = &mut self.spoke_message {
             // In replay mode, draw a circle at extreme range for visual indication
@@ -2720,7 +2801,13 @@ impl CommonRadar {
             // Always broadcast spoke to clients
             self.trails
                 .update_trails(&mut spoke, &self.info.legend, &self.info.controls);
-            message.spokes.push(spoke);
+            match &mut self.picture {
+                Some(resampler) => {
+                    let strength_levels = self.info.legend.pixel_colors;
+                    picture = resampler.push(spoke, picture_grid, strength_levels);
+                }
+                None => message.spokes.push(spoke),
+            }
 
             if ((self.prev_angle + 1) % self.info.spokes_per_revolution) != angle {
                 let missing_spokes = ((angle as u32 + self.info.spokes_per_revolution as u32)
@@ -2737,6 +2824,9 @@ impl CommonRadar {
             }
             self.prev_angle = angle;
         }
+        for spoke in picture {
+            self.push_picture_spoke(spoke);
+        }
     }
 
     pub(crate) fn send_spoke_message(&mut self) {
@@ -2744,10 +2834,7 @@ impl CommonRadar {
         // batch stays open and the next UDP frame's `add_spoke` calls
         // append to it. add_spoke force-flushes on revolution wrap or
         // range change, so a stalled batch is never held forever.
-        let ready = self
-            .spoke_message
-            .as_ref()
-            .is_some_and(|m| m.spokes.len() >= self.spoke_batch_threshold);
+        let ready = self.spoke_message.is_some() && self.batch_spokes >= self.spoke_batch_threshold;
         if ready {
             self.flush_spoke_message();
         }
@@ -3799,6 +3886,119 @@ mod tests {
         assert!(!sweep(None), "the radar sent no heading");
     }
 
+    /// A picture twice as fine as the test radar's 2048 spokes, and a choice
+    /// between the spokes as they are and that grid.
+    const FINE: Grid = Grid {
+        spokes: 4096,
+        samples: 32,
+    };
+    const PICTURE: Picture = Picture {
+        grid: FINE,
+        resolutions: &[("As sent", None), ("Fine", Some(FINE))],
+    };
+
+    /// A radar with `PICTURE` at the image resolution `resolution`, and the
+    /// spoke batches it broadcasts.
+    fn picture_rig(resolution: i32) -> (CommonRadar, broadcast::Receiver<Bytes>) {
+        let radars = SharedRadars::new();
+        let mut info = test_helpers::radar_info_with_image_resolution(&radars, "PIC");
+        info.set_picture(PICTURE);
+        info.controls
+            .set_value(
+                &ControlId::ImageResolution,
+                Value::Number(resolution.into()),
+            )
+            .unwrap();
+        let rx = info.message_tx.subscribe();
+        let control_update_rx = info.controls.control_update_subscribe();
+        let args = <Cli as clap::Parser>::parse_from(["mayara-server"]);
+        let common = CommonRadar::new(
+            &args,
+            info.key(),
+            info,
+            radars,
+            control_update_rx,
+            false,
+            None,
+        );
+        (common, rx)
+    }
+
+    fn broadcast_spokes(rx: &mut broadcast::Receiver<Bytes>) -> Vec<(u32, usize)> {
+        let bytes = rx.try_recv().expect("a batch was broadcast");
+        RadarMessage::parse_from_bytes(&bytes)
+            .unwrap()
+            .spokes
+            .iter()
+            .map(|s| (s.angle, s.data.len()))
+            .collect()
+    }
+
+    /// Clients are told the picture's grid, with sparse spokes, while the
+    /// radar keeps its own for tracking and trails.
+    #[test]
+    fn a_picture_declares_its_own_geometry() {
+        let (common, _) = picture_rig(0);
+        let info = &common.info;
+
+        assert_eq!(
+            (info.picture_spokes(), info.picture_spoke_len()),
+            (4096, 32)
+        );
+        assert_eq!(
+            (info.spokes_per_revolution, info.max_spoke_len),
+            (2048, 512)
+        );
+        assert!(info.sparse_spokes);
+        assert!(info.controls.get(&ControlId::SpokeProcessing).is_some());
+    }
+
+    #[test]
+    fn the_spokes_as_sent_go_out_once_on_the_picture_angles() {
+        let (mut common, mut rx) = picture_rig(0);
+
+        for angle in [0, 1, 2, 0] {
+            common.add_spoke(1000, angle, None, vec![5; 16]);
+        }
+
+        assert_eq!(broadcast_spokes(&mut rx), [(0, 16), (2, 16), (4, 16)]);
+    }
+
+    /// Each spoke waits for the next to blend with, so a turn goes out one
+    /// spoke late, and the spoke count stays the radar's.
+    #[test]
+    fn a_fine_picture_goes_out_resampled() {
+        let (mut common, mut rx) = picture_rig(1);
+
+        for angle in [0, 1, 2, 0] {
+            common.add_spoke(1000, angle, None, vec![5; 16]);
+        }
+
+        assert_eq!(
+            broadcast_spokes(&mut rx),
+            [(0, 32), (1, 32), (2, 32), (3, 32)]
+        );
+        let spokes = common.info.controls.get(&ControlId::Spokes);
+        assert_eq!(spokes.and_then(|c| c.value), Some(3.));
+    }
+
+    /// A radar learns its legend after it is found, as a Quantum does from
+    /// its model: strengths blend by the legend the spokes come with.
+    #[test]
+    fn a_picture_blends_by_the_legend_the_radar_reports() {
+        let (mut common, mut rx) = picture_rig(1);
+        common.info.set_pixel_values(128);
+
+        for (angle, strength) in [(0, 0), (1, 100), (2, 100), (0, 0)] {
+            common.add_spoke(1000, angle, None, vec![strength; 16]);
+        }
+
+        let bytes = rx.try_recv().expect("a batch was broadcast");
+        let message = RadarMessage::parse_from_bytes(&bytes).unwrap();
+        let between = message.spokes[1].data[0];
+        assert!(0 < between && between < 100, "{between}");
+    }
+
     mod test_helpers {
         use super::*;
         use crate::radar::settings::new_auto_standby;
@@ -3819,6 +4019,43 @@ mod tests {
             dual: Option<&str>,
         ) -> RadarInfo {
             radar_info_with_spokes(radars, serial, dual, false)
+        }
+
+        /// A radar with an image resolution control to choose its picture.
+        pub(super) fn radar_info_with_image_resolution(
+            radars: &SharedRadars,
+            serial: &str,
+        ) -> RadarInfo {
+            let args = Cli::parse_from(["mayara-server"]);
+            let addr = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 6878);
+            RadarInfo::new(
+                radars,
+                &args,
+                Brand::Emulator,
+                Some(serial),
+                None,
+                None,
+                16,
+                2048,
+                512,
+                addr,
+                Ipv4Addr::new(10, 0, 0, 1),
+                addr,
+                addr,
+                addr,
+                |id, tx| {
+                    let mut controls = HashMap::new();
+                    crate::radar::settings::new_list(
+                        ControlId::ImageResolution,
+                        &["As sent", "Fine"],
+                    )
+                    .applied_by_mayara()
+                    .build(&mut controls);
+                    SharedControls::new(id, tx, &args, controls)
+                },
+                false,
+                false,
+            )
         }
 
         pub(super) fn radar_info_with_spokes(

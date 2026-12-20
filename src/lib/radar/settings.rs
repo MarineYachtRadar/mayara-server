@@ -401,7 +401,7 @@ impl ControlId {
             ControlId::ParkPosition => "Antenna park position when entering standby",
             ControlId::TransmitChannel => "Transmit frequency channel selection (auto or manual)",
             ControlId::ImageResolution => {
-                "Samples per spoke and spokes per rotation the radar sends"
+                "Samples per spoke and spokes per rotation of the radar picture"
             }
             ControlId::NearStcCurve => "Near-range STC suppression curve",
             ControlId::MiddleStcCurve => "Middle-range STC suppression curve",
@@ -672,8 +672,7 @@ impl Controls {
     /// going unreachable and coming back cannot leave a stale flag behind.
     fn effective(&self, control: &Control) -> Control {
         let mut control = control.clone();
-        control.item.is_read_only |=
-            !self.command_reachable && self.sent_to_radar(&control.item.control_id);
+        control.item.is_read_only |= !self.command_reachable && self.sent_to_radar(&control);
 
         control
     }
@@ -696,16 +695,17 @@ impl Controls {
         }
     }
 
-    fn sent_to_radar(&self, control_id: &ControlId) -> bool {
-        control_id.get_destination() == ControlDestination::Command
-            && !self.replay_local.contains(control_id)
+    fn sent_to_radar(&self, control: &Control) -> bool {
+        control.item.destination() == ControlDestination::Command
+            && !self.replay_local.contains(&control.item.control_id)
     }
 
     fn insert(&mut self, control_id: ControlId, value: Control) {
         // A replay cannot reach a radar, but mayara's own target controls
         // still act on the recording, as `new_base` allows.
-        let replay_locked =
-            self.replay && control_id.get_destination() != ControlDestination::Target;
+        let replay_locked = self.replay
+            && control_id.get_destination() != ControlDestination::Target
+            && !value.item.applied_by_mayara;
         let v = Control {
             item: ControlDefinition {
                 is_read_only: replay_locked || value.item.is_read_only,
@@ -745,7 +745,9 @@ impl Controls {
 
         if args.is_replay() {
             controls.iter_mut().for_each(|(_k, v)| {
-                if v.item.control_id.get_destination() != ControlDestination::Target {
+                if v.item.control_id.get_destination() != ControlDestination::Target
+                    && !v.item.applied_by_mayara
+                {
                     v.item.is_read_only = true;
                 }
             });
@@ -1239,7 +1241,7 @@ impl SharedControls {
                     return self.send_to_command_handler(cv, reply_tx);
                 }
 
-                match cv.id.get_destination() {
+                match c.item.destination() {
                     ControlDestination::Internal => {
                         if let Some(value) = cv.value {
                             self.set_value(&cv.id, value)
@@ -1470,8 +1472,8 @@ impl SharedControls {
             // keep working and stay settable; only those that end up as a
             // datagram to the radar read differently now. Ones that are stored
             // read-only anyway did not change, so clients need not hear of them.
-            for (id, control) in locked.controls.iter() {
-                if locked.sent_to_radar(id) && !control.item.is_read_only {
+            for control in locked.controls.values() {
+                if locked.sent_to_radar(control) && !control.item.is_read_only {
                     delta.add_meta_for_control(&radar_id, &locked.effective(control));
                 }
             }
@@ -2887,6 +2889,14 @@ impl ControlBuilder {
         self
     }
 
+    /// Keep the control in mayara instead of sending it to the radar: on this
+    /// radar mayara does what it asks. Settable on a replay too.
+    pub(crate) fn applied_by_mayara(mut self) -> Self {
+        self.control.item.applied_by_mayara = true;
+
+        self
+    }
+
     /// Show the control in another category than its id's own, for a radar
     /// where it does something else: Koden's pulse width is a setting.
     pub(crate) fn category(mut self, category: Category) -> Self {
@@ -4187,6 +4197,11 @@ pub struct ControlDefinition {
     is_send_always: bool, // Whether the controlvalue is sent out to client in all state messages
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) max_distance: Option<f64>, // For Zone controls: maximum distance in meters
+    /// mayara applies this control itself on this radar, where other radars
+    /// send it to the radar: a Quantum's image resolution is resampled here,
+    /// a Koden's is set in the radar.
+    #[serde(skip)]
+    applied_by_mayara: bool,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -4249,6 +4264,16 @@ impl ControlDefinition {
             is_read_only,
             is_send_always,
             max_distance: None,
+            applied_by_mayara: false,
+        }
+    }
+
+    /// Where a client's request for this control goes.
+    pub(crate) fn destination(&self) -> ControlDestination {
+        if self.applied_by_mayara {
+            ControlDestination::Internal
+        } else {
+            self.control_id.get_destination()
         }
     }
 }
@@ -5457,6 +5482,44 @@ mod test {
         let read_only = |id: &ControlId| all.get(id).map(|c| c.item().is_read_only);
         assert_eq!(read_only(&ControlId::Doppler), Some(false));
         assert_eq!(read_only(&ControlId::Range), Some(true));
+    }
+
+    fn controls_with_image_resolution(args: &[&str]) -> SharedControls {
+        let args = Cli::parse_from(args);
+        let tx = tokio::sync::broadcast::Sender::new(10);
+        let mut controls = SharedControls::new("ray1234".to_string(), tx, &args, HashMap::new());
+        controls.add(new_list(ControlId::ImageResolution, &["Native", "Fine"]).applied_by_mayara());
+        controls
+    }
+
+    /// A control mayara applies itself is set here, and the radar never
+    /// hears of it.
+    #[test]
+    fn a_control_mayara_applies_is_kept_from_the_radar() {
+        let controls = controls_with_image_resolution(&["mayara-server"]);
+        let mut sent = controls.control_update_subscribe();
+        let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(8);
+
+        let cv = ControlValue::new(ControlId::ImageResolution, 1.into());
+        controls.process_client_request(cv, reply_tx).unwrap();
+
+        assert!(sent.try_recv().is_err(), "nothing went to the radar");
+        let value = controls.get(&ControlId::ImageResolution).unwrap().value;
+        assert_eq!(value, Some(1.));
+    }
+
+    /// Neither a replay nor an unreachable radar stops what mayara does
+    /// itself.
+    #[test]
+    fn a_control_mayara_applies_stays_settable() {
+        for args in [&["mayara-server"][..], &["mayara-server", "--replay"]] {
+            let controls = controls_with_image_resolution(args);
+            controls.set_command_reachable(false, "on another subnet");
+
+            let all = controls.get_controls();
+            let image_resolution = all.get(&ControlId::ImageResolution).unwrap();
+            assert!(!image_resolution.item().is_read_only, "{args:?}");
+        }
     }
 
     /// Outside a replay the radar decides, so nothing is unlocked.

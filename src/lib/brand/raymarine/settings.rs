@@ -72,6 +72,10 @@ pub(crate) fn new(
                 .wire_units(Units::Degrees)
                 .build(&mut controls);
             new_numeric(ControlId::SeaClutterCurve, 1., 2.).build(&mut controls);
+            let labels = super::protocol::QUANTUM_RESOLUTIONS.map(|(label, _)| label);
+            new_list(ControlId::ImageResolution, &labels)
+                .applied_by_mayara()
+                .build(&mut controls);
         }
         BaseModel::RD => {
             // The scanner's "Heater hour count": lifetime magnetron heater time,
@@ -281,6 +285,24 @@ mod tests {
 
     /// A Quantum's sea is 0..100 on the wire both ways, so a report of 50 must
     /// read 50. It was divided by 255, so every sea level read as 0.
+    /// A Quantum's picture is resampled by mayara, at the resolution chosen;
+    /// an RD sends the resolution it has.
+    #[test]
+    fn image_resolution_is_offered_on_a_quantum_only() {
+        let args = Cli::parse_from(["mayara-server"]);
+        for (model, controls) in BaseModel::iter().zip(controls_for_every_model(&args)) {
+            let image_resolution = controls.get(&ControlId::ImageResolution);
+            assert_eq!(
+                image_resolution.is_some(),
+                model == BaseModel::Quantum,
+                "{model:?}"
+            );
+            if let Some(control) = image_resolution {
+                assert_eq!(control.value, Some(0.), "the native picture first");
+            }
+        }
+    }
+
     #[test]
     fn quantum_sea_reads_as_reported() {
         let args = Cli::parse_from(["mayara-server"]);

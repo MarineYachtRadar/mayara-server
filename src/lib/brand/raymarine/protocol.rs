@@ -14,6 +14,8 @@
 
 #![allow(dead_code)]
 
+use crate::radar::resample::{Grid, Picture};
+
 // =============================================================================
 // Discovery
 // =============================================================================
@@ -347,6 +349,33 @@ pub(crate) const RD_SPOKES_PER_REVOLUTION: u16 = 2048;
 
 /// Quantum: maximum 252 samples per spoke.
 pub(crate) const QUANTUM_MAX_SPOKE_LEN: usize = 252;
+
+/// The plotter's own resampling grid for a Quantum, and mayara's finest.
+const QUANTUM_IMAGE: Grid = Grid {
+    spokes: 2048,
+    samples: 1024,
+};
+
+/// The Quantum image resolutions, samples per spoke × spokes a turn, and the
+/// grid each resamples onto; the native picture is sent as it is.
+pub(crate) const QUANTUM_RESOLUTIONS: [(&str, Option<Grid>); 3] = [
+    ("Native (252 × 250)", None),
+    (
+        "512 × 1024",
+        Some(Grid {
+            spokes: 1024,
+            samples: 512,
+        }),
+    ),
+    ("1024 × 2048", Some(QUANTUM_IMAGE)),
+];
+
+/// Clients get a Quantum's picture on the plotter's grid whatever resolution
+/// is chosen; a coarser one, the native picture included, sends fewer spokes.
+pub(crate) const QUANTUM_PICTURE: Picture = Picture {
+    grid: QUANTUM_IMAGE,
+    resolutions: &QUANTUM_RESOLUTIONS,
+};
 
 /// RD HD: maximum 1024 samples per spoke.
 pub(crate) const RD_HD_MAX_SPOKE_LEN: usize = 1024;

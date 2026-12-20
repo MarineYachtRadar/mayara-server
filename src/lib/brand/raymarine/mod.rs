@@ -40,6 +40,9 @@ const RAYMARINE_BEACON_ADDRESS: SocketAddr =
 const RAYMARINE_QUANTUM_WIFI_ADDRESS: SocketAddr =
     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(232, 1, 1, 1)), 5800);
 
+/// Fill in the spoke processing list `Clean, Fill, Reduce, Smooth`.
+const SPOKE_PROCESSING_FILL: i32 = 1;
+
 #[derive(Clone, Debug)]
 struct RaymarineModel {
     model: BaseModel,
@@ -514,6 +517,13 @@ impl RaymarineLocator {
                         doppler,
                         false,
                     );
+                    if model == BaseModel::Quantum {
+                        location_info.set_picture(protocol::QUANTUM_PICTURE);
+                        // Fill draws every resolution: it needs no spoke count
+                        location_info
+                            .controls
+                            .set_spoke_processing(SPOKE_PROCESSING_FILL);
+                    }
                     // Before the link_id identified it, a Raymarine was keyed
                     // by its report address.
                     location_info.legacy_addr = report_addr;
