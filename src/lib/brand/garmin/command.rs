@@ -111,8 +111,18 @@ impl Command {
 
     /// Ask an HD radar for its settings report.
     pub(crate) async fn request_settings_hd(&mut self) -> io::Result<()> {
-        let buf = build_request(CMD_HD_REQUEST_SETTINGS);
+        self.send_request(CMD_HD_REQUEST_SETTINGS).await
+    }
+
+    /// Send a command that carries no payload.
+    async fn send_request(&mut self, packet_type: u32) -> io::Result<()> {
+        let buf = build_request(packet_type);
         self.ensure_socket().await?.send(&buf).await?;
+        log::debug!(
+            "Garmin {}: sent command {:04X}",
+            self.radar_type,
+            packet_type
+        );
         Ok(())
     }
 
@@ -471,6 +481,12 @@ impl CommandSender for Command {
                 self.set_sentry_transmit_time(seconds).await
             }
             (ControlId::Doppler, GarminRadarType::XHD) => self.set_motionscope(value != 0).await,
+            (ControlId::RestoreDefaults, GarminRadarType::HD) => {
+                self.send_request(CMD_HD_RESTORE_DEFAULTS).await
+            }
+            (ControlId::RestoreDefaults, GarminRadarType::XHD) => {
+                self.send_request(MSG_RESTORE_DEFAULTS).await
+            }
             (ControlId::ParkPosition, GarminRadarType::XHD) => {
                 let radians = cv.as_f64().unwrap_or(0.0);
                 let value = (radians.to_degrees() as i32) * DEGREE_SCALE;
@@ -639,6 +655,53 @@ mod tests {
                 let len = radar.recv(&mut sent).await.unwrap();
                 assert_eq!(sent[..len], build_packet_9(message, on as u8));
             }
+        }
+    }
+
+    /// Restore Defaults, pressed in a client, reaches the radar as the
+    /// plotter sends it: a command without a payload.
+    #[tokio::test]
+    async fn restore_defaults_reaches_the_radar() {
+        use crate::brand::garmin::capabilities::GarminCapabilities;
+        use clap::Parser;
+
+        let args = crate::Cli::parse_from(["mayara-server"]);
+        let radar = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let std::net::SocketAddr::V4(addr) = radar.local_addr().unwrap() else {
+            unreachable!("bound to IPv4");
+        };
+
+        for (radar_type, caps, opcode) in [
+            (
+                GarminRadarType::HD,
+                GarminCapabilities::for_legacy_hd(),
+                CMD_HD_RESTORE_DEFAULTS,
+            ),
+            (
+                GarminRadarType::XHD,
+                GarminCapabilities::parse(&[0xff; 48]).unwrap(),
+                MSG_RESTORE_DEFAULTS,
+            ),
+        ] {
+            let controls = crate::brand::garmin::settings::new(
+                "gar1234".to_string(),
+                tokio::sync::broadcast::Sender::new(1),
+                &args,
+                radar_type,
+                &caps,
+                false,
+            );
+            let mut to_radar = controls.control_update_subscribe();
+            let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(8);
+            let press = ControlValue::new(ControlId::RestoreDefaults, "".into());
+            controls.process_client_request(press, reply_tx).unwrap();
+            let cv = to_radar.try_recv().unwrap().control_value;
+
+            let mut command = Command::new(radar_type, addr);
+            command.set_control(&cv, &controls).await.unwrap();
+            let mut sent = [0u8; 16];
+            let len = radar.recv(&mut sent).await.unwrap();
+            assert_eq!(sent[..len], build_request(opcode), "{radar_type}");
         }
     }
 

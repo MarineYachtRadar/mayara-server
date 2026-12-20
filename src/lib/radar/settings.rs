@@ -180,6 +180,7 @@ pub enum ControlId {
     // Added last, so the numeric ids above stay as they are
     ImageResolution,
     TargetTracking,
+    RestoreDefaults,
 }
 
 impl Display for ControlId {
@@ -270,7 +271,9 @@ impl ControlId {
             | ControlId::Supply5Voltage
             | ControlId::DeviceTemperature => Category::Info,
             ControlId::ScanAverageMode | ControlId::ScanAverageSensitivity => Category::Advanced,
-            ControlId::ParkPosition | ControlId::AutoStandby => Category::Installation,
+            ControlId::ParkPosition | ControlId::AutoStandby | ControlId::RestoreDefaults => {
+                Category::Installation
+            }
             ControlId::TransmitChannel => Category::Advanced,
             ControlId::ImageResolution => Category::Advanced,
             ControlId::NoiseRejection
@@ -329,6 +332,7 @@ impl ControlId {
             ControlId::TargetTracking => {
                 "Whether target tracking has the GPS position and true heading it needs"
             }
+            ControlId::RestoreDefaults => "Put the radar's own settings back to factory defaults",
             ControlId::ExclusionZone1 => "First exclusion zone (stationary only)",
             ControlId::ExclusionZone2 => "Second exclusion zone (stationary only)",
             ControlId::ExclusionZone3 => "Third exclusion zone (stationary only)",
@@ -437,6 +441,7 @@ impl ControlId {
             ControlId::GuardZone1 => "Guard zone",
             ControlId::GuardZone2 => "Guard zone (2)",
             ControlId::TargetTracking => "Target tracking",
+            ControlId::RestoreDefaults => "Restore defaults",
             ControlId::ExclusionZone1 => "Exclusion zone",
             ControlId::ExclusionZone2 => "Exclusion zone (2)",
             ControlId::ExclusionZone3 => "Exclusion zone (3)",
@@ -529,6 +534,7 @@ impl ControlId {
             ControlId::GuardZone1 => ControlDestination::Target,
             ControlId::GuardZone2 => ControlDestination::Target,
             ControlId::TargetTracking => ControlDestination::ReadOnly,
+            ControlId::RestoreDefaults => ControlDestination::Command,
             ControlId::ExclusionZone1 => ControlDestination::Target,
             ControlId::ExclusionZone2 => ControlDestination::Target,
             ControlId::ExclusionZone3 => ControlDestination::Target,

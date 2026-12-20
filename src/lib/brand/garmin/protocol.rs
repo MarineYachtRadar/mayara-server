@@ -302,6 +302,11 @@ pub(crate) const CMD_HD_SET_RPM_MODE: u32 = 0x02be;
 /// `0x02EE` — Request settings report (triggers a `MSG_HD_SETTINGS` reply).
 pub(crate) const CMD_HD_REQUEST_SETTINGS: u32 = 0x02ee;
 
+/// `0x02D1` — Restore the radar's settings to factory defaults. No payload.
+/// The plotter sends it for its "Restore Defaults" whatever state the radar
+/// reports.
+pub(crate) const CMD_HD_RESTORE_DEFAULTS: u32 = 0x02d1;
+
 /// `0x02FE` — Switch one setting on or off. Payload:
 /// `[u8 setting][u8 on][u8; 2]`.
 pub(crate) const CMD_HD_SWITCH: u32 = 0x02fe;
@@ -369,6 +374,9 @@ pub(crate) const MSG_RANGE_B_GAIN_MODE: u32 = 0x0926;
 
 /// `0x0927` — Range B gain level (dual-range).
 pub(crate) const MSG_RANGE_B_GAIN: u32 = 0x0927;
+
+/// `0x092E` — Restore the radar's settings to factory defaults. No payload.
+pub(crate) const MSG_RESTORE_DEFAULTS: u32 = 0x092e;
 
 /// `0x092F` — AFC tuning mode / trigger.
 pub(crate) const MSG_AFC_TUNING_MODE: u32 = 0x092f;
