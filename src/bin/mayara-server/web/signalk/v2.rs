@@ -760,8 +760,8 @@ impl Capabilities {
                 .iter()
                 .map(|r| r.distance() as u32)
                 .collect(),
-            spokes_per_revolution: info.spokes_per_revolution,
-            max_spoke_length: info.max_spoke_len,
+            spokes_per_revolution: info.picture_spokes(),
+            max_spoke_length: info.picture_spoke_len(),
             pixel_values: info.pixel_values,
             legend: info.get_legend(),
             has_doppler: info.doppler,

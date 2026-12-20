@@ -165,8 +165,8 @@ pub async fn start_recording(
     let mrr_writer = MrrWriter::new(
         writer,
         brand_id,
-        radar_info.spokes_per_revolution as u32,
-        radar_info.max_spoke_len as u32,
+        radar_info.picture_spokes() as u32,
+        radar_info.picture_spoke_len() as u32,
         radar_info.pixel_values as u32,
         capabilities_json,
         initial_state_json,

@@ -57,8 +57,18 @@ pub struct ExclusionRect {
 pub(crate) struct Radar {
     pub id: usize,
     pub user_name: String,
-    #[serde(default)]
-    pub spoke_processing: i32, // 0 = Clean, 1 = Fill, 2 = Reduce, 3 = Smooth
+    /// The spoke processing chosen, kept only for a radar that offers one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spoke_processing_mode: Option<i32>, // 0 = Clean, 1 = Fill, 2 = Reduce, 3 = Smooth
+    /// The setting `spoke_processing_mode` replaced, which every radar saved:
+    /// Clean where it offered no choice. Kept for a radar not found since,
+    /// until it is.
+    #[serde(
+        default,
+        rename = "spoke_processing",
+        skip_serializing_if = "Option::is_none"
+    )]
+    legacy_spoke_processing: Option<i32>,
     #[serde(default = "default_range_units")]
     pub range_units: i32, // 0 = Nautical, 1 = Metric, 2 = Mixed, 3 = Statute, 4 = Kiloyards
     #[serde(default = "default_auto_standby")]
@@ -500,9 +510,13 @@ impl Persistence {
             radar.user_name = user_name;
             modified = true;
         }
-        let spoke_processing = radar_info.controls.spoke_processing();
-        if radar.spoke_processing != spoke_processing {
-            radar.spoke_processing = spoke_processing;
+        let spoke_processing = radar_info
+            .controls
+            .get(&ControlId::SpokeProcessing)
+            .map(|_| radar_info.controls.spoke_processing());
+        if spoke_processing.is_some() && radar.spoke_processing_mode != spoke_processing {
+            radar.spoke_processing_mode = spoke_processing;
+            radar.legacy_spoke_processing = None;
             modified = true;
         }
         let range_units = radar_info.controls.range_units();
@@ -689,7 +703,12 @@ impl Persistence {
                 info.controls.set_model_name(model_name.clone());
             }
             info.controls.set_user_name(p.user_name.clone());
-            info.controls.set_spoke_processing(p.spoke_processing);
+            // A radar whose picture mayara resamples offered no choice before
+            // it did, so its old setting is only the Clean every radar saved.
+            let legacy = p.legacy_spoke_processing.filter(|_| !info.has_picture());
+            if let Some(mode) = p.spoke_processing_mode.or(legacy) {
+                info.controls.set_spoke_processing(mode);
+            }
             info.controls.set_range_units(p.range_units);
             info.controls.set_auto_standby(p.auto_standby);
             if let Some(ranges) = &p.ranges
@@ -1155,6 +1174,103 @@ mod tests {
 
     /// A settings file written before auto standby existed enables it at its
     /// default, so an upgrade stands an unwatched radar down like a fresh
+    /// A radar whose picture mayara resamples, which sends fewer spokes than
+    /// it declares and draws them filled.
+    fn radar_with_a_picture() -> RadarInfo {
+        use crate::radar::resample::{Grid, Picture};
+        const FINE: Grid = Grid {
+            spokes: 4096,
+            samples: 1024,
+        };
+        let mut info = found_radar();
+        info.set_picture(Picture {
+            grid: FINE,
+            resolutions: &[("Native", None), ("Fine", Some(FINE))],
+        });
+        info
+    }
+
+    const FILL: i32 = 1;
+    const SMOOTH: i32 = 3;
+
+    fn restored(info: &mut RadarInfo, saved: &str) -> Persistence {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = persistence_at(dir.path().join("settings.json"));
+        p.config
+            .radars
+            .insert(info.key(), serde_json::from_str(saved).unwrap());
+        p.update_info_from_persistence(info);
+        p.store(info);
+        p
+    }
+
+    /// Settings from before a Quantum's picture was resampled hold the Clean
+    /// every radar saved, which would leave its native picture full of gaps.
+    #[test]
+    fn a_picture_keeps_its_default_over_the_clean_every_radar_saved() {
+        let mut info = radar_with_a_picture();
+
+        let p = restored(
+            &mut info,
+            r#"{"id": 1, "user_name": "", "spoke_processing": 0}"#,
+        );
+
+        assert_eq!(info.controls.spoke_processing(), SMOOTH);
+        let saved = serde_json::to_string(&p.config.radars[&info.key()]).unwrap();
+        assert!(saved.contains(r#""spoke_processing_mode":3"#), "{saved}");
+        assert!(!saved.contains(r#""spoke_processing":"#), "{saved}");
+    }
+
+    /// A radar not found since the upgrade keeps its old setting through
+    /// whatever else is saved in the meantime.
+    #[test]
+    fn an_old_setting_waits_for_its_radar() {
+        let saved = r#"{"id": 1, "user_name": "", "spoke_processing": 3}"#;
+        let radar: Radar = serde_json::from_str(saved).unwrap();
+
+        let rewritten = serde_json::to_string(&radar).unwrap();
+
+        assert!(rewritten.contains(r#""spoke_processing":3"#), "{rewritten}");
+    }
+
+    /// What a user chose on a radar that already offered the choice is kept.
+    #[test]
+    fn an_older_spoke_processing_choice_survives() {
+        let mut info = found_radar();
+
+        restored(
+            &mut info,
+            r#"{"id": 1, "user_name": "", "spoke_processing": 3}"#,
+        );
+
+        assert_eq!(info.controls.spoke_processing(), SMOOTH);
+    }
+
+    #[test]
+    fn a_later_choice_on_a_picture_is_kept() {
+        let mut info = radar_with_a_picture();
+
+        restored(
+            &mut info,
+            r#"{"id": 1, "user_name": "", "spoke_processing_mode": 1}"#,
+        );
+
+        assert_eq!(info.controls.spoke_processing(), FILL);
+    }
+
+    /// A picture offers no Clean, so a Clean saved for it is not taken up.
+    #[test]
+    fn a_picture_never_restores_clean() {
+        let mut info = radar_with_a_picture();
+
+        restored(
+            &mut info,
+            r#"{"id": 1, "user_name": "", "spoke_processing_mode": 0}"#,
+        );
+
+        assert_eq!(info.controls.spoke_processing(), SMOOTH);
+    }
+
     /// install does.
     #[test]
     fn auto_standby_defaults_to_one_minute_for_old_settings() {

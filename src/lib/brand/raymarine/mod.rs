@@ -514,6 +514,9 @@ impl RaymarineLocator {
                         doppler,
                         false,
                     );
+                    if model == BaseModel::Quantum {
+                        location_info.set_picture(protocol::QUANTUM_PICTURE);
+                    }
                     // Before the link_id identified it, a Raymarine was keyed
                     // by its report address.
                     location_info.legacy_addr = report_addr;

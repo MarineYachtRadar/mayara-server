@@ -70,8 +70,8 @@ impl RecordingIdentity {
         let model_name = info.controls.model_name();
         Self {
             brand_id: crate::recording::recorder::brand_to_id(info.brand),
-            spokes_per_revolution: info.spokes_per_revolution,
-            max_spoke_len: info.max_spoke_len,
+            spokes_per_revolution: info.picture_spokes(),
+            max_spoke_len: info.picture_spoke_len(),
             pixel_values: info.pixel_values,
             doppler_levels: info.doppler_levels(),
             has_rain_class: info.has_rain_class(),
