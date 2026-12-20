@@ -187,7 +187,7 @@ impl Command {
         // through send_12_signed so that negative offsets (e.g. a port-side
         // antenna) are not silently mangled by an i32→u32 cast on a value
         // computed from a chained multiplication.
-        let value = (radians.to_degrees() as i32) * DEGREE_SCALE;
+        let value = xhd_angle(radians);
         self.send_12_signed(MSG_BEARING_ALIGNMENT, value).await
     }
 
@@ -320,8 +320,8 @@ impl Command {
         if enabled {
             // No-TX zone bounds are signed int32 deg × 32 in the range
             // [-180°, +180°]. Use send_12_signed so the sign is preserved.
-            let start = (start_rad.to_degrees() as i32) * DEGREE_SCALE;
-            let end = (end_rad.to_degrees() as i32) * DEGREE_SCALE;
+            let start = xhd_angle(start_rad);
+            let end = xhd_angle(end_rad);
             self.send_9(mode, 1).await?;
             self.send_12_signed(start_op, start).await?;
             self.send_12_signed(stop_op, end).await
@@ -489,7 +489,7 @@ impl CommandSender for Command {
             }
             (ControlId::ParkPosition, GarminRadarType::XHD) => {
                 let radians = cv.as_f64().unwrap_or(0.0);
-                let value = (radians.to_degrees() as i32) * DEGREE_SCALE;
+                let value = xhd_angle(radians);
                 self.send_12_signed(MSG_PARK_POSITION, value).await
             }
             (ControlId::Tune, GarminRadarType::XHD) => {
@@ -553,6 +553,12 @@ const HD_SEA_AUTO_CALM: [u8; 2] = [33, 1];
 fn hd_sea(auto: bool, value: u8) -> u32 {
     let [gain, mode] = if auto { HD_SEA_AUTO_CALM } else { [value, 0] };
     u32::from_le_bytes([gain, mode, 0, 0])
+}
+
+/// An angle as an xHD takes it: whole degrees x 32. Rounded, as some whole
+/// degrees come back from radians a hair short of themselves.
+fn xhd_angle(radians: f64) -> i32 {
+    (radians.to_degrees().round() as i32) * DEGREE_SCALE
 }
 
 /// A bearing alignment in half degrees, where one to port counts back from a
@@ -710,6 +716,17 @@ mod tests {
         assert_eq!(hd_sea(false, 51).to_le_bytes(), [51, 0, 0, 0]);
         // Automatic sends the preset of a calm sea, not the manual level.
         assert_eq!(hd_sea(true, 51).to_le_bytes(), [33, 1, 0, 0]);
+    }
+
+    #[test]
+    fn xhd_angle_keeps_every_whole_degree() {
+        for degrees in -180..=180 {
+            assert_eq!(
+                xhd_angle(f64::from(degrees).to_radians()),
+                degrees * DEGREE_SCALE,
+                "{degrees}"
+            );
+        }
     }
 
     #[test]
