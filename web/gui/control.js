@@ -1565,9 +1565,6 @@ function setControlValue(cv) {
       if (cv.id === "spokeProcessing" && window.ppi?.setProcessingMode) {
         window.ppi.setProcessingMode(SpokeProcessingMode.fromIndex(cv.value));
       }
-      if (cv.id === "imageResolution" && window.ppi?.setImageResolution) {
-        window.ppi.setImageResolution(cv.value);
-      }
 
       // Handle allowed/disallowed state
       if (cv.hasOwnProperty("allowed")) {
@@ -1958,6 +1955,10 @@ function connectStateStream(streamUrl, radarIdParam) {
                 const cv = { ...item.value, id: controlId };
                 confirmControl(controlId);
                 setControlValue(localView.radarReported(cv));
+                // Only what the radar reports changes the spokes that arrive
+                if (controlId === "imageResolution" && window.ppi?.setImageResolution) {
+                  window.ppi.setImageResolution(cv.value);
+                }
               }
               // Notify stream message callbacks for all values (targets, etc.)
               streamMessageCallbacks.forEach((cb) => {
