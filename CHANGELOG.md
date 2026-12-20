@@ -5,6 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.19.0 (2026-12-20)
+
+<!-- Release notes generated using configuration in .github/release.yml at main -->
+
+## What's Changed
+### 🚀 Features
+* feat(garmin): add a button to restore the radar's factory defaults by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1004
+### 🐛 Fixes
+* fix(arpa): follow ships on a Raymarine Quantum by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/976
+* fix(navico): find radars behind a snooping switch by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/978
+* fix(garmin): show MotionScope directions the right way round by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/982
+* fix(arpa): confirm only targets that move steadily by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/981
+* fix(garmin): offer MotionScope as Off or On by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/983
+* fix(garmin): show and set HD radar state and settings by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/986
+* fix(gui): clear old echoes on radars with sparse spokes by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/987
+* fix(gui): skip the sweeps missed while the page was hidden by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/990
+* fix(furuno): send position, course and speed to the radar by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/992
+* fix(controls): refuse a fraction for a whole-number control by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/994
+* fix(garmin): show the error code of a faulty HD radar by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1003
+* fix(network): keep the radar picture moving on Windows by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1002
+* fix(garmin): set xHD angles to the degree asked for by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1001
+* fix(garmin): show bearing alignment and park position in degrees by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/995
+* fix(gui): keep Doppler and trail colors in Smooth by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/988
+### 📦 Dependencies
+* build(deps): bump mdns-sd from 0.22.1 to 0.23.0 by @dependabot[bot] in https://github.com/MarineYachtRadar/mayara-server/pull/997
+* build(deps): bump the cargo-minor-patch group with 3 updates by @dependabot[bot] in https://github.com/MarineYachtRadar/mayara-server/pull/996
+
+
+**Full Changelog**: https://github.com/MarineYachtRadar/mayara-server/compare/v3.18.0...v3.19.0
+
 ## 3.18.0 (2026-12-15)
 
 <!-- Release notes generated using configuration in .github/release.yml at main -->
