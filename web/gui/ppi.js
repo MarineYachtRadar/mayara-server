@@ -913,18 +913,24 @@ class PPI {
     if (!this.legend || !this.spokesPerRevolution) {
       return;
     }
-    this.spokeProcessor = SpokeProcessorFactory.create(
+    const processor = SpokeProcessorFactory.create(
       this.processingMode,
       this.spokesPerRevolution,
       this.legend,
       this.sparseSpokes
     );
+    this.spokeProcessor = processor;
 
     // Set up calibration callback for reduce processor
     // Use setTimeout to defer resize until after current spoke processing completes
-    if (this.spokeProcessor.setCalibrationCallback) {
-      this.spokeProcessor.setCalibrationCallback((actualSpokes) => {
-        setTimeout(() => this.#resizeBufferForActualSpokes(actualSpokes), 0);
+    if (processor.setCalibrationCallback) {
+      processor.setCalibrationCallback((actualSpokes) => {
+        setTimeout(() => {
+          // A mode switch in between gave the buffer to another processor
+          if (this.spokeProcessor === processor) {
+            this.#resizeBufferForActualSpokes(actualSpokes);
+          }
+        }, 0);
       });
     }
   }
@@ -941,8 +947,18 @@ class PPI {
     // Update spoke count
     this.spokesPerRevolution = actualSpokes;
 
-    // Resize data buffer
+    // Resize data buffer, keeping the picture: each new row takes the old row
+    // at its middle
+    const oldData = this.data;
     this.data = new Uint8Array(actualSpokes * this.maxspokelength);
+    for (let row = 0; row < actualSpokes; row++) {
+      const oldRow = Math.floor(((row + 0.5) * originalSpokes) / actualSpokes);
+      const start = oldRow * this.maxspokelength;
+      this.data.set(
+        oldData.subarray(start, start + this.maxspokelength),
+        row * this.maxspokelength
+      );
+    }
     this.#resetWriteTracking();
 
     // Notify renderer of new dimensions
@@ -950,7 +966,7 @@ class PPI {
       this.renderer.setSpokes(actualSpokes, this.maxspokelength);
     }
 
-    // Clear display with new buffer
+    // Show the new buffer
     if (this.renderer && this.renderer.clearDisplay) {
       this.renderer.clearDisplay(this.data, actualSpokes, this.maxspokelength);
     }
