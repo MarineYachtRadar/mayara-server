@@ -340,7 +340,9 @@ function updateTickMarks(slider) {
 // Buttons whose action cannot be taken back ask first
 const BUTTON_CONFIRMATIONS = {
   restoreDefaults:
-    "Put the radar's own settings back to factory defaults?\n\nThis cannot be undone.",
+    "Put the radar's own settings back to factory defaults?\n\n" +
+    "Installation settings such as bearing alignment, antenna height and " +
+    "blanking may be reset too, and the radar may restart. This cannot be undone.",
 };
 
 const ButtonValue = (id, name) =>

@@ -383,6 +383,13 @@ impl CommandSender for Command {
         cv: &ControlValue,
         controls: &SharedControls,
     ) -> Result<(), RadarError> {
+        // A button carries no value
+        if cv.id == ControlId::RestoreDefaults {
+            return self
+                .send(CommandMode::Set, CommandId::SetMemory, &RESTORE_DEFAULTS)
+                .await;
+        }
+
         // For auto-only requests (no explicit value), use the current control
         // value so the radar receives a valid command.
         let value = match cv.as_i32() {
@@ -766,6 +773,10 @@ impl CommandSender for Command {
     }
 }
 
+/// SetMemory's factory default (memory 0) that keeps the radar's network
+/// settings (status 2), so it comes back at the address mayara knows.
+const RESTORE_DEFAULTS: [i32; 2] = [2, 0];
+
 /// Convert an angle in radians to Furuno spoke units (0–8191).
 fn radians_to_spokes(radians: f64) -> i32 {
     ((radians / TAU * SPOKES as f64).round() as i32).rem_euclid(SPOKES as i32)
@@ -893,6 +904,22 @@ mod tests {
             .unwrap();
 
         assert_eq!(wire.0.lock().unwrap().as_slice(), b"$S63,0,80,0,80,0\r\n");
+    }
+
+    /// Restore defaults is the NXT's factory default that keeps the radar at
+    /// its address, and nothing else follows it: the radar restarts.
+    #[tokio::test]
+    async fn restore_defaults_keeps_the_radar_at_its_address() {
+        let (mut command, info, wire) = nxt();
+
+        set(
+            &mut command,
+            &info,
+            cv(ControlId::RestoreDefaults, json!("")),
+        )
+        .await;
+
+        assert_eq!(wire.0.lock().unwrap().as_slice(), b"$SF6,2,0\r\n");
     }
 
     /// The login sentence is the one packet that ends in a bare LF: it carries

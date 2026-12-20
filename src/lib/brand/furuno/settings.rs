@@ -5,7 +5,8 @@ use crate::{
     radar::settings::{
         ControlBuilder, ControlId, HAS_AUTO_NOT_ADJUSTABLE, RANGE_UNITS_KILOYARDS,
         RANGE_UNITS_METRIC, RANGE_UNITS_NAMES, RANGE_UNITS_NAUTICAL, RANGE_UNITS_STATUTE,
-        SharedControls, new_auto, new_auto_standby, new_list, new_numeric, new_sector, new_string,
+        SharedControls, new_auto, new_auto_standby, new_button, new_list, new_numeric, new_sector,
+        new_string,
     },
     radar::{
         FRAC_NM_2, FRAC_NM_4, FRAC_NM_8, FRAC_NM_16, NM, RadarInfo, range::Ranges, units::Units,
@@ -614,6 +615,8 @@ pub(crate) fn update_when_model_known(info: &mut RadarInfo, model: RadarModel, v
             .add(new_numeric(ControlId::TimedRun, 10., 120.).wire_units(Units::Seconds));
     }
     if model.is_nxt() {
+        // Traced in the NXT firmware; the other families run other firmware
+        info.controls.add(new_button(ControlId::RestoreDefaults));
         info.controls
             .add(new_list(ControlId::EchoFormat, &["IMO", "Tile"]));
         for control_id in [ControlId::Supply12Voltage, ControlId::Supply5Voltage] {
@@ -1260,6 +1263,22 @@ mod tests {
                 controls.contains_key(&ControlId::BearingAlignment),
                 "{:?}",
                 controls.model_name()
+            );
+        }
+    }
+
+    /// Restore defaults is offered on the NXT, whose firmware the reset was
+    /// traced in, and on no other Furuno.
+    #[test]
+    fn only_the_nxt_can_restore_defaults() {
+        use strum::IntoEnumIterator;
+        let args = Cli::parse_from(["mayara-server"]);
+
+        for (model, controls) in RadarModel::iter().zip(controls_for_every_model(&args)) {
+            assert_eq!(
+                controls.contains_key(&ControlId::RestoreDefaults),
+                model.is_nxt(),
+                "{model}"
             );
         }
     }

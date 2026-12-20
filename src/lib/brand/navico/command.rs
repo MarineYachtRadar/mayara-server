@@ -14,10 +14,10 @@ use super::protocol::{
     CMD_INTERFERENCE_REJECTION, CMD_LOCAL_INTERFERENCE_REJECTION, CMD_NOISE_REJECTION,
     CMD_NOTRANSMIT_ENABLE, CMD_NOTRANSMIT_SECTOR, CMD_POWER_ON, CMD_RANGE, CMD_SCAN_SPEED,
     CMD_SEA_STATE, CMD_TARGET_BOOST, CMD_TARGET_EXPANSION, CMD_TARGET_SEPARATION, CMD_TRANSMIT,
-    CMD_USE_MODE, COMMAND_STAY_ON_A, GAIN_VARIANT_GAIN, GAIN_VARIANT_RAIN, GAIN_VARIANT_SEA,
-    GAIN_VARIANT_SIDELOBE, INSTALL_TAG_ANTENNA_HEIGHT, INSTALL_TAG_ANTENNA_OFFSET,
-    REQUEST_STATE_BATCH, REQUEST_STATE_PROPERTIES, SEA_AUTO_HARBOR, SEA_AUTO_MANUAL,
-    control_opcode,
+    CMD_USE_MODE, COMMAND_FACTORY_DEFAULTS, COMMAND_STAY_ON_A, GAIN_VARIANT_GAIN,
+    GAIN_VARIANT_RAIN, GAIN_VARIANT_SEA, GAIN_VARIANT_SIDELOBE, INSTALL_TAG_ANTENNA_HEIGHT,
+    INSTALL_TAG_ANTENNA_OFFSET, REQUEST_STATE_BATCH, REQUEST_STATE_PROPERTIES, SEA_AUTO_HARBOR,
+    SEA_AUTO_MANUAL, control_opcode,
 };
 
 // Last byte of the HALO sea clutter command: which of the three things the
@@ -367,6 +367,12 @@ impl Command {
         frames
     }
 
+    /// The datagrams of a factory reset. The plotters re-read the radar's
+    /// state afterwards, so its settings show the defaults.
+    fn restore_defaults_frames() -> [&'static [u8]; 2] {
+        [&COMMAND_FACTORY_DEFAULTS, &REQUEST_STATE_BATCH]
+    }
+
     pub(super) async fn send_report_requests(
         &mut self,
         stay_alive: bool,
@@ -597,6 +603,12 @@ impl CommandSender for Command {
             // the radar always reports distances in meters and the unit
             // choice only affects how the GUI labels them. Persist the
             // value in SharedControls without emitting a wire command.
+            ControlId::RestoreDefaults => {
+                for frame in Self::restore_defaults_frames() {
+                    self.send(frame).await?;
+                }
+                return Ok(());
+            }
             ControlId::RangeUnits => {
                 if let Some(v) = cv.value.as_ref().and_then(|v| v.as_f64()) {
                     let _ = controls.set_value(&ControlId::RangeUnits, v.into());
@@ -629,6 +641,16 @@ mod tests {
 
     fn encoded(frames: &[ControlCommand]) -> Vec<Vec<u8>> {
         frames.iter().map(|f| f.to_bytes().unwrap()).collect()
+    }
+
+    /// Restore defaults reaches a HALO as its plotter sends it: the factory
+    /// defaults command, then the query that brings the new settings back.
+    #[test]
+    fn restore_defaults_is_sent_as_the_plotter_sends_it() {
+        assert_eq!(
+            Command::restore_defaults_frames(),
+            [&[0x04, 0xc3][..], &[0x01, 0xc2][..]]
+        );
     }
 
     /// A number and a mode are two commands. Asking for both has to send

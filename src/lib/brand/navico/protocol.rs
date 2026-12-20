@@ -18,6 +18,9 @@
 //!
 //! - **Query (category `0xC2`)**: MFD → radar. Requests a state report.
 //!
+//! - **Factory (category `0xC3`)**: MFD → radar. Factory defaults and the
+//!   dealer's factory settings.
+//!
 //! - **Multi-device service (category `0xB1`/`0xB2`)**: used during discovery
 //!   on multicast group `236.6.7.5:6878`.
 //!
@@ -126,6 +129,15 @@ pub(crate) const CATEGORY_CONTROL: u8 = 0xC1;
 
 /// Category byte for MFD → radar query commands (`0xC2xx`).
 pub(crate) const CATEGORY_QUERY: u8 = 0xC2;
+
+/// Category byte for MFD → radar factory commands (`0xC3xx`).
+pub(crate) const CATEGORY_FACTORY: u8 = 0xC3;
+
+/// `0xC304` — NRPFactoryDefaults: restore the radar's settings to factory
+/// defaults. No payload. Navico's RadarSDK and both MFD generations (NOS,
+/// SRX) send it for "Reset radar to factory defaults", after which the MFD
+/// asks the user to set the radar up again.
+pub(crate) const FACTORY_DEFAULTS: u8 = 0x04;
 
 /// Category byte for radar → MFD state reports (`0xC4xx`).
 pub(crate) const CATEGORY_STATE: u8 = 0xC4;
@@ -345,6 +357,9 @@ pub(crate) const REQUEST_STATE_PROPERTIES: [u8; 2] = [QUERY_STATE_PROPERTIES, CA
 
 /// Request a batch of state reports (`0xC201`).
 pub(crate) const REQUEST_STATE_BATCH: [u8; 2] = [QUERY_REPORTS_BATCH, CATEGORY_QUERY];
+
+/// Restore the radar's factory defaults (`0xC304`).
+pub(crate) const COMMAND_FACTORY_DEFAULTS: [u8; 2] = [FACTORY_DEFAULTS, CATEGORY_FACTORY];
 
 /// "Stay on scanner A" ping (`0xC1A0`).
 pub(crate) const COMMAND_STAY_ON_A: [u8; 2] = [CMD_STAY_ON_A, CATEGORY_CONTROL];

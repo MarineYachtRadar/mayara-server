@@ -613,6 +613,12 @@ pub(crate) enum CommandId {
     /// `0xF5` — NN3 hardware diagnostics (frequent, read-only):
     /// `$NF5,<sub>,<p1>,<p2>,<p3>,<p4>`; subs 3 and 4 are the 12 V and 5 V rails.
     NN3Command = 0xF5,
+    /// `0xF6` — SetMemory: `$SF6,<status>,<memory>`. Memory 0 erases the
+    /// radar's stored settings and restarts it; status 2 keeps its network
+    /// settings, while the status 0 Furuno's plotters send also resets its
+    /// address. Memory 1 resets only target tracking. The NXT firmware does
+    /// nothing for other values.
+    SetMemory = 0xF6,
     /// `0xFE` — Range select (24-arg form).
     RangeSelect = 0xFE,
 }

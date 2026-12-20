@@ -6,7 +6,7 @@ use super::BaseModel;
 use crate::brand::CommandSender;
 use crate::network::create_connected_send;
 use crate::radar::range::Ranges;
-use crate::radar::settings::{ControlValue, SharedControls};
+use crate::radar::settings::{ControlId, ControlValue, SharedControls};
 use crate::radar::{RadarError, RadarInfo};
 
 mod quantum;
@@ -148,6 +148,10 @@ impl CommandSender for Command {
         cv: &ControlValue,
         controls: &SharedControls,
     ) -> Result<(), RadarError> {
+        // A button carries no value
+        if cv.id == ControlId::RestoreDefaults && self.model == BaseModel::Quantum {
+            return quantum::restore_defaults(self).await;
+        }
         let value = requested_value(cv, controls)?;
 
         match self.model {

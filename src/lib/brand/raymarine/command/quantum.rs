@@ -44,6 +44,28 @@ struct QuantumSectorCommand {
 
 const QUANTUM_COMMAND_FAMILY: [u8; 2] = [0x28, 0x00];
 
+/// `ScannerCommand_t` (`04 04 28 00 <n>`): the radar acts on sub-command `n`.
+const SCANNER_COMMAND: [u8; 2] = [0x04, 0x04];
+
+/// The `ScannerCommand_t` LightHouse sends for "Reset to factory defaults". The
+/// radar stands by, restores every setting (installation ones included) and
+/// restarts.
+const SCANNER_FACTORY_RESET: u16 = 3;
+
+/// The frame that restores a Quantum's factory defaults.
+fn restore_defaults_frame() -> Vec<u8> {
+    let mut cmd = Vec::with_capacity(8);
+    two_byte_command(&mut cmd, &SCANNER_COMMAND, SCANNER_FACTORY_RESET);
+    cmd
+}
+
+/// Restore a Quantum's factory defaults.
+pub async fn restore_defaults(command: &mut Command) -> Result<(), RadarError> {
+    let cmd = restore_defaults_frame();
+    log::info!("{}: Send command {:02X?}", command.info.key(), cmd);
+    command.send(&cmd).await
+}
+
 fn one_byte_command(cmd: &mut Vec<u8>, lead: &[u8], value: u8) {
     two_byte_command(cmd, lead, (value as u16) << 8);
 }
@@ -239,7 +261,8 @@ async fn send_no_transmit_cmd(
 #[cfg(test)]
 mod tests {
     use super::{
-        QuantumCommand, QuantumSectorCommand, one_byte_command, power_mode_code, two_byte_command,
+        QuantumCommand, QuantumSectorCommand, one_byte_command, power_mode_code,
+        restore_defaults_frame, two_byte_command,
     };
     use crate::radar::Power;
     use crate::util::encode;
@@ -256,6 +279,16 @@ mod tests {
         assert_eq!(
             bytes,
             vec![0x03, 0x04, 0x28, 0x00, 0x7c, 0xfc, 0x84, 0x03, 0x02]
+        );
+    }
+
+    /// The factory reset is the frame LightHouse sends: sub-command 3 in
+    /// byte 4, which is the only byte after the family the radar reads.
+    #[test]
+    fn restore_defaults_is_the_lighthouse_factory_reset() {
+        assert_eq!(
+            restore_defaults_frame(),
+            vec![0x04, 0x04, 0x28, 0x00, 0x03, 0x00, 0x00, 0x00]
         );
     }
 
