@@ -665,9 +665,10 @@ async function pollUpstreamStatus() {
       headers: { Accept: "application/json" },
     });
     if (res.ok) {
-      reachable = true;
       const data = await res.json();
       message = navStatusMessage(data?.nav);
+      // Only an answer that could be read says the problem is gone
+      reachable = true;
     }
   } catch {
     // Network blip — often the same trouble the banner is reporting. Leave
