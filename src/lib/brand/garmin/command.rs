@@ -848,4 +848,57 @@ mod tests {
         assert_eq!(NoTxZone::One.opcodes(), (0x093f, 0x0940, 0x0941));
         assert_eq!(NoTxZone::Two.opcodes(), (0x096a, 0x096b, 0x096c));
     }
+
+    /// A client's angle in radians reaches the radar as the radar's own
+    /// steps: half degrees on an HD, degrees x 32 on an xHD.
+    #[tokio::test]
+    async fn client_radians_reach_the_radar_in_its_steps() {
+        use crate::brand::garmin::capabilities::GarminCapabilities;
+        use clap::Parser;
+
+        let args = crate::Cli::parse_from(["mayara-server"]);
+        let caps = GarminCapabilities::parse(&[0xff; 48]).expect("a full 0x09B1 body");
+        let radar = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let std::net::SocketAddr::V4(radar_addr) = radar.local_addr().unwrap() else {
+            unreachable!("bound to an IPv4 address")
+        };
+
+        for (radar_type, id, expected) in [
+            (
+                GarminRadarType::HD,
+                ControlId::BearingAlignment,
+                build_packet_10(CMD_HD_SET_BEARING_ALIGNMENT, 720 - 40),
+            ),
+            (
+                GarminRadarType::XHD,
+                ControlId::BearingAlignment,
+                build_packet_12(MSG_BEARING_ALIGNMENT, (-20 * DEGREE_SCALE) as u32),
+            ),
+            (
+                GarminRadarType::XHD,
+                ControlId::ParkPosition,
+                build_packet_12(MSG_PARK_POSITION, (-20 * DEGREE_SCALE) as u32),
+            ),
+        ] {
+            let controls = crate::brand::garmin::settings::new(
+                "gar1234".to_string(),
+                tokio::sync::broadcast::Sender::new(1),
+                &args,
+                radar_type,
+                &caps,
+                false,
+            );
+            let mut to_radar = controls.control_update_subscribe();
+            let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(8);
+            let request = ControlValue::new(id, (-20f64).to_radians().into());
+            controls.process_client_request(request, reply_tx).unwrap();
+            let cv = to_radar.try_recv().unwrap().control_value;
+
+            let mut command = Command::new(radar_type, radar_addr);
+            command.set_control(&cv, &controls).await.unwrap();
+            let mut buf = [0u8; 64];
+            let len = radar.recv(&mut buf).await.unwrap();
+            assert_eq!(&buf[..len], expected.as_slice(), "{radar_type} {id}");
+        }
+    }
 }
