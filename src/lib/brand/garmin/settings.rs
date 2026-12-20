@@ -106,6 +106,7 @@ pub(crate) fn new(
             };
             new_numeric(ControlId::BearingAlignment, -PI, PI)
                 .wire_scale_factor(steps_per_degree * 180. / PI, true)
+                .wire_units(Units::Radians)
                 .build(&mut controls);
         }
 
@@ -114,6 +115,7 @@ pub(crate) fn new(
         {
             new_numeric(ControlId::ParkPosition, -PI, PI)
                 .wire_scale_factor(180. / PI, true)
+                .wire_units(Units::Radians)
                 .build(&mut controls);
         }
 
@@ -272,6 +274,40 @@ mod tests {
                     .is_err(),
                 "{id}"
             );
+        }
+    }
+
+    /// Bearing alignment and park position say they are radians, so a
+    /// client can show them in degrees.
+    #[test]
+    fn angles_carry_their_units() {
+        let args = Cli::parse_from(["mayara-server"]);
+        let every_capability = GarminCapabilities::parse(&[0xff; 48]).unwrap();
+        for (radar_type, ids) in [
+            (GarminRadarType::HD, &[ControlId::BearingAlignment][..]),
+            (
+                GarminRadarType::XHD,
+                &[ControlId::BearingAlignment, ControlId::ParkPosition][..],
+            ),
+        ] {
+            let tx = tokio::sync::broadcast::Sender::new(1);
+            let controls = new(
+                "gar1234".to_string(),
+                tx,
+                &args,
+                radar_type,
+                &every_capability,
+                false,
+            );
+            for id in ids {
+                let item = controls.get(id).expect("offered").item().clone();
+                assert_eq!(item.units, Some(Units::Radians), "{radar_type} {id}");
+                assert_eq!(
+                    (item.min_value, item.max_value),
+                    (Some(-PI), Some(PI)),
+                    "{radar_type} {id}"
+                );
+            }
         }
     }
 
