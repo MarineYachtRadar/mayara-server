@@ -44,6 +44,7 @@ import { SpokeBacklog, ClockReader, dropLateSpokes } from "./spoke-backlog.js";
 import { TargetDataBoxes } from "./data-boxes.js";
 import { COURSE_PATHS, routeId, routePoints, coursePlot } from "./route.js";
 import { startTourIfFirstVisit } from "./tour.js";
+import { BannerDismissal } from "./status-banner.js";
 import "./app-dock.js";
 
 var webSocket;
@@ -572,11 +573,13 @@ function updateCoursePlot() {
 // (`tcp:`) — nav still flows but the authenticated AIS REST seed is skipped,
 // so the overlay stays empty with no on-screen explanation. We poll the
 // `nav` block mayara reports on `/signalk` and surface a non-blocking banner
-// that auto-clears once the condition resolves.
+// that auto-clears once the condition resolves, or that the user closes.
 // ---------------------------------------------------------------------------
 
 const STATUS_POLL_OK_MS = 30000; // healthy: re-check occasionally
 const STATUS_POLL_WAIT_MS = 5000; // a banner is showing: re-check sooner
+
+const bannerDismissal = new BannerDismissal();
 
 function ensureStatusBanner() {
   let banner = document.getElementById("myr_status_banner");
@@ -590,6 +593,20 @@ function ensureStatusBanner() {
     banner.setAttribute("role", "status");
     banner.setAttribute("aria-live", "polite");
     banner.style.display = "none";
+
+    const text = document.createElement("span");
+    text.className = "myr_status_banner_text";
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "myr_status_banner_close";
+    close.setAttribute("aria-label", "Close");
+    close.title = "Close";
+    close.textContent = "×";
+    close.addEventListener("click", () => {
+      bannerDismissal.close(banner.dataset.message);
+      hideStatusBanner();
+    });
+    banner.append(text, close);
     container.appendChild(banner);
   }
   return banner;
@@ -598,8 +615,9 @@ function ensureStatusBanner() {
 function showStatusBanner(message) {
   const banner = ensureStatusBanner();
   if (!banner) return;
-  banner.textContent = `⚠ ${message}`;
-  banner.style.display = "block";
+  banner.dataset.message = message;
+  banner.querySelector(".myr_status_banner_text").textContent = `⚠ ${message}`;
+  banner.style.display = "flex";
 }
 
 function hideStatusBanner() {
@@ -647,9 +665,10 @@ async function pollUpstreamStatus() {
       headers: { Accept: "application/json" },
     });
     if (res.ok) {
-      reachable = true;
       const data = await res.json();
       message = navStatusMessage(data?.nav);
+      // Only an answer that could be read says the problem is gone
+      reachable = true;
     }
   } catch {
     // Network blip — often the same trouble the banner is reporting. Leave
@@ -659,12 +678,13 @@ async function pollUpstreamStatus() {
   // Only mutate the banner when we actually heard back from mayara, so a
   // transient fetch failure doesn't drop an active warning.
   if (reachable) {
-    if (message) showStatusBanner(message);
+    const shown = bannerDismissal.shown(message);
+    if (shown) showStatusBanner(shown);
     else hideStatusBanner();
   }
 
-  // Re-check sooner while something is wrong (or unreachable) so the banner
-  // clears promptly once resolved; back off only when all is well.
+  // Re-check sooner while something is wrong (or unreachable), closed or not,
+  // so a change shows promptly; back off only when all is well.
   const delay = message || !reachable ? STATUS_POLL_WAIT_MS : STATUS_POLL_OK_MS;
   setTimeout(pollUpstreamStatus, delay);
 }
