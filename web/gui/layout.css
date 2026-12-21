@@ -156,12 +156,19 @@ div.myr_ppi {
   text-align: center;
   z-index: 150;
   pointer-events: none;
+  align-items: center;
+  gap: 12px;
 }
 
-/* The banner lets clicks through to the PPI; only its close button takes them */
+.myr_status_banner_text {
+  flex: 1;
+}
+
+/* At the banner's right edge, however the message wraps. The banner lets
+   clicks through to the PPI; only its close button takes them. */
 .myr_status_banner_close {
   pointer-events: auto;
-  margin-left: 10px;
+  flex-shrink: 0;
   padding: 0 4px;
   background: transparent;
   border: none;

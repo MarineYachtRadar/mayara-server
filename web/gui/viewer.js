@@ -617,7 +617,7 @@ function showStatusBanner(message) {
   if (!banner) return;
   banner.dataset.message = message;
   banner.querySelector(".myr_status_banner_text").textContent = `⚠ ${message}`;
-  banner.style.display = "block";
+  banner.style.display = "flex";
 }
 
 function hideStatusBanner() {
