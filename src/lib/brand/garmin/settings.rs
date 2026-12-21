@@ -19,12 +19,13 @@ use crate::{
 /// 1/32°, so every tenth of a degree reaches it as asked.
 const XHD_ANGLE_STEP_DEGREES: f64 = 0.1;
 
-/// An enhanced-protocol angle: sent to the radar in degrees, in steps of a
-/// tenth of a degree.
+/// An enhanced-protocol angle: in radians to clients, sent to the radar in
+/// degrees, in steps of a tenth of a degree.
 fn xhd_angle(control: ControlBuilder) -> ControlBuilder {
     control
         .wire_scale_factor(180. / PI, false)
         .wire_scale_step(XHD_ANGLE_STEP_DEGREES.to_radians())
+        .wire_units(Units::Radians)
 }
 
 /// Build the control set for a Garmin radar.
@@ -115,10 +116,11 @@ pub(crate) fn new(
             let alignment = new_numeric(ControlId::BearingAlignment, -PI, PI);
             match radar_type {
                 // The HD sends half degrees
-                GarminRadarType::HD => alignment.wire_scale_factor(2. * 180. / PI, true),
+                GarminRadarType::HD => alignment
+                    .wire_scale_factor(2. * 180. / PI, true)
+                    .wire_units(Units::Radians),
                 _ => xhd_angle(alignment),
             }
-            .wire_units(Units::Radians)
             .build(&mut controls);
         }
 
@@ -132,9 +134,7 @@ pub(crate) fn new(
         if capabilities.has(super::capabilities::cap::PARK_POSITION)
             && radar_type == GarminRadarType::XHD
         {
-            xhd_angle(new_numeric(ControlId::ParkPosition, -PI, PI))
-                .wire_units(Units::Radians)
-                .build(&mut controls);
+            xhd_angle(new_numeric(ControlId::ParkPosition, -PI, PI)).build(&mut controls);
         }
 
         // AFC tune: auto/manual mode. The trigger (0x092f) is sent
@@ -291,8 +291,8 @@ mod tests {
         }
     }
 
-    /// Bearing alignment and park position say they are radians, so a
-    /// client can show them in degrees.
+    /// Bearing alignment, park position and the no-transmit zones say they
+    /// are radians, so a client can show them in degrees.
     #[test]
     fn angles_carry_their_units() {
         let args = Cli::parse_from(["mayara-server"]);
@@ -301,7 +301,12 @@ mod tests {
             (GarminRadarType::HD, &[ControlId::BearingAlignment][..]),
             (
                 GarminRadarType::XHD,
-                &[ControlId::BearingAlignment, ControlId::ParkPosition][..],
+                &[
+                    ControlId::BearingAlignment,
+                    ControlId::ParkPosition,
+                    ControlId::NoTransmitSector1,
+                    ControlId::NoTransmitSector2,
+                ][..],
             ),
         ] {
             let tx = tokio::sync::broadcast::Sender::new(1);
