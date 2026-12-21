@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.20.0 (2026-12-21)
+
+<!-- Release notes generated using configuration in .github/release.yml at main -->
+
+## What's Changed
+### 🚀 Features
+* feat(raymarine): smooth the Quantum picture by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1009
+* feat: restore factory defaults on Navico, Raymarine and Furuno radars by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1007
+### 🐛 Fixes
+* fix(gui): let the navigation warning be closed by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1010
+* fix(garmin): keep xHD angles to a tenth of a degree by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1012
+
+
+**Full Changelog**: https://github.com/MarineYachtRadar/mayara-server/compare/v3.19.0...v3.20.0
+
 ## 3.19.0 (2026-12-20)
 
 <!-- Release notes generated using configuration in .github/release.yml at main -->
