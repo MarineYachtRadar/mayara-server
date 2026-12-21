@@ -558,7 +558,7 @@ fn hd_sea(auto: bool, value: u8) -> u32 {
 /// An angle as an xHD takes it: whole degrees x 32. Rounded, as some whole
 /// degrees come back from radians a hair short of themselves.
 fn xhd_angle(radians: f64) -> i32 {
-    (radians.to_degrees().round() as i32) * DEGREE_SCALE
+    (radians.to_degrees() * f64::from(DEGREE_SCALE)).round() as i32
 }
 
 /// A bearing alignment in half degrees, where one to port counts back from a
@@ -726,6 +726,14 @@ mod tests {
                 degrees * DEGREE_SCALE,
                 "{degrees}"
             );
+        }
+    }
+
+    /// A Fantom Pro's no-transmit zone of 99.9°–277.9°, as its plotter sends it
+    #[test]
+    fn xhd_angle_keeps_a_fraction_of_a_degree() {
+        for (degrees, wire) in [(99.9f64, 3197), (-82.1, -2627), (0.5, 16)] {
+            assert_eq!(xhd_angle(degrees.to_radians()), wire, "{degrees}");
         }
     }
 
