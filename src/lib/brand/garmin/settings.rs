@@ -7,13 +7,26 @@ use crate::{
     Cli,
     radar::{
         settings::{
-            ControlId, HAS_AUTO_NOT_ADJUSTABLE, SharedControls, new_auto, new_auto_standby,
-            new_button, new_list, new_numeric, new_sector, new_string,
+            ControlBuilder, ControlId, HAS_AUTO_NOT_ADJUSTABLE, SharedControls, new_auto,
+            new_auto_standby, new_button, new_list, new_numeric, new_sector, new_string,
         },
         units::Units,
     },
     stream::SignalKDelta,
 };
+
+/// The step a plotter offers for an enhanced-protocol angle. The radar keeps
+/// 1/32°, so every tenth of a degree reaches it as asked.
+const XHD_ANGLE_STEP_DEGREES: f64 = 0.1;
+
+/// An enhanced-protocol angle: in radians to clients, sent to the radar in
+/// degrees, in steps of a tenth of a degree.
+fn xhd_angle(control: ControlBuilder) -> ControlBuilder {
+    control
+        .wire_scale_factor(180. / PI, false)
+        .wire_scale_step(XHD_ANGLE_STEP_DEGREES.to_radians())
+        .wire_units(Units::Radians)
+}
 
 /// Build the control set for a Garmin radar.
 ///
@@ -100,14 +113,15 @@ pub(crate) fn new(
             .build(&mut controls);
 
         if capabilities.has(super::capabilities::cap::FRONT_OF_BOAT) {
-            let steps_per_degree = match radar_type {
-                GarminRadarType::HD => 2.,
-                _ => 1.,
-            };
-            new_numeric(ControlId::BearingAlignment, -PI, PI)
-                .wire_scale_factor(steps_per_degree * 180. / PI, true)
-                .wire_units(Units::Radians)
-                .build(&mut controls);
+            let alignment = new_numeric(ControlId::BearingAlignment, -PI, PI);
+            match radar_type {
+                // The HD sends half degrees
+                GarminRadarType::HD => alignment
+                    .wire_scale_factor(2. * 180. / PI, true)
+                    .wire_units(Units::Radians),
+                _ => xhd_angle(alignment),
+            }
+            .build(&mut controls);
         }
 
         // An HD has no capability report, and its plotter always offers it
@@ -120,10 +134,7 @@ pub(crate) fn new(
         if capabilities.has(super::capabilities::cap::PARK_POSITION)
             && radar_type == GarminRadarType::XHD
         {
-            new_numeric(ControlId::ParkPosition, -PI, PI)
-                .wire_scale_factor(180. / PI, true)
-                .wire_units(Units::Radians)
-                .build(&mut controls);
+            xhd_angle(new_numeric(ControlId::ParkPosition, -PI, PI)).build(&mut controls);
         }
 
         // AFC tune: auto/manual mode. The trigger (0x092f) is sent
@@ -162,15 +173,11 @@ pub(crate) fn new(
         }
 
         if capabilities.has_no_tx_zone_1() && radar_type == GarminRadarType::XHD {
-            new_sector(ControlId::NoTransmitSector1, -PI, PI)
-                .wire_scale_factor(180. / PI, true)
-                .build(&mut controls);
+            xhd_angle(new_sector(ControlId::NoTransmitSector1, -PI, PI)).build(&mut controls);
         }
 
         if capabilities.has_no_tx_zone_2() && radar_type == GarminRadarType::XHD {
-            new_sector(ControlId::NoTransmitSector2, -PI, PI)
-                .wire_scale_factor(180. / PI, true)
-                .build(&mut controls);
+            xhd_angle(new_sector(ControlId::NoTransmitSector2, -PI, PI)).build(&mut controls);
         }
 
         // Read-only telemetry
@@ -284,8 +291,8 @@ mod tests {
         }
     }
 
-    /// Bearing alignment and park position say they are radians, so a
-    /// client can show them in degrees.
+    /// Bearing alignment, park position and the no-transmit zones say they
+    /// are radians, so a client can show them in degrees.
     #[test]
     fn angles_carry_their_units() {
         let args = Cli::parse_from(["mayara-server"]);
@@ -294,7 +301,12 @@ mod tests {
             (GarminRadarType::HD, &[ControlId::BearingAlignment][..]),
             (
                 GarminRadarType::XHD,
-                &[ControlId::BearingAlignment, ControlId::ParkPosition][..],
+                &[
+                    ControlId::BearingAlignment,
+                    ControlId::ParkPosition,
+                    ControlId::NoTransmitSector1,
+                    ControlId::NoTransmitSector2,
+                ][..],
             ),
         ] {
             let tx = tokio::sync::broadcast::Sender::new(1);
@@ -342,6 +354,42 @@ mod tests {
                 .unwrap();
             let value = controls.get(&id).unwrap().value.unwrap();
             assert!((value.to_degrees() - degrees).abs() < 1e-6, "{value}");
+        }
+    }
+
+    /// An angle the radar reports to 1/32° is shown to a tenth of a degree,
+    /// as its plotter shows it, and not to a whole one.
+    #[test]
+    fn xhd_angles_keep_a_tenth_of_a_degree() {
+        let args = Cli::parse_from(["mayara-server"]);
+        let every_capability = GarminCapabilities::parse(&[0xff; 48]).unwrap();
+        let tx = tokio::sync::broadcast::Sender::new(1);
+        let controls = new(
+            "gar1234".to_string(),
+            tx,
+            &args,
+            GarminRadarType::XHD,
+            &every_capability,
+            false,
+        );
+        let degrees = |radians: Option<f64>| (radians.unwrap().to_degrees() * 1e6).round() / 1e6;
+
+        for id in [ControlId::BearingAlignment, ControlId::ParkPosition] {
+            controls
+                .set_value_auto_enabled(&id, 99.906_25, None, None)
+                .unwrap();
+            assert_eq!(degrees(controls.get(&id).unwrap().value), 99.9, "{id}");
+        }
+        for id in [ControlId::NoTransmitSector1, ControlId::NoTransmitSector2] {
+            controls
+                .set_sector(&id, 99.906_25, -82.093_75, Some(true))
+                .unwrap();
+            let zone = controls.get(&id).unwrap();
+            assert_eq!(
+                (degrees(zone.value), degrees(zone.end_value)),
+                (99.9, -82.1),
+                "{id}"
+            );
         }
     }
 

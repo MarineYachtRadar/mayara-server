@@ -423,11 +423,13 @@ const SectorValue = (id, name, control) => {
 
   const min = control.minValue ?? -180;
   const max = control.maxValue ?? 180;
+  // An angle in degrees to the control's step, which can be finer than one
+  const toStep = (degrees) => roundToStep(degrees, control.stepValue ?? 1, min);
 
   function updateEditFields(sector) {
     // Update edit fields from sector data (radians)
-    const startAngleDeg = Math.round((sector.startAngle * 180) / Math.PI);
-    const endAngleDeg = Math.round((sector.endAngle * 180) / Math.PI);
+    const startAngleDeg = toStep((sector.startAngle * 180) / Math.PI);
+    const endAngleDeg = toStep((sector.endAngle * 180) / Math.PI);
 
     const startEl = document.getElementById(`${prefix}_edit_start`);
     const endEl = document.getElementById(`${prefix}_edit_end`);
@@ -451,8 +453,8 @@ const SectorValue = (id, name, control) => {
     const [, startAngle] = toUser(control.units, cv.value);
     const [, endAngle] = toUser(control.units, cv.endValue);
 
-    document.getElementById(`${prefix}_edit_start`).value = startAngle ?? 0;
-    document.getElementById(`${prefix}_edit_end`).value = endAngle ?? 0;
+    document.getElementById(`${prefix}_edit_start`).value = toStep(startAngle ?? 0);
+    document.getElementById(`${prefix}_edit_end`).value = toStep(endAngle ?? 0);
     document.getElementById(`${prefix}_edit_enabled`).checked = cv.enabled ?? false;
 
     displaySection.style.display = "none";
@@ -475,8 +477,8 @@ const SectorValue = (id, name, control) => {
   }
 
   function saveSector() {
-    const startDeg = parseInt(document.getElementById(`${prefix}_edit_start`)?.value) || 0;
-    const endDeg = parseInt(document.getElementById(`${prefix}_edit_end`)?.value) || 0;
+    const startDeg = parseFloat(document.getElementById(`${prefix}_edit_start`)?.value) || 0;
+    const endDeg = parseFloat(document.getElementById(`${prefix}_edit_end`)?.value) || 0;
     const enabledVal = document.getElementById(`${prefix}_edit_enabled`)?.checked ?? false;
 
     // Convert degrees to radians for server
@@ -542,6 +544,7 @@ const SectorValue = (id, name, control) => {
             id: `${prefix}_edit_start`,
             min: min,
             max: max,
+            step: control.stepValue ?? 1,
             value: 0,
           })
         ),
@@ -553,6 +556,7 @@ const SectorValue = (id, name, control) => {
             id: `${prefix}_edit_end`,
             min: min,
             max: max,
+            step: control.stepValue ?? 1,
             value: 0,
           })
         )

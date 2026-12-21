@@ -185,6 +185,11 @@ impl HdSettings {
 /// For xHD, values are halved to make room for special legend entries.
 type WireToLegendTable = [u8; BYTE_LOOKUP_LENGTH];
 
+/// An enhanced-protocol angle in degrees, to the radar's own 1/32°.
+fn xhd_degrees(raw: i32) -> f64 {
+    f64::from(raw) / f64::from(DEGREE_SCALE)
+}
+
 fn wire_to_legend(legend: &Legend, is_xhd: bool, doppler: bool) -> WireToLegendTable {
     let mut lookup = [0u8; BYTE_LOOKUP_LENGTH];
 
@@ -778,10 +783,9 @@ impl GarminReportReceiver {
             MSG_AFC_PROGRESS => self.process_afc_progress(data)?,
             MSG_PARK_POSITION => {
                 let v = self.extract_xhd_value(data)? as i32;
-                let degrees = v / DEGREE_SCALE;
+                let degrees = xhd_degrees(v);
                 log::debug!("{}: park position: {} deg", self.common.key, degrees);
-                self.common
-                    .set_value(&ControlId::ParkPosition, degrees as f64);
+                self.common.set_value(&ControlId::ParkPosition, degrees);
             }
             MSG_ANTENNA_SIZE => self.process_antenna_size(data)?,
             MSG_TRANSMIT_POWER => self.process_transmit_power(data)?,
@@ -1233,10 +1237,9 @@ impl GarminReportReceiver {
 
     fn process_bearing_alignment(&mut self, data: &[u8]) -> Result<(), Error> {
         let value = self.extract_xhd_value(data)? as i32;
-        let degrees = value / DEGREE_SCALE;
+        let degrees = xhd_degrees(value);
         log::debug!("{}: bearing alignment: {} deg", self.common.key, degrees);
-        self.common
-            .set_value(&ControlId::BearingAlignment, degrees as f64);
+        self.common.set_value(&ControlId::BearingAlignment, degrees);
         Ok(())
     }
 
@@ -1443,28 +1446,28 @@ impl GarminReportReceiver {
 
     fn process_no_tx_start(&mut self, data: &[u8], zone: NoTxZone) -> Result<(), Error> {
         let value = self.extract_xhd_value(data)? as i32;
-        let degrees = value / DEGREE_SCALE;
+        let degrees = xhd_degrees(value);
         log::debug!(
             "{}: no-TX zone {} start: {} deg",
             self.common.key,
             zone.number(),
             degrees
         );
-        self.pending_no_tx_mut(zone).start = Some(degrees as f64);
+        self.pending_no_tx_mut(zone).start = Some(degrees);
         self.try_set_no_tx_sector(zone);
         Ok(())
     }
 
     fn process_no_tx_stop(&mut self, data: &[u8], zone: NoTxZone) -> Result<(), Error> {
         let value = self.extract_xhd_value(data)? as i32;
-        let degrees = value / DEGREE_SCALE;
+        let degrees = xhd_degrees(value);
         log::debug!(
             "{}: no-TX zone {} stop: {} deg",
             self.common.key,
             zone.number(),
             degrees
         );
-        self.pending_no_tx_mut(zone).end = Some(degrees as f64);
+        self.pending_no_tx_mut(zone).end = Some(degrees);
         self.try_set_no_tx_sector(zone);
         Ok(())
     }
@@ -2315,6 +2318,15 @@ mod tests {
         assert_eq!(settings.crosstalk_onoff, 1);
         assert_eq!(settings.scan_speed, 0);
         assert!(decode_head::<HdSettingsReport>(&bytes[..47]).is_err());
+    }
+
+    /// A Fantom Pro's no-transmit zone of 99.9°–277.9°, as it reports it. A
+    /// negative angle is not rounded towards zero.
+    #[test]
+    fn an_xhd_angle_keeps_its_fraction() {
+        for (wire, degrees) in [(3197, 99.906_25), (-2627, -82.093_75), (-16, -0.5)] {
+            assert_eq!(xhd_degrees(wire), degrees, "{wire}");
+        }
     }
 
     /// An alignment to port comes as a negative number or as one past half a
