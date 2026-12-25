@@ -220,6 +220,16 @@ pub struct Cli {
     #[arg(long, default_value_t = false, requires = "emulator")]
     pub emulator_sparse_spokes: bool,
 
+    /// Spokes a turn in the emulator's picture; 2048 is what a HALO sends
+    #[arg(long, default_value_t = 2048, requires = "emulator",
+          value_parser = clap::value_parser!(u16).range(32..=8192))]
+    pub emulator_spokes: u16,
+
+    /// Samples in each of the emulator's spokes; 1024 is what a HALO sends
+    #[arg(long, default_value_t = 1024, requires = "emulator",
+          value_parser = clap::value_parser!(u16).range(16..=4096))]
+    pub emulator_spoke_len: u16,
+
     /// GeoJSON file with the land around the emulator's boat, as Polygon or
     /// MultiPolygon features: the emulator paints its coast wherever the
     /// boat is

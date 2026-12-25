@@ -11,9 +11,7 @@ use super::land::{Coast, LAND_DEPTH};
 use super::marks;
 use super::receiver::Receiver;
 use super::world::{Echo, EmulatorWorld, TURN_RADIUS, TurnProgress};
-use super::{
-    EMULATOR_RANGES, EMULATOR_SPOKE_LEN, EMULATOR_SPOKES, get_initial_position, spoke_step,
-};
+use super::{EMULATOR_RANGES, Geometry, get_initial_position, spoke_step};
 use crate::Cli;
 use crate::radar::settings::{ControlId, ControlUpdate};
 use crate::radar::spoke::GenericSpoke;
@@ -71,6 +69,7 @@ pub(crate) struct EmulatorReportReceiver {
     initial_lon: f64,
 
     // Spoke generation state
+    geometry: Geometry,
     current_spoke: u16,
     spoke_step: u16,
     doppler_mode: DopplerMode,
@@ -136,6 +135,7 @@ impl EmulatorReportReceiver {
             following: false,
             boat_turn: None,
             initial_lon: initial_pos.lon(),
+            geometry: Geometry::new(args),
             current_spoke: 0,
             spoke_step: spoke_step(args),
             doppler_mode: DopplerMode::None,
@@ -163,12 +163,7 @@ impl EmulatorReportReceiver {
         );
         self.report_receiver();
 
-        // Calculate interval for spoke batches
-        // 2048 spokes / 32 per batch = 64 batches per rotation
-        // 2500ms / 64 = ~39ms per batch; sparse spokes take fewer batches
-        let spokes_sent = EMULATOR_SPOKES as u64 / self.spoke_step as u64;
-        let batch_interval_ms = ROTATION_TIME_MS / (spokes_sent / SPOKES_PER_BATCH as u64);
-        let mut spoke_interval = interval(Duration::from_millis(batch_interval_ms));
+        let mut spoke_interval = interval(batch_interval(self.geometry.spokes, self.spoke_step));
 
         // A source that already reports the boat places it before the
         // emulator publishes a position of its own
@@ -472,7 +467,7 @@ impl EmulatorReportReceiver {
         // Update the world's local coordinate cache once per batch
         self.world.update_cache(
             &self.boat_position,
-            meters_per_pixel(self.current_range) * MIN_ECHO_PIXELS,
+            self.meters_per_pixel() * MIN_ECHO_PIXELS,
             spoke_range(self.current_range) as f64,
         );
         let legend = self.common.info.get_legend();
@@ -485,7 +480,7 @@ impl EmulatorReportReceiver {
 
         let coast_echo = CoastEcho::new(
             &self.boat_position,
-            meters_per_pixel(self.current_range),
+            self.meters_per_pixel(),
             LAND_DEPTH,
             LAND_INTENSITY,
             HALF_BEAM_WIDTH,
@@ -496,9 +491,9 @@ impl EmulatorReportReceiver {
         for _ in 0..SPOKES_PER_BATCH {
             let spoke_data = self.generate_spoke(self.current_spoke, &doppler, &coast_echo);
 
-            // Heading in `EMULATOR_SPOKES`-units, matching the convention
-            // every brand's normalized `add_spoke` heading uses now.
-            let heading_spoke = ((self.boat_heading / 360.0) * EMULATOR_SPOKES as f64) as u16;
+            // Heading counted in spokes, matching the convention every
+            // brand's normalized `add_spoke` heading uses now.
+            let heading_spoke = ((self.boat_heading / 360.0) * self.geometry.spokes as f64) as u16;
 
             self.common.add_spoke(
                 spoke_range(self.current_range),
@@ -507,7 +502,7 @@ impl EmulatorReportReceiver {
                 spoke_data,
             );
 
-            let new_spoke = next_spoke(self.current_spoke, self.spoke_step);
+            let new_spoke = next_spoke(self.current_spoke, self.spoke_step, self.geometry.spokes);
             if new_spoke < self.current_spoke {
                 // Rotation wrapped - broadcast heading to ensure GUI receives it
                 self.rotation_count += 1;
@@ -532,7 +527,7 @@ impl EmulatorReportReceiver {
     ) -> GenericSpoke {
         // Convert spoke angle to world bearing
         // Spoke 0 = boat heading, increases clockwise
-        let spoke_angle_deg = (spoke_angle as f64 / EMULATOR_SPOKES as f64) * 360.0;
+        let spoke_angle_deg = (spoke_angle as f64 / self.geometry.spokes as f64) * 360.0;
         let world_bearing_rad = (self.boat_heading + spoke_angle_deg) * DEG_TO_RAD;
 
         Sweep {
@@ -541,7 +536,8 @@ impl EmulatorReportReceiver {
             coast_echo,
             receiver: &self.receiver,
             doppler,
-            meters_per_pixel: meters_per_pixel(self.current_range),
+            meters_per_pixel: self.meters_per_pixel(),
+            spoke_len: self.geometry.spoke_len,
             rotation: self.rotation_count,
         }
         .spoke(spoke_angle, world_bearing_rad)
@@ -569,8 +565,15 @@ impl EmulatorReportReceiver {
 
     /// Work out where the spokes cross land from where the boat now is.
     fn refresh_coast(&mut self) {
-        self.coast
-            .refresh(&self.boat_position, spoke_range(self.current_range) as f64);
+        self.coast.refresh(
+            &self.boat_position,
+            self.geometry.spokes,
+            spoke_range(self.current_range) as f64,
+        );
+    }
+
+    fn meters_per_pixel(&self) -> f64 {
+        meters_per_pixel(self.current_range, self.geometry.spoke_len)
     }
 }
 
@@ -582,6 +585,7 @@ struct Sweep<'a> {
     receiver: &'a Receiver,
     doppler: &'a DopplerColors,
     meters_per_pixel: f64,
+    spoke_len: usize,
     rotation: u32,
 }
 
@@ -592,7 +596,7 @@ impl Sweep<'_> {
         let (sin_b, cos_b) = bearing.sin_cos();
         let boats = self.world.boats_on_spoke(sin_b, cos_b, HALF_BEAM_WIDTH);
         let land = self.coast.on(bearing);
-        (0..EMULATOR_SPOKE_LEN)
+        (0..self.spoke_len)
             .map(|pixel| {
                 let distance = pixel as f64 * self.meters_per_pixel;
                 let echo = self.world.echo_fast(sin_b, cos_b, distance, &boats);
@@ -635,13 +639,13 @@ impl CoastView {
         }
     }
 
-    /// Work out where the spokes, reaching `reach` meters, cross land from
-    /// the boat at `boat`.
-    fn refresh(&mut self, boat: &GeoPosition, reach: f64) {
+    /// Work out where `spokes` spokes a turn, reaching `reach` meters, cross
+    /// land from the boat at `boat`.
+    fn refresh(&mut self, boat: &GeoPosition, spokes: usize, reach: f64) {
         if let Some(coast) = &self.coast {
             // Land just past the reach can fray inwards into it
             self.spokes = widen_by_beam(
-                &coast.spokes(boat, EMULATOR_SPOKES, reach + COAST_FRAY),
+                &coast.spokes(boat, spokes, reach + COAST_FRAY),
                 HALF_BEAM_WIDTH,
             );
         }
@@ -652,8 +656,8 @@ impl CoastView {
         if self.spokes.is_empty() {
             return &[];
         }
-        let spoke = (bearing.rem_euclid(TAU) / TAU * EMULATOR_SPOKES as f64).round() as usize
-            % EMULATOR_SPOKES;
+        let spokes = self.spokes.len();
+        let spoke = (bearing.rem_euclid(TAU) / TAU * spokes as f64).round() as usize % spokes;
         &self.spokes[spoke]
     }
 }
@@ -690,8 +694,8 @@ fn spoke_range(range: u32) -> u32 {
 }
 
 /// The distance one pixel of a spoke covers at this range setting, in meters.
-fn meters_per_pixel(range: u32) -> f64 {
-    spoke_range(range) as f64 / EMULATOR_SPOKE_LEN as f64
+fn meters_per_pixel(range: u32, spoke_len: usize) -> f64 {
+    spoke_range(range) as f64 / spoke_len as f64
 }
 
 /// A requested range in meters, held to the ranges the emulator offers. A
@@ -702,8 +706,15 @@ fn clamp_range(meters: f64) -> u32 {
     meters.clamp(shortest, longest).round() as u32
 }
 
-fn next_spoke(spoke: u16, step: u16) -> u16 {
-    (spoke + step) % EMULATOR_SPOKES as u16
+fn next_spoke(spoke: u16, step: u16, spokes: usize) -> u16 {
+    (spoke + step) % spokes as u16
+}
+
+/// How long the emulator waits between batches of spokes, so that a turn of
+/// `spokes` spokes, of which every `step`th is sent, takes the rotation time.
+fn batch_interval(spokes: usize, step: u16) -> Duration {
+    let spokes_sent = (spokes as u64 / step as u64).max(1);
+    Duration::from_micros(ROTATION_TIME_MS * 1000 * SPOKES_PER_BATCH as u64 / spokes_sent)
 }
 
 /// The legend colours a spoke uses for echoes moving faster than the
@@ -753,12 +764,16 @@ impl DopplerColors {
 mod tests {
     use super::*;
 
+    // The emulator's default picture
+    const SPOKES: usize = 2048;
+    const SPOKE_LEN: usize = 1024;
+
     /// A coast view whose spoke `i` lies over land from `i` meters on, so a
     /// lookup shows which spoke it picked.
     fn numbered_spokes() -> CoastView {
         CoastView {
             coast: None,
-            spokes: (0..EMULATOR_SPOKES)
+            spokes: (0..SPOKES)
                 .map(|i| vec![(i as f64, i as f64 + 1.0)])
                 .collect(),
         }
@@ -773,14 +788,14 @@ mod tests {
     #[test]
     fn a_bearing_picks_the_nearest_spoke() {
         let view = numbered_spokes();
-        let step = TAU / EMULATOR_SPOKES as f64;
+        let step = TAU / SPOKES as f64;
 
         assert_eq!(spoke_picked(&view, 0.0), 0);
-        assert_eq!(spoke_picked(&view, PI / 2.0), EMULATOR_SPOKES / 4);
-        assert_eq!(spoke_picked(&view, TAU - step), EMULATOR_SPOKES - 1);
+        assert_eq!(spoke_picked(&view, PI / 2.0), SPOKES / 4);
+        assert_eq!(spoke_picked(&view, TAU - step), SPOKES - 1);
         assert_eq!(spoke_picked(&view, TAU - step / 10.0), 0);
         assert_eq!(spoke_picked(&view, TAU + step), 1);
-        assert_eq!(spoke_picked(&view, -step), EMULATOR_SPOKES - 1);
+        assert_eq!(spoke_picked(&view, -step), SPOKES - 1);
     }
 
     /// Without `--emulator-land`, or before the first refresh, no spoke
@@ -790,7 +805,7 @@ mod tests {
         let mut view = CoastView::new(None);
         assert!(view.on(0.0).is_empty());
 
-        view.refresh(&GeoPosition::new(53.2, 5.3), 3000.0);
+        view.refresh(&GeoPosition::new(53.2, 5.3), SPOKES, 3000.0);
         assert!(view.on(1.0).is_empty());
     }
 
@@ -809,11 +824,11 @@ mod tests {
         let mut view = CoastView::new(Some(Coast::load(&path).unwrap()));
         std::fs::remove_file(&path).unwrap();
 
-        view.refresh(&GeoPosition::new(53.2, 5.3), 3000.0);
+        view.refresh(&GeoPosition::new(53.2, 5.3), SPOKES, 3000.0);
         assert!(!view.on(0.0).is_empty(), "land ahead to the north");
         assert!(view.on(PI).is_empty());
 
-        view.refresh(&GeoPosition::new(53.23, 5.3), 3000.0);
+        view.refresh(&GeoPosition::new(53.23, 5.3), SPOKES, 3000.0);
         assert!(view.on(0.0).is_empty());
         assert!(!view.on(PI).is_empty(), "land behind to the south");
     }
@@ -829,7 +844,7 @@ mod tests {
         assert_eq!(spoke_range(u32::MAX), u32::MAX);
 
         for range in [75, longest] {
-            let reach = meters_per_pixel(range) * EMULATOR_SPOKE_LEN as f64;
+            let reach = meters_per_pixel(range, SPOKE_LEN) * SPOKE_LEN as f64;
             assert!((reach - spoke_range(range) as f64).abs() < 1e-6, "{range}");
         }
     }
@@ -847,9 +862,41 @@ mod tests {
 
     fn one_rotation(step: u16) -> BTreeSet<u16> {
         std::iter::successors(Some(0), |&spoke| {
-            Some(next_spoke(spoke, step)).filter(|&s| s != 0)
+            Some(next_spoke(spoke, step, SPOKES)).filter(|&s| s != 0)
         })
         .collect()
+    }
+
+    /// With `--emulator-spokes`, a turn has that many spokes and still takes
+    /// the rotation time, however many of them are sent.
+    #[test]
+    fn a_turn_takes_the_rotation_time_whatever_its_spokes() {
+        let turn = Duration::from_millis(ROTATION_TIME_MS);
+        for (spokes, step) in [(250, 1), (720, 1), (2048, 1), (2048, 4), (8192, 1)] {
+            let batches = (spokes / step as usize) as f64 / SPOKES_PER_BATCH as f64;
+            let taken = batch_interval(spokes, step).as_secs_f64() * batches;
+            assert!(
+                (taken - turn.as_secs_f64()).abs() < 0.001,
+                "{spokes}/{step}"
+            );
+
+            let last = spokes as u16 - 1;
+            assert_eq!(next_spoke(last, 1, spokes), 0, "{spokes}");
+        }
+        // Fewer spokes than one batch is still a wait, not a division by zero
+        assert!(batch_interval(32, 4) > Duration::ZERO);
+    }
+
+    /// With `--emulator-spoke-len`, the samples of a spoke still span its reach.
+    #[test]
+    fn a_spoke_spans_its_reach_whatever_its_length() {
+        for spoke_len in [16, 252, 705, 4096] {
+            let reach = meters_per_pixel(1852, spoke_len) * spoke_len as f64;
+            assert!(
+                (reach - spoke_range(1852) as f64).abs() < 1e-6,
+                "{spoke_len}"
+            );
+        }
     }
 
     /// A sparse emulator reports 2048 spokes but sends a quarter of them,
@@ -858,9 +905,9 @@ mod tests {
     fn a_sparse_emulator_sends_one_spoke_in_four() {
         let sent = one_rotation(4);
 
-        assert_eq!(sent.len(), EMULATOR_SPOKES / 4);
+        assert_eq!(sent.len(), SPOKES / 4);
         assert!(sent.iter().all(|spoke| spoke % 4 == 0));
-        assert_eq!(one_rotation(1).len(), EMULATOR_SPOKES);
+        assert_eq!(one_rotation(1).len(), SPOKES);
     }
 
     /// The boat goes where the followed source puts it and points where
@@ -954,11 +1001,11 @@ mod tests {
         let mut view = CoastView::new(Some(Coast::load(&path).unwrap()));
         std::fs::remove_file(&path).unwrap();
         let range = 2000;
-        view.refresh(&boat, spoke_range(range) as f64);
+        view.refresh(&boat, SPOKES, spoke_range(range) as f64);
         let mut world = EmulatorWorld::new(boat);
         world.show_test_scenario(false);
         world.update_cache(&boat, 1.0, f64::INFINITY);
-        let mpp = meters_per_pixel(range);
+        let mpp = meters_per_pixel(range, SPOKE_LEN);
         let echo = CoastEcho::new(&boat, mpp, LAND_DEPTH, LAND_INTENSITY, HALF_BEAM_WIDTH, 0);
         let receiver = Receiver::calm();
         let doppler = colors(DopplerMode::None);
@@ -969,10 +1016,11 @@ mod tests {
             receiver: &receiver,
             doppler: &doppler,
             meters_per_pixel: mpp,
+            spoke_len: SPOKE_LEN,
             rotation: 0,
         };
         let spoke = |bearing: f64| {
-            let spoke = (bearing / TAU * EMULATOR_SPOKES as f64) as u16;
+            let spoke = (bearing / TAU * SPOKES as f64) as u16;
             sweep.spoke(spoke, bearing)
         };
 
