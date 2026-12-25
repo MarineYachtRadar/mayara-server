@@ -481,6 +481,15 @@ impl CommandSender for Command {
                 self.set_sentry_transmit_time(seconds).await
             }
             (ControlId::Doppler, GarminRadarType::XHD) => self.set_motionscope(value != 0).await,
+            (ControlId::DopplerSensitivity, GarminRadarType::XHD) => {
+                let msg = if self.range_b {
+                    MSG_RANGE_B_DOPPLER_SENSITIVITY
+                } else {
+                    MSG_RANGE_A_DOPPLER_SENSITIVITY
+                };
+                let scaled = (value as u16 * GAIN_SCALE).min(10_000);
+                self.send_10(msg, scaled).await
+            }
             (ControlId::RestoreDefaults, GarminRadarType::HD) => {
                 self.send_request(CMD_HD_RESTORE_DEFAULTS).await
             }
@@ -660,6 +669,55 @@ mod tests {
                 let mut sent = [0u8; 16];
                 let len = radar.recv(&mut sent).await.unwrap();
                 assert_eq!(sent[..len], build_packet_9(message, on as u8));
+            }
+        }
+    }
+
+    /// A percentage set in a client reaches the range it was set on, in the
+    /// radar's hundredths of a percent.
+    #[tokio::test]
+    async fn doppler_sensitivity_reaches_the_range_it_is_set_on() {
+        use crate::brand::garmin::capabilities::GarminCapabilities;
+        use clap::Parser;
+
+        let args = crate::Cli::parse_from(["mayara-server"]);
+        let caps = GarminCapabilities::parse(&[0xff; 48]).expect("a full 0x09B1 body");
+        let radar = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let std::net::SocketAddr::V4(addr) = radar.local_addr().unwrap() else {
+            unreachable!("bound to IPv4");
+        };
+
+        for (mut command, is_range_b, message) in [
+            (
+                Command::new(GarminRadarType::XHD, addr),
+                false,
+                MSG_RANGE_A_DOPPLER_SENSITIVITY,
+            ),
+            (
+                Command::new_range_b(GarminRadarType::XHD, addr),
+                true,
+                MSG_RANGE_B_DOPPLER_SENSITIVITY,
+            ),
+        ] {
+            let controls = crate::brand::garmin::settings::new(
+                "gar1234".to_string(),
+                tokio::sync::broadcast::Sender::new(1),
+                &args,
+                GarminRadarType::XHD,
+                &caps,
+                is_range_b,
+            );
+            for (percent, wire) in [(0, 0), (82, 8200), (100, 10_000)] {
+                let mut to_radar = controls.control_update_subscribe();
+                let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(8);
+                let request = ControlValue::new(ControlId::DopplerSensitivity, percent.into());
+                controls.process_client_request(request, reply_tx).unwrap();
+                let cv = to_radar.try_recv().unwrap().control_value;
+
+                command.set_control(&cv, &controls).await.unwrap();
+                let mut sent = [0u8; 16];
+                let len = radar.recv(&mut sent).await.unwrap();
+                assert_eq!(sent[..len], build_packet_10(message, wire), "{percent}");
             }
         }
     }

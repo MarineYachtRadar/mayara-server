@@ -81,6 +81,13 @@ pub(crate) fn new(
         new_list(ControlId::DopplerAutoTrack, &["Off", "On"]).build(&mut controls);
     }
 
+    // MotionScope sensitivity: 0-10000 on the wire (percent x 100).
+    if capabilities.has_doppler_sensitivity() {
+        new_numeric(ControlId::DopplerSensitivity, 0., 100.)
+            .wire_scale_factor(100., false)
+            .build(&mut controls);
+    }
+
     // Pulse expansion (xHD2+): expands pulse width for better small-target visibility.
     if capabilities.has_pulse_expansion() {
         new_list(ControlId::TargetExpansion, &["Off", "On"]).build(&mut controls);
@@ -461,6 +468,37 @@ mod tests {
                 .iter()
                 .any(|c| c.contains_key(&ControlId::DopplerAutoTrack))
         );
+    }
+
+    /// Sensitivity has its own capability bits, so a radar without them does
+    /// not offer it, and it is set separately on each range.
+    #[test]
+    fn doppler_sensitivity_is_offered_where_the_radar_has_it() {
+        use super::super::capabilities::tests::{FANTOM_18X_0X09B1_BODY, SAMPLE_0X09B1_BODY};
+
+        let args = Cli::parse_from(["mayara-server"]);
+        for (radar, body, offered) in [
+            ("Fantom 18x", FANTOM_18X_0X09B1_BODY, true),
+            ("xHD", SAMPLE_0X09B1_BODY, false),
+        ] {
+            let caps = GarminCapabilities::parse(&body).unwrap();
+            for is_range_b in [false, true] {
+                let tx = tokio::sync::broadcast::Sender::new(1);
+                let controls = new(
+                    "gar1234".to_string(),
+                    tx,
+                    &args,
+                    GarminRadarType::XHD,
+                    &caps,
+                    is_range_b,
+                );
+                assert_eq!(
+                    controls.contains_key(&ControlId::DopplerSensitivity),
+                    offered,
+                    "{radar}, range B: {is_range_b}"
+                );
+            }
+        }
     }
 
     /// Garmin radars and plotters know MotionScope only as on or off.
