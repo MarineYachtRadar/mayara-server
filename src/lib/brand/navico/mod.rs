@@ -438,7 +438,7 @@ impl NavicoLocator {
             let key = info.key();
             let report_name = key.clone() + " reports";
 
-            info.start_outputs(subsys);
+            info.start_outputs(radars, subsys);
 
             let report_receiver =
                 report::NavicoReportReceiver::new(&self.args, info, radars.clone());

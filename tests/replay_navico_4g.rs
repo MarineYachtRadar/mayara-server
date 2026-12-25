@@ -46,6 +46,8 @@ fn test_args() -> Cli {
         emulator_sparse_spokes: false,
         emulator_spokes: 2048,
         emulator_spoke_len: 1024,
+        emulate: None,
+        emulate_radar: None,
         emulator_land: None,
         emulator_marks: None,
         merge_targets: false,

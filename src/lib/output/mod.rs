@@ -1,0 +1,242 @@
+//! Showing a radar on another brand's chartplotter (`--emulate`).
+//!
+//! mayara poses as a radar of the plotter's brand: it announces itself the
+//! way that brand's radars do, sends the picture of one of the radars it has
+//! found in that brand's format, and turns what the plotter's radar controls
+//! send into control changes on the real radar.
+//!
+//! This module holds what every brand shares: choosing the radar to show,
+//! knowing whether a plotter is listening, mapping samples and pacing spokes.
+//! Each brand's module below adds only its own wire format.
+
+use std::net::Ipv4Addr;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use tokio_graceful_shutdown::{NestedSubsystem, SubsystemHandle};
+
+use crate::Brand;
+use crate::radar::{RadarInfo, SharedRadars};
+
+#[cfg(feature = "garmin")]
+mod garmin_xhd;
+#[cfg(feature = "garmin")]
+mod samples;
+#[cfg(feature = "garmin")]
+mod stream;
+
+/// The chartplotter brands mayara can pose as a radar for.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmulateBrand {
+    /// A Garmin GMR xHD on the Garmin Marine Network
+    Garmin,
+}
+
+impl EmulateBrand {
+    /// The brand of the radar posed as. A radar of that brand needs no
+    /// emulation: its own plotters show it already.
+    fn brand(self) -> Brand {
+        match self {
+            Self::Garmin => Brand::Garmin,
+        }
+    }
+}
+
+/// How long after its last packet a plotter still counts as listening.
+/// Plotters ask or announce something every few seconds; this spans several
+/// of those, so one lost packet does not stop the picture.
+const PLOTTER_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Whether a chartplotter is listening to the emulated radar.
+///
+/// The picture is sent only while one is. That keeps mayara's auto standby
+/// honest: a radar nobody looks at, on any display, still stands down.
+#[derive(Default)]
+pub(crate) struct PlotterWatch {
+    last_heard: Mutex<Option<Instant>>,
+}
+
+impl PlotterWatch {
+    /// A packet from a plotter arrived.
+    pub(crate) fn heard(&self) {
+        *self.last_heard.lock().unwrap() = Some(Instant::now());
+    }
+
+    pub(crate) fn is_listening(&self) -> bool {
+        self.listening_at(Instant::now())
+    }
+
+    fn listening_at(&self, now: Instant) -> bool {
+        self.last_heard
+            .lock()
+            .unwrap()
+            .is_some_and(|heard| now.saturating_duration_since(heard) < PLOTTER_TIMEOUT)
+    }
+}
+
+/// What to do with a radar that was just found.
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    /// Show this radar on the plotter.
+    Show,
+    /// Not the radar to show: another was named, or this one is shown already.
+    Pass,
+    /// More than one radar and none was named: show none of these.
+    Ambiguous(Vec<String>),
+}
+
+/// Chooses the one radar the plotter gets to see.
+///
+/// A plotter brand's network has room for one emulated radar: its multicast
+/// groups and ports are fixed. With a single radar the choice is obvious.
+/// With several, picking whichever was found first would differ from one
+/// start to the next, so the user has to name one.
+#[derive(Default)]
+struct Selection {
+    found: Vec<String>,
+    shown: Option<String>,
+}
+
+impl Selection {
+    fn offer(&mut self, key: &str, named: Option<&str>) -> Verdict {
+        if let Some(named) = named {
+            if named != key || self.shown.is_some() {
+                return Verdict::Pass;
+            }
+            self.shown = Some(key.to_string());
+            return Verdict::Show;
+        }
+
+        if !self.found.iter().any(|k| k == key) {
+            self.found.push(key.to_string());
+        }
+        if self.found.len() > 1 {
+            self.shown = None;
+            return Verdict::Ambiguous(self.found.clone());
+        }
+        if self.shown.is_some() {
+            return Verdict::Pass;
+        }
+        self.shown = Some(key.to_string());
+        Verdict::Show
+    }
+}
+
+/// A running emulation: its tasks and the address it sends from.
+struct Running {
+    tasks: NestedSubsystem,
+    source: Ipv4Addr,
+}
+
+#[derive(Default)]
+struct State {
+    selection: Selection,
+    running: Option<Running>,
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+/// Whether `addr` is the address this mayara's emulated radar sends from. See
+/// `locator::is_own_emulated_radar`, the only caller.
+pub(crate) fn is_emulated_source(addr: &Ipv4Addr) -> bool {
+    STATE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|state| state.running.as_ref())
+        .is_some_and(|running| running.source == *addr)
+}
+
+/// Show `info` on the plotter if `--emulate` asks for it and it is the radar
+/// to show. Called for every radar as it is found.
+pub(crate) fn start(info: &RadarInfo, radars: &SharedRadars, subsys: &SubsystemHandle) {
+    let Some(brand) = info.emulate else {
+        return;
+    };
+    let key = info.key();
+    if info.brand == brand.brand() {
+        log::info!("{key}: not emulated, a {brand:?} chartplotter shows it as it is");
+        return;
+    }
+
+    let mut state = STATE.lock().unwrap();
+    let state = state.get_or_insert_with(State::default);
+    match state.selection.offer(&key, info.emulate_radar.as_deref()) {
+        Verdict::Pass => {}
+        Verdict::Show => state.running = spawn(brand, info, radars, subsys),
+        Verdict::Ambiguous(found) => {
+            if let Some(running) = state.running.take() {
+                running.tasks.initiate_shutdown();
+            }
+            log::error!(
+                "--emulate: found several radars ({}), showing none of them; \
+                 say which with --emulate-radar <id>",
+                found.join(", ")
+            );
+        }
+    }
+}
+
+fn spawn(
+    brand: EmulateBrand,
+    info: &RadarInfo,
+    radars: &SharedRadars,
+    subsys: &SubsystemHandle,
+) -> Option<Running> {
+    match brand {
+        #[cfg(feature = "garmin")]
+        EmulateBrand::Garmin => garmin_xhd::spawn(info, radars, subsys),
+        #[cfg(not(feature = "garmin"))]
+        EmulateBrand::Garmin => {
+            let _ = (info, radars, subsys);
+            log::error!("--emulate garmin: this build has no Garmin support");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_single_radar_is_shown_without_being_named() {
+        let mut selection = Selection::default();
+        assert_eq!(selection.offer("nav1", None), Verdict::Show);
+    }
+
+    #[test]
+    fn several_radars_and_no_name_shows_none() {
+        let mut selection = Selection::default();
+        assert_eq!(selection.offer("nav1", None), Verdict::Show);
+        assert_eq!(
+            selection.offer("fur2", None),
+            Verdict::Ambiguous(vec!["nav1".to_string(), "fur2".to_string()])
+        );
+        // A third does not bring the first back.
+        assert!(matches!(
+            selection.offer("ray3", None),
+            Verdict::Ambiguous(_)
+        ));
+    }
+
+    #[test]
+    fn the_named_radar_is_shown_whenever_it_is_found() {
+        let mut selection = Selection::default();
+        assert_eq!(selection.offer("nav1", Some("fur2")), Verdict::Pass);
+        assert_eq!(selection.offer("fur2", Some("fur2")), Verdict::Show);
+        assert_eq!(selection.offer("ray3", Some("fur2")), Verdict::Pass);
+    }
+
+    #[test]
+    fn a_plotter_counts_as_listening_for_a_while_after_its_last_packet() {
+        let watch = PlotterWatch::default();
+        assert!(!watch.is_listening(), "nothing heard yet");
+
+        watch.heard();
+        let now = Instant::now();
+        assert!(watch.listening_at(now));
+        assert!(watch.listening_at(now + PLOTTER_TIMEOUT / 2));
+        assert!(!watch.listening_at(now + PLOTTER_TIMEOUT * 2));
+    }
+}

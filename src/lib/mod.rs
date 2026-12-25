@@ -23,6 +23,8 @@ pub mod navdata;
 pub mod network;
 #[cfg(feature = "pcap-replay")]
 pub(crate) mod nnd;
+pub(crate) mod output;
+pub use output::EmulateBrand;
 #[cfg(feature = "pcap-replay")]
 pub mod pcap;
 pub mod process;
@@ -229,6 +231,16 @@ pub struct Cli {
     #[arg(long, default_value_t = 1024, requires = "emulator",
           value_parser = clap::value_parser!(u16).range(16..=4096))]
     pub emulator_spoke_len: u16,
+
+    /// Show a radar on another brand's chartplotter: mayara poses as a radar
+    /// of that brand on the plotter's network
+    #[arg(long, value_name = "BRAND")]
+    pub emulate: Option<EmulateBrand>,
+
+    /// The radar `--emulate` shows, by its id; needed only when mayara
+    /// finds more than one
+    #[arg(long, value_name = "RADAR", requires = "emulate")]
+    pub emulate_radar: Option<String>,
 
     /// GeoJSON file with the land around the emulator's boat, as Polygon or
     /// MultiPolygon features: the emulator paints its coast wherever the
