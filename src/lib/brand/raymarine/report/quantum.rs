@@ -76,6 +76,14 @@ pub(crate) fn process_frame(receiver: &mut RaymarineReportReceiver, data: &[u8])
         );
         return;
     }
+    let Some(range) = spoke_range(receiver.range_meters, returns_per_line, returns_per_range)
+    else {
+        log::warn!(
+            "{}: Quantum frame without a range scale",
+            receiver.common.key
+        );
+        return;
+    };
 
     receiver.common.new_spoke_message();
 
@@ -106,7 +114,7 @@ pub(crate) fn process_frame(receiver: &mut RaymarineReportReceiver, data: &[u8])
     } as usize;
 
     receiver.common.add_spoke(
-        receiver.range_meters * returns_per_line / returns_per_range,
+        range,
         azimuth,
         None,
         process_spoke(
@@ -118,6 +126,14 @@ pub(crate) fn process_frame(receiver: &mut RaymarineReportReceiver, data: &[u8])
     );
 
     receiver.common.send_spoke_message();
+}
+
+/// The distance the spoke's last sample stands for, `None` for a frame that
+/// gives no scale.
+fn spoke_range(range_meters: u32, returns_per_line: u32, returns_per_range: u32) -> Option<u32> {
+    let range = (u64::from(range_meters) * u64::from(returns_per_line))
+        .checked_div(u64::from(returns_per_range))?;
+    Some(u32::try_from(range).unwrap_or(u32::MAX))
 }
 
 fn process_spoke(
@@ -765,7 +781,7 @@ mod tests {
     use super::{
         FRAME_HEADER_LENGTH, FrameHeader, SELF_TEST_ITEM_COUNT, SELF_TEST_LAYOUT,
         STATUS_REPORT_LENGTH, SelfTestKind, StatusReport, TargetStatus, decode_target,
-        item_is_failing, process_spoke, status_to_power,
+        item_is_failing, process_spoke, spoke_range, status_to_power,
     };
     use crate::brand::raymarine::protocol::{
         MSG_QUANTUM_TARGET_STATUS, QUANTUM_TARGET_STATUS_LENGTH,
@@ -783,6 +799,13 @@ mod tests {
     /// This matters more here than on the RD side: no capture in the test
     /// suite carries a Quantum spoke, so no replay would notice the frame
     /// header drifting.
+    #[test]
+    fn spoke_range_scales_by_the_returns_and_refuses_no_scale() {
+        assert_eq!(spoke_range(1852, 252, 504), Some(926));
+        assert_eq!(spoke_range(1852, 252, 0), None);
+        assert_eq!(spoke_range(u32::MAX, u32::MAX, 1), Some(u32::MAX));
+    }
+
     #[test]
     fn quantum_structs_are_as_long_as_the_code_reads_them() {
         assert!(decode_exact::<FrameHeader>(&[0u8; FRAME_HEADER_LENGTH]).is_ok());
