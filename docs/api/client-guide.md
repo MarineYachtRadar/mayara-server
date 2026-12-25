@@ -416,6 +416,8 @@ mayara-server --emulator
 ```
 
 Add `--emulator-sparse-spokes` to test gap filling, and `--stationary` to get the exclusion zones.
+`--emulator-spokes` and `--emulator-spoke-len` set the spokes a turn and the samples a spoke, to see
+how a client draws a picture that is not a HALO's 2048 × 1024: a Quantum's is 250 × 252.
 
 To test with a real radar's data, replay a capture. This needs a build with the `pcap-replay`
 feature:

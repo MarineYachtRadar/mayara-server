@@ -48,6 +48,8 @@ fn test_args() -> Cli {
         signalk_token_file: None,
         emulator: false,
         emulator_sparse_spokes: false,
+        emulator_spokes: 2048,
+        emulator_spoke_len: 1024,
         emulator_land: None,
         emulator_marks: None,
         merge_targets: false,

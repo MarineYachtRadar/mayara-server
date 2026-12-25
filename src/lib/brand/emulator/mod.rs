@@ -24,9 +24,22 @@ mod settings;
 pub(crate) use settings::controls_for_every_model;
 mod world;
 
-// Like HALO radar
-const EMULATOR_SPOKES: usize = 2048;
-const EMULATOR_SPOKE_LEN: usize = 1024;
+/// The grid the emulator's picture is on, from `--emulator-spokes` and
+/// `--emulator-spoke-len`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Geometry {
+    spokes: usize,
+    spoke_len: usize,
+}
+
+impl Geometry {
+    fn new(args: &Cli) -> Self {
+        Geometry {
+            spokes: args.emulator_spokes as usize,
+            spoke_len: args.emulator_spoke_len as usize,
+        }
+    }
+}
 /// With `--emulator-sparse-spokes`, only every this many spokes is sent.
 const EMULATOR_SPARSE_STEP: u16 = 4;
 
@@ -137,6 +150,7 @@ pub(crate) fn create_emulator_radar(args: &Cli, radars: &SharedRadars, subsys: &
 
     let fake_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
 
+    let geometry = Geometry::new(args);
     let info = RadarInfo::new(
         radars,
         args,
@@ -145,8 +159,8 @@ pub(crate) fn create_emulator_radar(args: &Cli, radars: &SharedRadars, subsys: &
         None,
         None,
         16, // 16 pixel values (4 bits like HALO)
-        EMULATOR_SPOKES,
-        EMULATOR_SPOKE_LEN,
+        geometry.spokes,
+        geometry.spoke_len,
         fake_addr,
         Ipv4Addr::LOCALHOST,
         fake_addr, // spoke_data_addr (unused)
@@ -204,5 +218,58 @@ pub(crate) fn create_emulator_radar(args: &Cli, radars: &SharedRadars, subsys: &
             report_name,
             async move |s: &mut SubsystemHandle| report_receiver.run(s).await,
         ));
+    }
+}
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::*;
+    use clap::Parser as _;
+
+    /// Without the flags the emulator's picture is a HALO's.
+    #[test]
+    fn the_picture_is_a_halos_unless_asked_otherwise() {
+        let args = Cli::parse_from(["mayara", "--emulator"]);
+        assert_eq!(
+            Geometry::new(&args),
+            Geometry {
+                spokes: 2048,
+                spoke_len: 1024
+            }
+        );
+    }
+
+    #[test]
+    fn the_flags_set_the_spokes_a_turn_and_the_samples_a_spoke() {
+        let args = Cli::parse_from([
+            "mayara",
+            "--emulator",
+            "--emulator-spokes",
+            "250",
+            "--emulator-spoke-len",
+            "252",
+        ]);
+        assert_eq!(
+            Geometry::new(&args),
+            Geometry {
+                spokes: 250,
+                spoke_len: 252
+            }
+        );
+    }
+
+    /// A picture with no spokes, or more than an angle can count, is refused,
+    /// and so are the flags without `--emulator`.
+    #[test]
+    fn an_impossible_picture_is_refused() {
+        for flags in [
+            ["--emulator", "--emulator-spokes", "0"],
+            ["--emulator", "--emulator-spokes", "9000"],
+            ["--emulator", "--emulator-spoke-len", "0"],
+            ["--brand", "navico", "--emulator-spokes"],
+        ] {
+            let flags = ["mayara"].into_iter().chain(flags);
+            assert!(Cli::try_parse_from(flags).is_err());
+        }
     }
 }
