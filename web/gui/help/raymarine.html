@@ -20,6 +20,7 @@
       <ul class="myr_needs">
         <li>The radar and the Mayara machine on the same wired Ethernet network</li>
         <li>A DHCP server on that network, if your radar is a Quantum</li>
+        <li>For Quantum 2 Doppler: boat speed and heading, from a Raymarine chartplotter or from Mayara</li>
         <li>A RayNet-to-RJ45 adapter cable, unless the radar already reaches a switch</li>
       </ul>
 
@@ -268,6 +269,28 @@
         through it with diagrams.
       </p>
 
+      <h2 id="doppler">Doppler needs the boat's speed</h2>
+      <p>
+        A Quantum 2 marks no approaching or receding echoes until it is told
+        the boat's speed over ground, and it stops marking them a few seconds
+        after that goes quiet. It takes heading, course and position the same
+        way.
+      </p>
+      <p>
+        With a Raymarine chartplotter on the network, the chartplotter tells
+        the radar, and Mayara stays out of it: the radar does not look at who
+        is speaking, so two sets of sensors would take turns. Without one,
+        Mayara sends what it gets from its own navigation source:
+      </p>
+      <pre><code># Auto-discover a Signal K server via mDNS
+mayara-server
+
+# Or name the Signal K server
+mayara-server -n tcp:192.168.1.100:3000
+
+# Or feed NMEA 0183 in
+mayara-server --nmea0183 -n udp:0.0.0.0:10110</code></pre>
+
       <h2>Supported models</h2>
 
       <h3>Quantum (solid-state FMCW)</h3>
@@ -306,6 +329,7 @@
             <tr><td>RD418D, RD424D</td><td>Standard resolution, 512 samples per spoke</td></tr>
             <tr><td>Magnum 4 kW, 12 kW</td><td>Open array</td></tr>
             <tr><td>Open Array HD, SHD</td><td>High-definition open array</td></tr>
+            <tr><td>Analogue radomes on an E-Series Classic chartplotter</td><td>Reached through the chartplotter, which shares the radar on its network; listed as SeaTalkHS</td></tr>
           </tbody>
         </table>
       </div>
@@ -370,6 +394,12 @@ sudo ip addr add 10.0.0.2/8 dev eth0</code></pre>
         Upgrade to Mayara 3.7.0 or later. Earlier versions did not wake a Quantum
         and required a Raymarine MFD to be present on the network.
       </p>
+
+      <h3>Doppler is on but nothing is marked</h3>
+      <ul>
+        <li>Check that the radar is a Quantum 2 or a Cyclone: a Quantum Q24C or Q24W has no Doppler, and Mayara offers it no Doppler control.</li>
+        <li>With no Raymarine chartplotter on the network, check that Mayara has a navigation source with speed over ground — see <a href="#doppler">Doppler needs the boat's speed</a>.</li>
+      </ul>
 
       <h3>Quantum over WiFi is unreliable</h3>
       <ul>

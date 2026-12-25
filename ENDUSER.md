@@ -153,7 +153,8 @@ For real radar use, you need `--net=host` so Mayara can see the multicast traffi
 
 **Brand-specific network requirements:**
 - **Garmin and Furuno** radars require the network card to have an IPv4 address in a specific range. The _Network_ page will show if this is missing.
-- **Raymarine** radars require a DHCP server on the network. This can be a Raymarine chartplotter, a network router, or a DHCP service on the computer.
+- **Raymarine Quantum** radars require a DHCP server on the network. This can be a Raymarine chartplotter, a network router, or a DHCP service on the computer. A chartplotter is not needed.
+- **Raymarine RD and HD radomes** give themselves a fixed `10.x.x.x` address, so the network card needs an address in that range as well.
 
 **Browser can't connect:**
 - Verify Mayara is running and note the port in the console output.
