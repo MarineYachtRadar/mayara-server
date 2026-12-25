@@ -553,8 +553,11 @@ pub(super) fn process_doppler_report(receiver: &mut RaymarineReportReceiver, dat
 /// A target the radar itself tracks, or an empty slot.
 ///
 /// The captures show the slot numbers and how an empty slot looks, but none
-/// holds a target. The rest of the layout is what a Raymarine Axiom takes a
-/// target from. Bearings and courses are in tenths of a degree.
+/// holds a target. The rest of the layout is from Axiom LightHouse v5.0.20
+/// (arm64) libSystemFunctions
+/// CLNetQuantumRadarSource::ProcessMarpaTargetStatusMessage@0x2e52fd4, and the
+/// meanings from CMarpaData::CMarpaData@0x3aa200c, which takes its result.
+/// Bearings and courses are in tenths of a degree.
 #[derive(DekuRead, Debug, Clone, Copy, PartialEq)]
 #[deku(endian = "little")]
 struct TargetStatus {

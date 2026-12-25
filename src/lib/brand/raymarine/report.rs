@@ -672,9 +672,11 @@ impl RaymarineReportReceiver {
                 rd::process_hd_info_report(self, data);
             }
             0x018942 => {
-                // Probably the RD's own target table, as the Quantum's
-                // 0x288942 is: up to 25 numbered slots, repeated in standby
-                // too. No capture shows one in use. Ignore.
+                // The RD's own target table, laid out as the Quantum's
+                // 0x288942: up to 25 numbered slots, repeated in standby too.
+                // From Axiom LightHouse v5.0.20 (arm64) libSystemFunctions
+                // CLNetRadarSource::ProcessMarpaTargetStatusMessage@0x2e611e0.
+                // No capture shows one in use. Ignore.
                 log::trace!("{}: RD target status len={}", self.common.key, data.len());
             }
             // Quantum messages
