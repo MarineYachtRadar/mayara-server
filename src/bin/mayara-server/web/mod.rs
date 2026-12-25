@@ -418,6 +418,139 @@ pub(crate) fn derive_public_base(
     (host, http_scheme, ws_scheme)
 }
 
+async fn quit_handler(State(state): State<Web>) -> &'static str {
+    let _ = state.shutdown_tx.send(());
+    "bye\n"
+}
+
+async fn endpoints(State(state): State<Web>, headers: hyper::header::HeaderMap) -> Response {
+    let (host, http_scheme, ws_scheme) = derive_public_base(&headers, state.tls, state.args.port);
+
+    let mut endpoints = Endpoints {
+        endpoints: HashMap::new(),
+        server: Server {
+            version: VERSION,
+            id: PACKAGE,
+        },
+        nav: mayara::navdata::nav_status(&state.args),
+    };
+    let stream = format!("{}://{}{}", ws_scheme, host, signalk::v2::CONTROL_URI);
+
+    // A Signal K client looks for the stream under the version of the API it
+    // speaks, and the stream mayara serves is `/signalk/v1/stream`. Advertising
+    // it only under `v2` left it undiscoverable to every client that does what
+    // the rest of the ecosystem does.
+    endpoints.endpoints.insert(
+        "v1".to_string(),
+        Endpoint {
+            version: VERSION.to_string(),
+            http: None,
+            ws: stream.clone(),
+        },
+    );
+    endpoints.endpoints.insert(
+        "v2".to_string(),
+        Endpoint {
+            version: mayara::SIGNALK_RADAR_API_VERSION.to_string(),
+            http: Some(format!(
+                "{}://{}{}",
+                http_scheme,
+                host,
+                signalk::v2::BASE_URI
+            )),
+            ws: stream,
+        },
+    );
+
+    Json(endpoints).into_response()
+}
+
+#[derive(Deserialize)]
+struct WebSocketHandlerParameters {
+    id: String,
+}
+
+#[debug_handler]
+async fn spokes_handler(
+    State(state): State<Web>,
+    Path(params): Path<WebSocketHandlerParameters>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    debug!("stream request for {}", params.id);
+
+    match state.radars.get_by_key(&params.id) {
+        Some(radar) => {
+            // Exit idle before subscribing so the frame already in flight
+            // when the WS connects gets decoded, not the next one. The
+            // data_loop's 5s periodic re-check would catch this eventually
+            // but the window between subscribe and the first revolution is
+            // exactly what users see as "PPI took a couple seconds to fill"
+            // — better to flip synchronously here.
+            //
+            // Wake twice: before AND after subscribe. The data_loop's 5 s
+            // tick could race between the first wake_up and message_tx.
+            // subscribe(); it sees power=Standby and receiver_count==0
+            // (subscribe hasn't completed yet) and flips us back to idle.
+            // The post-subscribe wake_up wins this race — by the time it
+            // runs, subscribe has incremented receiver_count, so even if
+            // the next tick fires immediately afterwards it computes
+            // should_idle() = false and leaves the flag alone.
+            radar.wake_up();
+            let shutdown_rx = state.shutdown_tx.subscribe();
+            let radar_message_rx = radar.message_tx.subscribe();
+            radar.wake_up();
+            state.radars.hold_up_antenna(&params.id);
+            // finalize the upgrade process by returning upgrade callback.
+            // we can customize the callback by sending additional info such as address.
+            let ws = if state.args.no_websocket_compression {
+                ws
+            } else {
+                ws.permessage_deflate()
+            };
+            ws.on_upgrade(move |socket| spokes_stream(socket, radar_message_rx, shutdown_rx))
+        }
+        None => RadarError::NoSuchRadar(params.id).into_response(),
+    }
+}
+
+/// Actual websocket statemachine (one will be spawned per connection)
+async fn spokes_stream(
+    mut socket: WebSocket,
+    mut radar_message_rx: tokio::sync::broadcast::Receiver<bytes::Bytes>,
+    mut shutdown_rx: tokio::sync::broadcast::Receiver<()>,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.recv() => {
+                debug!("Shutdown of websocket");
+                break;
+            },
+            r = radar_message_rx.recv() => {
+                match r {
+                    Ok(message) => {
+                        let len = message.len();
+                        // `Message::Binary` already takes `Bytes`, so this is
+                        // a refcount bump rather than a memcpy of `len` bytes.
+                        let ws_message = Message::Binary(message);
+                        if let Err(e) = socket.send(ws_message).await {
+                            debug!("Error on send to websocket: {}", e);
+                            break;
+                        }
+                        trace!("Sent radar message {} bytes", len);
+                    },
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        debug!("Spoke stream lagged by {} messages, resuming", n);
+                    },
+                    Err(e) => {
+                        debug!("Error on RadarMessage channel: {}", e);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -575,138 +708,5 @@ mod tests {
         let h = headers(&[("host", "halos.local:4434"), ("x-forwarded-proto", "https")]);
         let (host, _, _) = derive_public_base(&h, false, 6502);
         assert_eq!(host, "halos.local:4434");
-    }
-}
-
-async fn quit_handler(State(state): State<Web>) -> &'static str {
-    let _ = state.shutdown_tx.send(());
-    "bye\n"
-}
-
-async fn endpoints(State(state): State<Web>, headers: hyper::header::HeaderMap) -> Response {
-    let (host, http_scheme, ws_scheme) = derive_public_base(&headers, state.tls, state.args.port);
-
-    let mut endpoints = Endpoints {
-        endpoints: HashMap::new(),
-        server: Server {
-            version: VERSION,
-            id: PACKAGE,
-        },
-        nav: mayara::navdata::nav_status(&state.args),
-    };
-    let stream = format!("{}://{}{}", ws_scheme, host, signalk::v2::CONTROL_URI);
-
-    // A Signal K client looks for the stream under the version of the API it
-    // speaks, and the stream mayara serves is `/signalk/v1/stream`. Advertising
-    // it only under `v2` left it undiscoverable to every client that does what
-    // the rest of the ecosystem does.
-    endpoints.endpoints.insert(
-        "v1".to_string(),
-        Endpoint {
-            version: VERSION.to_string(),
-            http: None,
-            ws: stream.clone(),
-        },
-    );
-    endpoints.endpoints.insert(
-        "v2".to_string(),
-        Endpoint {
-            version: mayara::SIGNALK_RADAR_API_VERSION.to_string(),
-            http: Some(format!(
-                "{}://{}{}",
-                http_scheme,
-                host,
-                signalk::v2::BASE_URI
-            )),
-            ws: stream,
-        },
-    );
-
-    Json(endpoints).into_response()
-}
-
-#[derive(Deserialize)]
-struct WebSocketHandlerParameters {
-    id: String,
-}
-
-#[debug_handler]
-async fn spokes_handler(
-    State(state): State<Web>,
-    Path(params): Path<WebSocketHandlerParameters>,
-    ws: WebSocketUpgrade,
-) -> Response {
-    debug!("stream request for {}", params.id);
-
-    match state.radars.get_by_key(&params.id) {
-        Some(radar) => {
-            // Exit idle before subscribing so the frame already in flight
-            // when the WS connects gets decoded, not the next one. The
-            // data_loop's 5s periodic re-check would catch this eventually
-            // but the window between subscribe and the first revolution is
-            // exactly what users see as "PPI took a couple seconds to fill"
-            // — better to flip synchronously here.
-            //
-            // Wake twice: before AND after subscribe. The data_loop's 5 s
-            // tick could race between the first wake_up and message_tx.
-            // subscribe(); it sees power=Standby and receiver_count==0
-            // (subscribe hasn't completed yet) and flips us back to idle.
-            // The post-subscribe wake_up wins this race — by the time it
-            // runs, subscribe has incremented receiver_count, so even if
-            // the next tick fires immediately afterwards it computes
-            // should_idle() = false and leaves the flag alone.
-            radar.wake_up();
-            let shutdown_rx = state.shutdown_tx.subscribe();
-            let radar_message_rx = radar.message_tx.subscribe();
-            radar.wake_up();
-            state.radars.hold_up_antenna(&params.id);
-            // finalize the upgrade process by returning upgrade callback.
-            // we can customize the callback by sending additional info such as address.
-            let ws = if state.args.no_websocket_compression {
-                ws
-            } else {
-                ws.permessage_deflate()
-            };
-            ws.on_upgrade(move |socket| spokes_stream(socket, radar_message_rx, shutdown_rx))
-        }
-        None => RadarError::NoSuchRadar(params.id).into_response(),
-    }
-}
-
-/// Actual websocket statemachine (one will be spawned per connection)
-async fn spokes_stream(
-    mut socket: WebSocket,
-    mut radar_message_rx: tokio::sync::broadcast::Receiver<bytes::Bytes>,
-    mut shutdown_rx: tokio::sync::broadcast::Receiver<()>,
-) {
-    loop {
-        tokio::select! {
-            _ = shutdown_rx.recv() => {
-                debug!("Shutdown of websocket");
-                break;
-            },
-            r = radar_message_rx.recv() => {
-                match r {
-                    Ok(message) => {
-                        let len = message.len();
-                        // `Message::Binary` already takes `Bytes`, so this is
-                        // a refcount bump rather than a memcpy of `len` bytes.
-                        let ws_message = Message::Binary(message);
-                        if let Err(e) = socket.send(ws_message).await {
-                            debug!("Error on send to websocket: {}", e);
-                            break;
-                        }
-                        trace!("Sent radar message {} bytes", len);
-                    },
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        debug!("Spoke stream lagged by {} messages, resuming", n);
-                    },
-                    Err(e) => {
-                        debug!("Error on RadarMessage channel: {}", e);
-                        break;
-                    }
-                }
-            }
-        }
     }
 }

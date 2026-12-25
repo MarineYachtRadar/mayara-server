@@ -85,75 +85,6 @@ fn login_reply_port(high: u8, low: u8) -> Result<u16, io::Error> {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{
-        BEACON_REPORT_HEADER, BEACON_REPORT_LENGTH_MIN, FurunoRadarModelReport, FurunoRadarReport,
-        MODEL_REPORT_LENGTH, login_reply_port,
-    };
-    use crate::brand::furuno::protocol::BASE_PORT;
-    use crate::util::{decode_exact, decode_head};
-
-    /// Both reports are read at a length stated as a constant, and the
-    /// dispatcher matches on those same constants: a beacon report has to be
-    /// at least this long, a model report exactly that long. `decode_exact`
-    /// fails both when a struct wants more bytes than the constant and when it
-    /// leaves some unread, which is what holds the declaration and the
-    /// constant together now that `size_of` no longer can.
-    #[test]
-    fn the_reports_are_as_long_as_the_dispatcher_expects() {
-        assert!(decode_exact::<FurunoRadarReport>(&[0u8; BEACON_REPORT_LENGTH_MIN]).is_ok());
-        assert!(decode_head::<FurunoRadarReport>(&[0u8; BEACON_REPORT_LENGTH_MIN - 1]).is_err());
-
-        assert!(decode_exact::<FurunoRadarModelReport>(&[0u8; MODEL_REPORT_LENGTH]).is_ok());
-        assert!(decode_head::<FurunoRadarModelReport>(&[0u8; MODEL_REPORT_LENGTH - 1]).is_err());
-    }
-
-    /// A real beacon report carries more than the part we declare -- 32 bytes
-    /// from a DRS-4D NXT, and what follows differs by model -- so it is read
-    /// as a head rather than exactly.
-    #[test]
-    fn a_beacon_report_reads_past_its_declaration() {
-        // The DRS-4D NXT capture documented in protocol.rs: 32 bytes, name
-        // "RD003212", byte 11 = 0x18 = 24 = the length after the outer header.
-        let mut packet = [0u8; 32];
-        packet[0..11].copy_from_slice(&BEACON_REPORT_HEADER);
-        packet[11] = 0x18;
-        packet[16..24].copy_from_slice(b"RD003212");
-
-        let report: FurunoRadarReport = decode_head(&packet).expect("a beacon report");
-
-        assert_eq!(report.length as usize + 8, packet.len());
-        assert_eq!(&report.name, b"RD003212");
-        // Byte 16 is what the dispatcher tests for 'R'.
-        assert_eq!(report.name[0], b'R');
-    }
-
-    /// The radar names its report port as an offset from the base port.
-    #[test]
-    fn a_login_reply_names_a_port() {
-        assert_eq!(login_reply_port(0x00, 0x00).unwrap(), BASE_PORT);
-        assert_eq!(login_reply_port(0x00, 0x18).unwrap(), BASE_PORT + 0x18);
-        assert_eq!(login_reply_port(0x01, 0x00).unwrap(), BASE_PORT + 256);
-    }
-
-    /// The offset arrives off the socket, so it can name a port that does not
-    /// exist. That used to carry the sum past the end of a u16 and panic.
-    #[test]
-    fn a_login_reply_past_the_last_port_is_refused() {
-        assert!(login_reply_port(0xff, 0xff).is_err());
-        assert!(login_reply_port(0xd9, 0x00).is_err());
-
-        // The last offset that still lands inside the port range.
-        let last = u16::MAX - BASE_PORT;
-        assert_eq!(
-            login_reply_port((last >> 8) as u8, last as u8).unwrap(),
-            u16::MAX
-        );
-        assert!(login_reply_port(((last + 1) >> 8) as u8, (last + 1) as u8).is_err());
-    }
-}
-
 #[derive(Clone)]
 struct FurunoLocator {
     args: Cli,
@@ -511,5 +442,74 @@ pub(super) fn new(args: &Cli, addresses: &mut Vec<LocatorAddress>) {
             ],
             Box::new(FurunoLocator::new(args.clone())),
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BEACON_REPORT_HEADER, BEACON_REPORT_LENGTH_MIN, FurunoRadarModelReport, FurunoRadarReport,
+        MODEL_REPORT_LENGTH, login_reply_port,
+    };
+    use crate::brand::furuno::protocol::BASE_PORT;
+    use crate::util::{decode_exact, decode_head};
+
+    /// Both reports are read at a length stated as a constant, and the
+    /// dispatcher matches on those same constants: a beacon report has to be
+    /// at least this long, a model report exactly that long. `decode_exact`
+    /// fails both when a struct wants more bytes than the constant and when it
+    /// leaves some unread, which is what holds the declaration and the
+    /// constant together now that `size_of` no longer can.
+    #[test]
+    fn the_reports_are_as_long_as_the_dispatcher_expects() {
+        assert!(decode_exact::<FurunoRadarReport>(&[0u8; BEACON_REPORT_LENGTH_MIN]).is_ok());
+        assert!(decode_head::<FurunoRadarReport>(&[0u8; BEACON_REPORT_LENGTH_MIN - 1]).is_err());
+
+        assert!(decode_exact::<FurunoRadarModelReport>(&[0u8; MODEL_REPORT_LENGTH]).is_ok());
+        assert!(decode_head::<FurunoRadarModelReport>(&[0u8; MODEL_REPORT_LENGTH - 1]).is_err());
+    }
+
+    /// A real beacon report carries more than the part we declare -- 32 bytes
+    /// from a DRS-4D NXT, and what follows differs by model -- so it is read
+    /// as a head rather than exactly.
+    #[test]
+    fn a_beacon_report_reads_past_its_declaration() {
+        // The DRS-4D NXT capture documented in protocol.rs: 32 bytes, name
+        // "RD003212", byte 11 = 0x18 = 24 = the length after the outer header.
+        let mut packet = [0u8; 32];
+        packet[0..11].copy_from_slice(&BEACON_REPORT_HEADER);
+        packet[11] = 0x18;
+        packet[16..24].copy_from_slice(b"RD003212");
+
+        let report: FurunoRadarReport = decode_head(&packet).expect("a beacon report");
+
+        assert_eq!(report.length as usize + 8, packet.len());
+        assert_eq!(&report.name, b"RD003212");
+        // Byte 16 is what the dispatcher tests for 'R'.
+        assert_eq!(report.name[0], b'R');
+    }
+
+    /// The radar names its report port as an offset from the base port.
+    #[test]
+    fn a_login_reply_names_a_port() {
+        assert_eq!(login_reply_port(0x00, 0x00).unwrap(), BASE_PORT);
+        assert_eq!(login_reply_port(0x00, 0x18).unwrap(), BASE_PORT + 0x18);
+        assert_eq!(login_reply_port(0x01, 0x00).unwrap(), BASE_PORT + 256);
+    }
+
+    /// The offset arrives off the socket, so it can name a port that does not
+    /// exist. That used to carry the sum past the end of a u16 and panic.
+    #[test]
+    fn a_login_reply_past_the_last_port_is_refused() {
+        assert!(login_reply_port(0xff, 0xff).is_err());
+        assert!(login_reply_port(0xd9, 0x00).is_err());
+
+        // The last offset that still lands inside the port range.
+        let last = u16::MAX - BASE_PORT;
+        assert_eq!(
+            login_reply_port((last >> 8) as u8, last as u8).unwrap(),
+            u16::MAX
+        );
+        assert!(login_reply_port(((last + 1) >> 8) as u8, (last + 1) as u8).is_err());
     }
 }
