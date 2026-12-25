@@ -490,11 +490,17 @@ pub(crate) const MSG_RANGE_A_TARGET_SIZE: u32 = 0x0968;
 pub(crate) const MSG_RANGE_B_TARGET_SIZE: u32 = 0x0969;
 
 /// `0x096D` — Range A Doppler sensitivity (uint16 LE).
-/// Gated on capability bit `0xc3`. Percent x 100, like gain; a plotter
-/// sends no more than 10000.
+/// Gated on capability bit `0xc3`. Percent x 100, like gain; the scanner
+/// keeps its old value when sent more than 10000.
+///
+/// The scanner marks an echo as moving when its radial speed is over a
+/// threshold, and a higher sensitivity lowers that threshold. At 0 only
+/// the fastest echoes are marked, so it is not a way to switch MotionScope
+/// off. It has no effect while MotionScope is off.
 pub(crate) const MSG_RANGE_A_DOPPLER_SENSITIVITY: u32 = 0x096d;
 
-/// `0x096E` — Range B Doppler sensitivity (uint16 LE).
+/// `0x096E` — Range B Doppler sensitivity, as [`MSG_RANGE_A_DOPPLER_SENSITIVITY`].
+/// Gated on capability bit `0xc4`.
 pub(crate) const MSG_RANGE_B_DOPPLER_SENSITIVITY: u32 = 0x096e;
 
 /// `0x0970` — Range A scan average mode (0=off, 1=on). xHD3/Fantom Pro.
