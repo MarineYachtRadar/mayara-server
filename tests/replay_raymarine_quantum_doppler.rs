@@ -88,8 +88,8 @@ fn test_args() -> Cli {
 struct Expected {
     /// Every time the radar's Doppler state changed, and to what.
     doppler: Vec<(u64, bool)>,
-    /// The angle from the bow of every spoke the radar sent, in order.
-    angles: Vec<u32>,
+    /// When the radar sent each spoke, and its angle from the bow.
+    angles: Vec<(u64, u32)>,
     /// A batch of spokes this late means the capture has played.
     end: u64,
 }
@@ -113,7 +113,7 @@ impl Expected {
                 let azimuth = &message[SPOKE_AZIMUTH..SPOKE_AZIMUTH + 2];
                 let azimuth = u32::from(u16::from_le_bytes(azimuth.try_into().unwrap()));
                 let angle = (azimuth + NATIVE_SPOKES / 2) % NATIVE_SPOKES;
-                expected.angles.push(angle);
+                expected.angles.push((time, angle));
                 expected.end = time - TAIL.as_millis() as u64;
             } else if packet.payload.starts_with(&DOPPLER_STATUS_ID) {
                 let on = packet.payload[4] != 0;
@@ -220,12 +220,15 @@ async fn check(info: &RadarInfo, expected: &Expected) {
         .await
         .expect("the capture plays to its end");
 
-    let differs = angles
+    let sent: Vec<u32> = expected
+        .angles
         .iter()
-        .zip(&expected.angles)
-        .position(|(a, b)| a != b);
-    assert_eq!(
-        differs, None,
+        .take_while(|(time, _)| *time < expected.end)
+        .map(|(_, angle)| *angle)
+        .collect();
+    assert!(!sent.is_empty(), "the capture has spokes");
+    assert!(
+        angles.starts_with(&sent),
         "every spoke the radar sent is in the picture, those behind another message too"
     );
 
