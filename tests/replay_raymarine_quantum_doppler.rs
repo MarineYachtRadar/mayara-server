@@ -40,10 +40,9 @@ const DOPPLER_STATUS_ID: [u8; 4] = [0x30, 0x00, 0x28, 0x00];
 const TAIL: Duration = Duration::from_millis(500);
 
 /// How many pixels of each class the radar marked in the capture: `0xff` is
-/// approaching, `0xfe` receding. They differ, so swapping the two shows. One
-/// more of each falls on a spoke's last pixel, which a replay draws over.
-const APPROACHING_PIXELS: usize = 13;
-const RECEDING_PIXELS: usize = 28;
+/// approaching, `0xfe` receding. They differ, so swapping the two shows.
+const APPROACHING_PIXELS: usize = 14;
+const RECEDING_PIXELS: usize = 29;
 
 fn test_args() -> Cli {
     Cli {

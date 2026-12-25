@@ -2720,14 +2720,6 @@ impl CommonRadar {
         };
 
         if let Some(message) = &mut self.spoke_message {
-            // In replay mode, draw a circle at extreme range for visual indication
-            if self.replay && generic_spoke.len() >= 2 {
-                let max_pixel = self.info.legend.pixel_colors.saturating_sub(1);
-                let len = generic_spoke.len();
-                generic_spoke[len - 2] = max_pixel;
-                generic_spoke[len - 1] = max_pixel;
-            }
-
             // Apply exclusion zones for stationary installations
             // Pixels in exclusion zones are set to 0 (transparent)
             if let Some(ref mask) = self.exclusion_mask {
@@ -4179,6 +4171,35 @@ mod tests {
         let batches = batches_with_spokes_at(std::iter::repeat_n(7, 130));
 
         assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [64, 64]);
+    }
+
+    /// Anything drawn into a replayed spoke is an echo to the tracker: a ring
+    /// at the edge of the range swallowed ships that came in across it.
+    #[test]
+    fn a_replayed_spoke_shows_only_what_the_radar_sent() {
+        let radars = SharedRadars::new();
+        let info = test_helpers::radar_info(&radars, "REPLAY", None);
+        let mut rx = info.message_tx.subscribe();
+        let control_update_rx = info.controls.control_update_subscribe();
+        let args = <Cli as clap::Parser>::parse_from(["mayara-server"]);
+        let replay = true;
+        let mut common = CommonRadar::new(
+            &args,
+            info.key(),
+            info,
+            radars,
+            control_update_rx,
+            replay,
+            None,
+        );
+        common.set_spoke_batch_threshold(1);
+
+        let sent = vec![0, 3, 5, 0, 0, 0, 0, 0];
+        common.add_spoke(1000, 0, None, sent.clone());
+        common.send_spoke_message();
+
+        let message = RadarMessage::parse_from_bytes(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(message.spokes[0].data, sent);
     }
 
     /// Only a radar that skips spokes offers a way to process them; setting
