@@ -188,7 +188,7 @@ impl GarminLocator {
         subsys: &SubsystemHandle,
     ) {
         if let Some(mut info) = radars.add(info) {
-            info.start_forwarding_radar_messages_to_stdout(subsys);
+            info.start_outputs(subsys);
 
             let report_name = info.key();
             radars.update(&mut info);
@@ -200,7 +200,7 @@ impl GarminLocator {
             if let Some(ib) = info_b
                 && let Some(mut ib) = radars.add(ib)
             {
-                ib.start_forwarding_radar_messages_to_stdout(subsys);
+                ib.start_outputs(subsys);
                 radars.update(&mut ib);
                 report_receiver.set_range_b(&self.args, ib, radars.clone());
             }

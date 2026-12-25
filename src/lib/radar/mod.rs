@@ -1049,7 +1049,10 @@ impl RadarInfo {
         }
     }
 
-    pub fn start_forwarding_radar_messages_to_stdout(&self, subsys: &SubsystemHandle) {
+    /// Start whatever re-publishes this radar's spokes outside the Signal K
+    /// API; today that is `--output` on stdout. Every brand calls this once
+    /// the radar is registered, so an output need not know the brand.
+    pub fn start_outputs(&self, subsys: &SubsystemHandle) {
         if self.output {
             let info_clone2 = self.clone();
 

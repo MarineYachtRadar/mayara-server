@@ -94,7 +94,7 @@ impl OnwaLocator {
                 nic_addr
             );
             let report_name = info.key();
-            info.start_forwarding_radar_messages_to_stdout(subsys);
+            info.start_outputs(subsys);
 
             let receiver = report::OnwaReportReceiver::new(&self.args, radars.clone(), info);
             radars.track_task(
