@@ -248,9 +248,11 @@ impl TrailBuffer {
 
         let max_trail_value = (self.trail_length_ms / self.rotation_speed_ms) as u8;
 
+        // The lookup and the image are sized for max_spoke_len samples.
+        let len = data.len().min(self.max_spoke_len);
         let mut radius = 0;
 
-        while radius < data.len() - 1 {
+        while radius + 1 < len {
             //  len - 1 : no trails on range circle
             let mut point = *self
                 .cartesian_lookup
@@ -285,8 +287,8 @@ impl TrailBuffer {
 
                     data[radius] = self.legend.history_start + index - 1;
                 }
-                radius += 1;
             }
+            radius += 1;
         }
     }
 
@@ -545,8 +547,14 @@ impl TrailBuffer {
         }
         let max_trail_value = (self.trail_length_ms / self.rotation_speed_ms) as u16;
 
-        let trail = &mut self.relative_trails
-            [angle as usize * self.max_spoke_len..(angle + 1) as usize * self.max_spoke_len];
+        let start = angle as usize * self.max_spoke_len;
+        let Some(trail) = self
+            .relative_trails
+            .get_mut(start..start + self.max_spoke_len)
+        else {
+            return;
+        };
+        let len = data.len().min(self.max_spoke_len);
 
         let mut radius = 0;
 
@@ -554,7 +562,7 @@ impl TrailBuffer {
             log::trace!("Spoke before trails: {:?}", data);
         }
 
-        while radius < data.len() {
+        while radius < len {
             if data[radius] >= self.minimal_legend_value && data[radius] < self.legend.history_start
             {
                 trail[radius] = 1;
@@ -808,5 +816,42 @@ mod tests {
             TrailBuffer::compute_minimal_legend_value(&legend(), true),
             17
         );
+    }
+
+    /// A buffer with trails switched on, as after a revolution was timed.
+    fn running_trail_buffer() -> TrailBuffer {
+        let mut buffer = trail_buffer();
+        buffer.trail_length_ms = 10_000;
+        buffer.rotation_speed_ms = 2_500;
+        buffer
+    }
+
+    #[test]
+    fn relative_trails_ignore_what_does_not_fit_the_buffer() {
+        let mut buffer = running_trail_buffer();
+        let spokes = buffer.spokes_per_revolution as u16;
+        let len = buffer.max_spoke_len;
+
+        let mut long = vec![10; len * 3];
+        buffer.update_relative_trails(0, &mut long);
+        assert!(buffer.relative_trails[..len].iter().all(|&t| t == 1));
+
+        let before = buffer.relative_trails.clone();
+        buffer.update_relative_trails(spokes, &mut vec![10; len]);
+        assert_eq!(buffer.relative_trails, before);
+    }
+
+    #[test]
+    fn true_trails_ignore_what_does_not_fit_the_image() {
+        let mut buffer = running_trail_buffer();
+        let len = buffer.max_spoke_len;
+
+        // The same samples per metre throughout, so no call zooms the image.
+        buffer.update_true_trails(1000, 0, &mut []);
+        buffer.update_true_trails(3000, 0, &mut vec![10; len * 3]);
+
+        // Every point off the image: the samples are skipped, not retried.
+        buffer.true_trails_offset = PointInt { x: 10_000, y: 0 };
+        buffer.update_true_trails(1000, 0, &mut vec![10; len]);
     }
 }

@@ -2643,6 +2643,11 @@ impl CommonRadar {
         heading: Option<u16>,
         mut generic_spoke: GenericSpoke,
     ) {
+        // Every buffer below is sized per angle of this radar.
+        if angle >= self.info.spokes_per_revolution {
+            log::debug!("{}: spoke angle {} out of range; dropped", self.key, angle);
+            return;
+        }
         // Refresh exclusion mask before borrowing spoke_message
         if self.info.stationary {
             self.refresh_exclusion_mask(range, generic_spoke.len());
@@ -3757,6 +3762,33 @@ mod tests {
 
         assert!(!a.stand_down() && !b.stand_down());
         assert_eq!(b.unwatched_for_at(later), Duration::ZERO);
+    }
+
+    /// Trails, the picture and the tracker all index by angle, so a spoke at
+    /// an angle the radar does not have goes nowhere.
+    #[test]
+    fn a_spoke_beyond_the_last_angle_is_dropped() {
+        let radars = SharedRadars::new();
+        let info = test_helpers::radar_info(&radars, "ANGLE", None);
+        let spokes = info.spokes_per_revolution;
+        let control_update_rx = info.controls.control_update_subscribe();
+        let args = <Cli as clap::Parser>::parse_from(["mayara-server"]);
+        let mut common = CommonRadar::new(
+            &args,
+            info.key(),
+            info,
+            radars,
+            control_update_rx,
+            false,
+            None,
+        );
+
+        common.add_spoke(1000, spokes, None, vec![0; 16]);
+        common.add_spoke(1000, u16::MAX, None, vec![0; 16]);
+        assert_eq!(common.spoke_count, 0);
+
+        common.add_spoke(1000, spokes - 1, None, vec![0; 16]);
+        assert_eq!(common.spoke_count, 1);
     }
 
     /// The control is set from the same inputs as the tick the tracker
