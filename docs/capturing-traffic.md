@@ -135,7 +135,7 @@ ssh capture-host 'sudo tcpdump -i br0 -nn -s 0 -U -w -' | wireshark -k -i -
 
 **Jumbo frames truncate without `-s 0`.** Spoke data and chart-tile traffic routinely exceed 1500 bytes. Always use `-s 0` (full packet) and set the capture-interface MTU to 9000.
 
-**DHCP requirement (Raymarine).** Raymarine radars need a DHCP server present to acquire an address; see [raymarine-setup.md](raymarine-setup.md#network-requirements) for the user-facing note. When bridging, make sure the radar's normal DHCP server (usually the MFD) is still reachable through the bridge.
+**DHCP requirement (Raymarine Quantum).** A Quantum needs a DHCP server present to acquire an address, while an RD or HD radome keeps its own fixed `10.x.x.x` one; see [raymarine-setup.md](raymarine-setup.md#network-requirements) for the user-facing note. When bridging, make sure the radar's normal DHCP server (usually the MFD) is still reachable through the bridge.
 
 **Promiscuous mode required when not bridging.** A NIC plugged into a SPAN port or TAP must be in promiscuous mode or it will drop frames not addressed to its MAC:
 
