@@ -26,6 +26,12 @@ const DISCOVERY: Duration = Duration::from_secs(2);
 const PATIENCE: Duration = Duration::from_secs(30);
 
 const SPOKE_ID: [u8; 4] = [0x03, 0x00, 0x28, 0x00];
+/// Offset of the azimuth in a spoke message. It counts from astern.
+const SPOKE_AZIMUTH: usize = 16;
+const NATIVE_SPOKES: u32 = 250;
+/// The radar sends some spokes only behind one of these, in one datagram.
+const TABLE_SLOT_ID: [u8; 4] = [0x42, 0x89, 0x28, 0x00];
+const TABLE_SLOT_LENGTH: usize = 72;
 const DOPPLER_STATUS_ID: [u8; 4] = [0x30, 0x00, 0x28, 0x00];
 
 /// Spokes are sent in batches stamped with their first frame's time, and the
@@ -82,6 +88,8 @@ fn test_args() -> Cli {
 struct Expected {
     /// Every time the radar's Doppler state changed, and to what.
     doppler: Vec<(u64, bool)>,
+    /// When the radar sent each spoke, and its angle from the bow.
+    angles: Vec<(u64, u32)>,
     /// A batch of spokes this late means the capture has played.
     end: u64,
 }
@@ -91,11 +99,21 @@ impl Expected {
         let (packets, start) = pcap::parse_file_anchored(fixture).expect("parse fixture");
         let mut expected = Expected {
             doppler: Vec::new(),
+            angles: Vec::new(),
             end: 0,
         };
         for packet in &packets {
             let time = (start + packet.timestamp).as_millis() as u64;
-            if packet.payload.starts_with(&SPOKE_ID) {
+            let after_slot = packet.payload.get(TABLE_SLOT_LENGTH..);
+            let message = match after_slot {
+                Some(rest) if packet.payload.starts_with(&TABLE_SLOT_ID) => rest,
+                _ => &packet.payload[..],
+            };
+            if message.starts_with(&SPOKE_ID) {
+                let azimuth = &message[SPOKE_AZIMUTH..SPOKE_AZIMUTH + 2];
+                let azimuth = u32::from(u16::from_le_bytes(azimuth.try_into().unwrap()));
+                let angle = (azimuth + NATIVE_SPOKES / 2) % NATIVE_SPOKES;
+                expected.angles.push((time, angle));
                 expected.end = time - TAIL.as_millis() as u64;
             } else if packet.payload.starts_with(&DOPPLER_STATUS_ID) {
                 let on = packet.payload[4] != 0;
@@ -159,6 +177,8 @@ async fn check(info: &RadarInfo, expected: &Expected) {
     let mut control = Vec::new();
     let (mut approaching, mut receding) = (0, 0);
     let mut spokes_while_off = 0;
+    let mut angles = Vec::new();
+    let mut last_time = 0;
     let play = async {
         loop {
             let bytes = match rx.recv().await {
@@ -173,6 +193,16 @@ async fn check(info: &RadarInfo, expected: &Expected) {
             let message = RadarMessage::parse_from_bytes(&bytes).expect("decode RadarMessage");
             for spoke in message.spokes {
                 let time = spoke.time.expect("a spoke has a time");
+                // Several picture spokes are made from one of the radar's
+                let angle = spoke.angle * NATIVE_SPOKES / u32::from(info.picture_spokes());
+                if time < last_time {
+                    // The end of the discovery came first; this is the start
+                    angles.clear();
+                }
+                last_time = time;
+                if angles.last() != Some(&angle) {
+                    angles.push(angle);
+                }
                 let marked = (approaching_in(&spoke.data), receding_in(&spoke.data));
                 if expected.doppler_at(time) == Some(false) {
                     spokes_while_off += 1;
@@ -189,6 +219,18 @@ async fn check(info: &RadarInfo, expected: &Expected) {
     tokio::time::timeout(PATIENCE, play)
         .await
         .expect("the capture plays to its end");
+
+    let sent: Vec<u32> = expected
+        .angles
+        .iter()
+        .take_while(|(time, _)| *time < expected.end)
+        .map(|(_, angle)| *angle)
+        .collect();
+    assert!(!sent.is_empty(), "the capture has spokes");
+    assert!(
+        angles.starts_with(&sent),
+        "every spoke the radar sent is in the picture, those behind another message too"
+    );
 
     let reported: Vec<bool> = expected.doppler.iter().map(|(_, on)| *on).collect();
     assert_eq!(reported, [true, false, true], "the capture has the toggle");
