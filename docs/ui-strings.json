@@ -86,6 +86,11 @@
       "description": "For what type of targets Doppler is used"
     },
     {
+      "id": "dopplerSensitivity",
+      "name": "Doppler sensitivity",
+      "description": "How readily an echo is marked as moving"
+    },
+    {
       "id": "dopplerSpeedThreshold",
       "name": "Doppler speed threshold",
       "description": "Threshold speed above which Doppler is applied"

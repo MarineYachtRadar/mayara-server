@@ -181,6 +181,7 @@ pub enum ControlId {
     ImageResolution,
     TargetTracking,
     RestoreDefaults,
+    DopplerSensitivity,
 }
 
 impl Display for ControlId {
@@ -292,6 +293,7 @@ impl ControlId {
             | ControlId::DisplayTiming
             | ControlId::SpokeProcessing
             | ControlId::DopplerSpeedThreshold
+            | ControlId::DopplerSensitivity
             | ControlId::TimedIdle
             | ControlId::TimedRun
             | ControlId::NearStcCurve
@@ -346,6 +348,7 @@ impl ControlId {
             ControlId::DopplerTrailsOnly => "Convert only Doppler targets to target trails",
             ControlId::ClearTrails => "Clear target trails",
             ControlId::DopplerSpeedThreshold => "Threshold speed above which Doppler is applied",
+            ControlId::DopplerSensitivity => "How readily an echo is marked as moving",
             ControlId::NoiseRejection => "Filters out noise",
             ControlId::TargetBoost => "Level of how much small targets are boosted",
             ControlId::TargetExpansion => "Increases target length for small targets",
@@ -434,6 +437,7 @@ impl ControlId {
             ControlId::DopplerAutoTrack => "Doppler Auto Track",
             ControlId::ArpaDetectMaxSpeed => "ARPA Max Speed",
             ControlId::DopplerSpeedThreshold => "Doppler speed threshold",
+            ControlId::DopplerSensitivity => "Doppler sensitivity",
             ControlId::DopplerTrailsOnly => "Doppler trails only",
             ControlId::FirmwareVersion => "Firmware version",
             ControlId::Ftc => "FTC",
@@ -551,6 +555,7 @@ impl ControlId {
             ControlId::DopplerAutoTrack => ControlDestination::Target,
             ControlId::ArpaDetectMaxSpeed => ControlDestination::Target,
             ControlId::DopplerSpeedThreshold => ControlDestination::Command,
+            ControlId::DopplerSensitivity => ControlDestination::Command,
             ControlId::TargetTrails => ControlDestination::Trail,
             ControlId::TrailsMotion => ControlDestination::Trail,
             ControlId::DopplerTrailsOnly => ControlDestination::Trail,

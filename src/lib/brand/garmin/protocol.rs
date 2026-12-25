@@ -490,7 +490,8 @@ pub(crate) const MSG_RANGE_A_TARGET_SIZE: u32 = 0x0968;
 pub(crate) const MSG_RANGE_B_TARGET_SIZE: u32 = 0x0969;
 
 /// `0x096D` — Range A Doppler sensitivity (uint16 LE).
-/// Gated on capability bit `0xc3`. Units uncertain (likely percent).
+/// Gated on capability bit `0xc3`. Percent x 100, like gain; a plotter
+/// sends no more than 10000.
 pub(crate) const MSG_RANGE_A_DOPPLER_SENSITIVITY: u32 = 0x096d;
 
 /// `0x096E` — Range B Doppler sensitivity (uint16 LE).

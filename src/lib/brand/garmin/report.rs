@@ -825,9 +825,19 @@ impl GarminReportReceiver {
             MSG_RANGE_B_SEA_STATE => self.process_range_b_sea_auto_level(data)?,
             MSG_RANGE_A_DOPPLER_MODE => self.process_scan_mode(data)?,
             MSG_RANGE_B_DOPPLER_MODE => self.process_range_b_scan_mode(data)?,
-            MSG_RANGE_A_DOPPLER_SENSITIVITY | MSG_RANGE_B_DOPPLER_SENSITIVITY => {
+            MSG_RANGE_A_DOPPLER_SENSITIVITY => {
                 let v = self.extract_xhd_value(data)?;
-                log::debug!("{}: doppler sensitivity: {}", self.common.key, v);
+                log::debug!("{}: doppler sensitivity A: {}", self.common.key, v);
+                self.common
+                    .set_value(&ControlId::DopplerSensitivity, v as f64);
+            }
+            MSG_RANGE_B_DOPPLER_SENSITIVITY => {
+                self.with_range_b(data, |common, _rs, d| {
+                    let v = Self::extract_value(d)?;
+                    log::debug!("{}: doppler sensitivity B: {}", common.key, v);
+                    common.set_value(&ControlId::DopplerSensitivity, v as f64);
+                    Ok(())
+                })?;
             }
             MSG_DEFAULT_DOPPLER_SENSITIVITY => {
                 let v = self.extract_xhd_value(data)?;
