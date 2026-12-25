@@ -20,7 +20,7 @@ http://<mayara-host>:6502/gui/help/raymarine.html
 
 It is also reachable from the "Network Configuration Help" panel on Mayara's radar list page. The source file is [`web/gui/help/raymarine.html`](../web/gui/help/raymarine.html) — edit that, not this file.
 
-It covers wired (RayNet) setup, the Quantum WiFi credentials trap, the address ranges a Raymarine network uses, the multicast groups and ports, supported models, and troubleshooting.
+It covers wired (RayNet) setup, the Quantum WiFi credentials trap, the address ranges a Raymarine network uses, the multicast groups and ports, the boat speed a Quantum 2 needs for Doppler, supported models, and troubleshooting.
 
 ## See also
 

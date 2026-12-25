@@ -12,7 +12,7 @@ Mayara translates proprietary radar network protocols into a well-described, ope
 - ARPA target tracking with CPA/TCPA
 - AIS integration
 - Dual-range support (where the radar supports it)
-- Doppler (Navico HALO, Garmin Fantom, Raymarine Quantum 24D, Furuno DRS NXT)
+- Doppler (Navico HALO, Garmin Fantom, Raymarine Quantum 2, Furuno DRS NXT)
 
 Mayara can serve multiple clients simultaneously — PPI displays, chart applications with radar overlay, or autonomous navigation systems that act on the radar image.
 
@@ -31,7 +31,7 @@ Besides Mayara's own GUI, these applications use it for radar support:
 Fully supported and tested with real hardware:
 
 - [**Navico**](docs/navico-setup.md) — BR24, 3G, 4G, HALO 20, HALO 20+, HALO 24, HALO 2000–6000
-- [**Raymarine**](docs/raymarine-setup.md) — Quantum, RD series, HD radomes
+- [**Raymarine**](docs/raymarine-setup.md) — Quantum and Quantum 2 (with or without a chartplotter), RD and HD radomes, analogue radomes shared by an E-Series Classic chartplotter
 - [**Furuno**](docs/furuno-setup.md) — DRS-NXT series (DRS4D-NXT, DRS6A-NXT, DRS12A-NXT, DRS25A-NXT) including dual range, DRS4W WiFi ("1st Watch"), FAR-2xx7 series
 - [**ONWA**](docs/onwa-setup.md) — KRA-1009, as used with K-ASTRAL chartplotters
 - [**Koden**](docs/koden-setup.md) — RADARpc MDS-51R

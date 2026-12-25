@@ -47,10 +47,12 @@ const NETWORK_REQUIREMENTS = {
   raymarine: {
     ipRange: "232.1.1.x (multicast)",
     description:
-      "Raymarine radars use multicast, and they get their IP address by DHCP. " +
-      "The radar network needs a DHCP server — an MFD, a router, or a DHCP " +
+      "Raymarine radars use multicast. A Quantum gets its IP address by DHCP: " +
+      "the radar network needs a DHCP server — an MFD, a router, or a DHCP " +
       "service on this machine — or the radar never announces itself. A wired " +
-      "Quantum needs no pairing and no WiFi credentials.",
+      "Quantum needs no MFD, no pairing and no WiFi credentials. An RD or HD " +
+      "radome gives itself a fixed 10.x.x.x address, so this machine needs an " +
+      "address in that range too.",
     setup: ["Ensure your network supports multicast routing"],
   },
   garmin: {

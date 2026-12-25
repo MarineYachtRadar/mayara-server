@@ -655,6 +655,9 @@ impl Expectation {
             Some((_, _, human)) => {
                 format!("This radar can only be reached from a host in {}.", human)
             }
+            None if *self == Self::RaymarineQuantumStandalone => {
+                "This radar stays silent until a DHCP server on its network, such as a router, gives it an address.".to_string()
+            }
             None => "This radar announces itself by multicast or broadcast and needs no particular address on this host.".to_string(),
         }
     }
@@ -680,8 +683,7 @@ impl Expectation {
             }
             // Navico and Koden find each other by multicast and broadcast;
             // a standalone Quantum can be on any address its DHCP server hands
-            // out, which is why mayara cannot check it (and does not yet
-            // support it).
+            // out, which is why mayara cannot check it.
             Self::Navico | Self::Koden | Self::RaymarineQuantumStandalone => None,
         }
     }
@@ -724,15 +726,6 @@ impl Expectation {
                     "Use a mayara build with {} support -- the official builds include every brand.",
                     self.brand()
                 )),
-            };
-        }
-
-        if *self == Self::RaymarineQuantumStandalone {
-            return NetworkCheck {
-                met: false,
-                requirement: "A Quantum with no MFD accepts an address from whatever DHCP server it finds, so there is no fixed network to check.".to_string(),
-                finding: "Mayara does not support a standalone Quantum yet: it can only find one that is part of a Raymarine network with an MFD.".to_string(),
-                remedy: Some("Connect the Quantum to a Raymarine MFD network, or follow the issue for standalone support.".to_string()),
             };
         }
 
@@ -1249,27 +1242,15 @@ mod expectation_tests {
         );
     }
 
-    /// Mayara cannot find one yet, and saying so beats letting the user wait.
+    /// A Quantum on its own works on any network, once DHCP gives it an
+    /// address.
     #[test]
-    fn a_standalone_quantum_is_reported_as_unsupported() {
+    fn a_standalone_quantum_needs_dhcp_rather_than_a_subnet() {
         let check =
             Expectation::RaymarineQuantumStandalone.check(&interfaces(&[("eth0", "192.168.1.10")]));
 
-        assert!(!check.met);
-        assert!(check.finding.contains("does not support"));
-    }
-
-    /// Being unable to read the interfaces changes nothing about a radar
-    /// mayara cannot find at all, so that answer has to come first.
-    #[test]
-    fn a_standalone_quantum_is_unsupported_even_with_no_interface_list() {
-        let check = Expectation::RaymarineQuantumStandalone.check(&InterfaceApi::default());
-
-        assert!(!check.met);
-        assert!(
-            check.finding.contains("does not support"),
-            "not 'could not read the interfaces', which invites the user to keep waiting"
-        );
+        assert!(check.met);
+        assert!(check.requirement.contains("DHCP"));
     }
 
     /// Navico is found by multicast from any address, so the answer is "your
