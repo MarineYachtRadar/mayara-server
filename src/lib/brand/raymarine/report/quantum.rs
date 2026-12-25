@@ -11,7 +11,7 @@ use crate::radar::range::{Range, Ranges};
 use crate::radar::settings::ControlId;
 use crate::radar::spoke::GenericSpoke;
 use crate::radar::{Power, SpokeBearing};
-use crate::util::decode_head;
+use crate::util::{decode_exact, decode_head};
 
 use super::{RaymarineReportReceiver, ReceiverState};
 
@@ -550,6 +550,55 @@ pub(super) fn process_doppler_report(receiver: &mut RaymarineReportReceiver, dat
     }
 }
 
+/// A target the radar itself tracks, or an empty slot.
+///
+/// The captures show the slot numbers and how an empty slot looks, but none
+/// holds a target. The rest of the layout is what a Raymarine Axiom takes a
+/// target from. Bearings and courses are in tenths of a degree.
+#[derive(DekuRead, Debug, Clone, Copy, PartialEq)]
+#[deku(endian = "little")]
+struct TargetStatus {
+    _id: u32,                 // @0 0x288942
+    number: i32,              // @4 slot number, 0..=24
+    state: u32,               // @8 0 acquiring, 1 tracking, 2 dangerous, probably 3 lost
+    automatic: u32,           // @12 acquired by the radar rather than by hand
+    in_use: u32,              // @16
+    distance_mm: u32,         // @20
+    relative_bearing: u32,    // @24
+    true_bearing: u32,        // @28
+    relative_speed_mm_s: u32, // @32
+    relative_course: u32,     // @36
+    true_speed_mm_s: u32,     // @40
+    true_course: u32,         // @44
+    cpa_mm: u32,              // @48
+    tcpa_s: u32,              // @52
+    own_heading: u32,         // @56
+    cpa_valid: u32,           // @60
+    motion_valid: u32,        // @64
+    unknown: u32,             // @68
+}
+
+/// The target in a slot, or `None` when the slot is empty.
+fn decode_target(data: &[u8]) -> Result<Option<TargetStatus>, anyhow::Error> {
+    let target: TargetStatus = decode_exact(data)?;
+    Ok((target.in_use != 0).then_some(target))
+}
+
+/// mayara tracks targets itself, so the radar's own are only logged, whole, for
+/// checking the layout against a radar that is tracking.
+pub(super) fn process_target_status(receiver: &RaymarineReportReceiver, data: &[u8]) {
+    match decode_target(data) {
+        Ok(Some(target)) => log::debug!("{}: radar tracks {:?}", receiver.common.key, target),
+        Ok(None) => {}
+        Err(e) => log::debug!(
+            "{}: target status of {} bytes not decoded: {}",
+            receiver.common.key,
+            data.len(),
+            e
+        ),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // SelfTestResults — wire id `0a 08 28 00` (LE u32 `0x0028080a`).
 //
@@ -715,8 +764,11 @@ pub(super) fn process_self_test_results(receiver: &mut RaymarineReportReceiver, 
 mod tests {
     use super::{
         FRAME_HEADER_LENGTH, FrameHeader, SELF_TEST_ITEM_COUNT, SELF_TEST_LAYOUT,
-        STATUS_REPORT_LENGTH, SelfTestKind, StatusReport, item_is_failing, process_spoke,
-        status_to_power,
+        STATUS_REPORT_LENGTH, SelfTestKind, StatusReport, TargetStatus, decode_target,
+        item_is_failing, process_spoke, status_to_power,
+    };
+    use crate::brand::raymarine::protocol::{
+        MSG_QUANTUM_TARGET_STATUS, QUANTUM_TARGET_STATUS_LENGTH,
     };
     use crate::radar::{BYTE_LOOKUP_LENGTH, Power};
     use crate::util::{decode_exact, decode_head};
@@ -736,8 +788,68 @@ mod tests {
         assert!(decode_exact::<FrameHeader>(&[0u8; FRAME_HEADER_LENGTH]).is_ok());
         assert!(decode_head::<FrameHeader>(&[0u8; FRAME_HEADER_LENGTH - 1]).is_err());
 
+        assert!(decode_exact::<TargetStatus>(&[0u8; QUANTUM_TARGET_STATUS_LENGTH]).is_ok());
+
         assert!(decode_exact::<StatusReport>(&[0u8; STATUS_REPORT_LENGTH]).is_ok());
         assert!(decode_head::<StatusReport>(&[0u8; STATUS_REPORT_LENGTH - 1]).is_err());
+    }
+
+    /// A target status with these fields set, by offset.
+    fn target_status(fields: &[(usize, u32)]) -> [u8; QUANTUM_TARGET_STATUS_LENGTH] {
+        let mut data = [0u8; QUANTUM_TARGET_STATUS_LENGTH];
+        data[..4].copy_from_slice(&MSG_QUANTUM_TARGET_STATUS.to_le_bytes());
+        for (offset, value) in fields {
+            data[*offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        data
+    }
+
+    /// The two forms of empty slot that Quantums were captured sending: a
+    /// Quantum 2 Doppler sets the word at 12, others leave it clear.
+    #[test]
+    fn a_numbered_but_empty_slot_is_no_target() {
+        let doppler = target_status(&[(4, 23), (12, 1)]);
+        assert_eq!(decode_target(&doppler).unwrap(), None);
+        let other = target_status(&[(4, 2)]);
+        assert_eq!(decode_target(&other).unwrap(), None);
+    }
+
+    /// Made up, as no capture holds a target.
+    #[test]
+    fn a_slot_in_use_gives_its_target() {
+        let data = target_status(&[
+            (4, 3),
+            (8, 2),
+            (16, 1),
+            (20, 1_852_000),
+            (24, 450),
+            (28, 1350),
+            (32, 7000),
+            (36, 2250),
+            (40, 5144),
+            (44, 2700),
+            (48, 92_600),
+            (52, 240),
+            (56, 900),
+            (60, 1),
+            (64, 1),
+        ]);
+        let target = decode_target(&data).unwrap().expect("the slot is in use");
+        assert_eq!((target.number, target.state, target.automatic), (3, 2, 0));
+        assert_eq!(target.distance_mm, 1_852_000);
+        assert_eq!((target.relative_bearing, target.true_bearing), (450, 1350));
+        assert_eq!(target.relative_speed_mm_s, 7000);
+        assert_eq!(target.relative_course, 2250);
+        assert_eq!((target.true_speed_mm_s, target.true_course), (5144, 2700));
+        assert_eq!((target.cpa_mm, target.tcpa_s), (92_600, 240));
+        assert_eq!(target.own_heading, 900);
+        assert_eq!((target.cpa_valid, target.motion_valid), (1, 1));
+    }
+
+    #[test]
+    fn a_target_status_cut_short_is_refused() {
+        let data = target_status(&[(16, 1)]);
+        assert!(decode_target(&data[..QUANTUM_TARGET_STATUS_LENGTH - 4]).is_err());
     }
 
     #[test]

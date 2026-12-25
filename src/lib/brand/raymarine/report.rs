@@ -18,7 +18,7 @@ use crate::replay::RadarSocket;
 
 // use super::command::Command;
 use super::command::Command;
-use super::protocol::{MSG_QUANTUM_TABLE_SLOT, QUANTUM_TABLE_SLOT_LENGTH};
+use super::protocol::{MSG_QUANTUM_TARGET_STATUS, QUANTUM_TARGET_STATUS_LENGTH};
 use super::{BaseModel, ExternalControllerWitness};
 
 mod quantum;
@@ -672,9 +672,10 @@ impl RaymarineReportReceiver {
                 rd::process_hd_info_report(self, data);
             }
             0x018942 => {
-                // Database report (HD counterpart of Quantum 0x288942) — a
-                // static cyclic table flooded ~25/s in standby. Ignore.
-                log::trace!("{}: RD database report len={}", self.common.key, data.len());
+                // Probably the RD's own target table, as the Quantum's
+                // 0x288942 is: up to 25 numbered slots, repeated in standby
+                // too. No capture shows one in use. Ignore.
+                log::trace!("{}: RD target status len={}", self.common.key, data.len());
             }
             // Quantum messages
             0x280001 => {
@@ -687,13 +688,8 @@ impl RaymarineReportReceiver {
             0x280003 => {
                 quantum::process_frame(self, data);
             }
-            MSG_QUANTUM_TABLE_SLOT => {
-                // Database report — not spoke data. Ignore.
-                log::trace!(
-                    "{}: Quantum database report len={}",
-                    self.common.key,
-                    data.len()
-                );
+            MSG_QUANTUM_TARGET_STATUS => {
+                quantum::process_target_status(self, data);
             }
             0x280005 => {
                 log::trace!("{}: Quantum radar mode report", self.common.key);
@@ -848,11 +844,11 @@ impl RaymarineReportReceiver {
 }
 
 /// The first message of a datagram, and what follows it. A Quantum 2 Doppler
-/// sends some of its spokes only behind a table slot; no other message was
+/// sends some of its spokes only behind a target slot; no other message was
 /// captured with one behind it.
 fn split_first_message(data: &[u8]) -> (&[u8], &[u8]) {
-    if data.starts_with(&MSG_QUANTUM_TABLE_SLOT.to_le_bytes())
-        && let Some(split) = data.split_at_checked(QUANTUM_TABLE_SLOT_LENGTH)
+    if data.starts_with(&MSG_QUANTUM_TARGET_STATUS.to_le_bytes())
+        && let Some(split) = data.split_at_checked(QUANTUM_TARGET_STATUS_LENGTH)
     {
         return split;
     }
@@ -865,14 +861,14 @@ mod tests {
         heartbeats_for_tick, should_reapply_transmit, split_first_message, transmit_should_defer,
     };
     use crate::brand::raymarine::protocol::{
-        MSG_QUANTUM_SPOKE, MSG_QUANTUM_TABLE_SLOT, QUANTUM_TABLE_SLOT_LENGTH,
+        MSG_QUANTUM_SPOKE, MSG_QUANTUM_TARGET_STATUS, QUANTUM_TARGET_STATUS_LENGTH,
     };
     use crate::radar::Power;
 
     #[test]
-    fn a_message_behind_a_table_slot_is_split_off() {
-        let mut slot = MSG_QUANTUM_TABLE_SLOT.to_le_bytes().to_vec();
-        slot.resize(QUANTUM_TABLE_SLOT_LENGTH, 0);
+    fn a_message_behind_a_target_slot_is_split_off() {
+        let mut slot = MSG_QUANTUM_TARGET_STATUS.to_le_bytes().to_vec();
+        slot.resize(QUANTUM_TARGET_STATUS_LENGTH, 0);
         let spoke = MSG_QUANTUM_SPOKE.to_le_bytes();
         let joined = [&slot[..], &spoke].concat();
 
