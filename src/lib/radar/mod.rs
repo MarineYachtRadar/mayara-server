@@ -2708,10 +2708,12 @@ impl CommonRadar {
         // a fresh one if we just flushed, or reuses the existing one).
         self.new_spoke_message();
         self.batch_range = Some(range);
+        // At least one per spoke, so that a batch also fills up while the
+        // antenna stands still.
         self.batch_sweep += if self.batch_sweep == 0 {
             1
         } else {
-            usize::from(angle.saturating_sub(self.prev_angle))
+            usize::from(angle.saturating_sub(self.prev_angle)).max(1)
         };
 
         if let Some(message) = &mut self.spoke_message {
@@ -4125,10 +4127,10 @@ mod tests {
     }
 
     /// The angles of each batch broadcast while a radar sends a spoke for
-    /// every `step`th angle, up to angle 256, in batches of 64.
-    fn batches_with_spokes_every(step: usize) -> Vec<Vec<u32>> {
+    /// each of `angles`, in batches of 64.
+    fn batches_with_spokes_at(angles: impl Iterator<Item = u16>) -> Vec<Vec<u32>> {
         let radars = SharedRadars::new();
-        let info = test_helpers::radar_info_with_spokes(&radars, "BATCH", None, step > 1);
+        let info = test_helpers::radar_info_with_spokes(&radars, "BATCH", None, true);
         let mut rx = info.message_tx.subscribe();
         let control_update_rx = info.controls.control_update_subscribe();
         let args = <Cli as clap::Parser>::parse_from(["mayara-server"]);
@@ -4143,7 +4145,7 @@ mod tests {
         );
         common.set_spoke_batch_threshold(64);
 
-        for angle in (0..256).step_by(step) {
+        for angle in angles {
             common.add_spoke(1000, angle, None, vec![5; 16]);
             common.send_spoke_message();
         }
@@ -4159,7 +4161,7 @@ mod tests {
     #[test]
     fn a_batch_covers_the_same_part_of_a_turn_however_sparse_the_spokes() {
         let last_angles = |step| -> Vec<u32> {
-            batches_with_spokes_every(step)
+            batches_with_spokes_at((0..256).step_by(step))
                 .iter()
                 .filter_map(|batch| batch.last().copied())
                 .collect()
@@ -4167,6 +4169,13 @@ mod tests {
 
         assert_eq!(last_angles(1), [63, 127, 191, 255]);
         assert_eq!(last_angles(8), [64, 136, 208]);
+    }
+
+    #[test]
+    fn a_batch_fills_up_while_the_antenna_stands_still() {
+        let batches = batches_with_spokes_at(std::iter::repeat_n(7, 130));
+
+        assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [64, 64]);
     }
 
     /// Only a radar that skips spokes offers a way to process them; setting
