@@ -162,8 +162,12 @@ jobs:
       env:
         MAYARA_REQUIRE_RECORDINGS: "1"
 
+  # Not on pull requests: GitHub often has no macOS runner to give, and the
+  # job then sits for a quarter of an hour before it is cancelled. main still
+  # gets built, and a release builds its own macOS binary.
   macos:
     name: Build macOS
+    if: github.event_name == 'push'
     runs-on: macos-latest
     steps:
     - uses: actions/checkout@v7
