@@ -45,6 +45,10 @@ pub(crate) struct Voyage {
     /// True bearings between which the radar sees, clockwise; all round when
     /// `None`.
     pub in_view_deg: Option<(f64, f64)>,
+    /// Count `delay_s` from when a vessel in view gets under way, rather than
+    /// from when it comes into view: for a radar that acquires by Doppler
+    /// alone, which cannot pick up a vessel lying still.
+    pub delay_from_under_way: bool,
     /// The bow's true bearing on a radar that stands still and sends no
     /// heading with its spokes.
     pub fixed_heading_deg: Option<f64>,
@@ -397,8 +401,13 @@ fn score(
             (covered as f64 / tracked_bins.len().max(1) as f64, higher),
         );
         if let Some(tracked) = first_tracked {
+            let under_way = |t: u64| {
+                group
+                    .iter()
+                    .any(|m| last_report(&vessels[m], t).is_some_and(|f| f.sog >= UNDER_WAY_MS))
+            };
             let entered = bins(own[0].time_ms)
-                .find(|t| in_view(*t))
+                .find(|t| in_view(*t) && (!voyage.delay_from_under_way || under_way(*t)))
                 .unwrap_or(tracked);
             let delay = tracked.saturating_sub(entered) as f64 / 1000.0;
             scores.insert(format!("{name}.delay_s"), (delay, lower));

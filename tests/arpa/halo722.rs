@@ -35,6 +35,7 @@ const VOYAGE: rig::Voyage = rig::Voyage {
     land_m: 2000.0,
     in_view_m: 7000.0,
     in_view_deg: None,
+    delay_from_under_way: false,
     fixed_heading_deg: None,
 };
 
