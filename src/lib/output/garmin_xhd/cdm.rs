@@ -19,7 +19,8 @@ use crate::brand::garmin::protocol::{CDM_HEARTBEAT_ADDRESS, MSG_CDM_HEARTBEAT};
 use crate::output::PlotterWatch;
 use crate::radar::RadarError;
 
-use super::{multicast_send, parse};
+use super::parse;
+use crate::output::multicast_send;
 
 /// Product id of the GMR xHD, which is what makes a plotter treat the
 /// announcement as coming from a radar it knows how to drive.
