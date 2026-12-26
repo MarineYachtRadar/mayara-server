@@ -147,6 +147,10 @@ impl Shared {
         *self.pending_range.lock().unwrap() =
             Some((range_m, Instant::now() + RANGE_CONFIRM_TIMEOUT));
     }
+
+    fn clear_pending_range(&self) {
+        *self.pending_range.lock().unwrap() = None;
+    }
 }
 
 /// TLV packet: 4-byte message id, 4-byte payload length, payload.

@@ -42,17 +42,21 @@ pub(super) async fn run(
     subsys: &mut SubsystemHandle,
 ) -> Result<(), RadarError> {
     let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<ControlValue>(REPLY_CHANNEL_DEPTH);
+    // The answer to the latest range request, which has a channel of its
+    // own: a reply does not say which request it answers, so this is how a
+    // refusal is known to be of the range the plotter is being told about.
+    let mut range_reply: Option<Replies> = None;
     let mut buffer = [0u8; RECEIVE_BUFFER];
 
     loop {
         tokio::select! {
             biased;
             _ = subsys.on_shutdown_requested() => return Ok(()),
-            Some(reply) = reply_rx.recv() => {
-                if let Some(error) = reply.error {
-                    log::warn!("Garmin xHD command: {:?} rejected: {error}", reply.id);
-                }
-            }
+            Some(reply) = reply_rx.recv() => log_rejection(&reply),
+            reply = next_reply(&mut range_reply) => match reply {
+                Some(reply) => range_answered(&shared, &reply),
+                None => range_reply = None,
+            },
             received = socket.recv_from(&mut buffer) => {
                 let length = match received {
                     Ok((length, _)) => length,
@@ -61,9 +65,36 @@ pub(super) async fn run(
                         continue;
                     }
                 };
-                handle(&buffer[..length], &shared, &reply_tx);
+                if let Some(replies) = handle(&buffer[..length], &shared, &reply_tx) {
+                    range_reply = Some(replies);
+                }
             }
         }
+    }
+}
+
+type Replies = tokio::sync::mpsc::Receiver<ControlValue>;
+
+/// The next reply on `replies`, or never while there is no such channel.
+async fn next_reply(replies: &mut Option<Replies>) -> Option<ControlValue> {
+    match replies {
+        Some(replies) => replies.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn log_rejection(reply: &ControlValue) {
+    if let Some(error) = &reply.error {
+        log::warn!("Garmin xHD command: {:?} rejected: {error}", reply.id);
+    }
+}
+
+/// The radar answered the latest range request. A range it refused is no
+/// longer reported to the plotter as the one in use.
+fn range_answered(shared: &Shared, reply: &ControlValue) {
+    log_rejection(reply);
+    if reply.error.is_some() {
+        shared.clear_pending_range();
     }
 }
 
@@ -76,14 +107,19 @@ pub(super) fn listen(local_addr: Ipv4Addr) -> std::io::Result<UdpSocket> {
     UdpSocket::from_std(socket.into())
 }
 
-/// Decode one command packet and act on it.
-fn handle(datagram: &[u8], shared: &Shared, reply_tx: &tokio::sync::mpsc::Sender<ControlValue>) {
+/// Decode one command packet and act on it. A range request returns the
+/// channel its answer comes on.
+fn handle(
+    datagram: &[u8],
+    shared: &Shared,
+    reply_tx: &tokio::sync::mpsc::Sender<ControlValue>,
+) -> Option<Replies> {
     let Some((message_id, payload)) = parse(datagram) else {
         log::debug!(
             "Garmin xHD command: ignoring {} bytes of something else",
             datagram.len()
         );
-        return;
+        return None;
     };
     // Only what a plotter would send counts as one listening: anything else
     // landing on the port must not keep the radar from standing down.
@@ -162,7 +198,7 @@ fn handle(datagram: &[u8], shared: &Shared, reply_tx: &tokio::sync::mpsc::Sender
 
         _ => {
             log::debug!("Garmin xHD command: ignoring 0x{message_id:04x}");
-            return;
+            return None;
         }
     };
 
@@ -170,20 +206,23 @@ fn handle(datagram: &[u8], shared: &Shared, reply_tx: &tokio::sync::mpsc::Sender
     // it held a value we do not understand — which is logged where it is seen.
     let Some(control) = control else {
         log::warn!("Garmin xHD command: 0x{message_id:04x} carries nothing we can act on");
-        return;
+        return None;
     };
 
     log::debug!("Garmin xHD command: 0x{message_id:04x} -> {control:?}");
-    if let Err(e) = shared
-        .controls
-        .process_client_request(control, reply_tx.clone())
-    {
+    let range = (message_id == MSG_RANGE_A).then_some(long).flatten();
+    let (reply_tx, replies) = match range {
+        Some(_) => {
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            (tx, Some(rx))
+        }
+        None => (reply_tx.clone(), None),
+    };
+    if let Err(e) = shared.controls.process_client_request(control, reply_tx) {
         log::warn!("Garmin xHD command: 0x{message_id:04x} cannot be forwarded: {e}");
-        return;
+        return None;
     }
-    if message_id == MSG_RANGE_A
-        && let Some(meters) = long
-    {
+    if let Some(meters) = range {
         shared.set_pending_range(nearest_xhd_range(meters));
     }
 
@@ -199,6 +238,7 @@ fn handle(datagram: &[u8], shared: &Shared, reply_tx: &tokio::sync::mpsc::Sender
         };
         shared.echo(packet_u8(MSG_SCANNER_STATE, state as u8));
     }
+    replies
 }
 
 /// A control set to a value, in whatever units mayara models it in.
@@ -376,6 +416,45 @@ mod tests {
 
         assert_eq!(shared.range_m(), super::super::DEFAULT_RANGE_M);
         assert!(echo_rx.try_recv().is_err(), "nothing to acknowledge");
+    }
+
+    /// The plotter is told the range it asked for until the radar reports
+    /// it. A radar that refuses the request must not leave that standing.
+    #[test]
+    fn a_range_the_radar_refuses_is_dropped_at_once() {
+        let (shared, _echo_rx) = Shared::new(controls());
+        shared.controls.set(&ControlId::Range, 3704., None).unwrap();
+        let _updates = shared.controls.control_update_subscribe();
+        let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(1);
+
+        let replies = handle(&packet_u32(MSG_RANGE_A, 11112), &shared, &reply_tx);
+        assert!(
+            replies.is_some(),
+            "a range request has an answer of its own"
+        );
+        assert_eq!(shared.range_m(), 11112);
+
+        let accepted = ControlValue::new(ControlId::Range, json!(11112));
+        range_answered(&shared, &accepted);
+        assert_eq!(shared.range_m(), 11112, "still waiting for the radar");
+
+        let refused = ControlValue {
+            error: Some("cannot reach the radar".to_string()),
+            ..accepted
+        };
+        range_answered(&shared, &refused);
+        assert_eq!(shared.range_m(), 3704);
+    }
+
+    /// Only a range request is answered on its own channel: the answer to
+    /// anything else must not be taken for a refused range.
+    #[test]
+    fn other_commands_share_the_reply_channel() {
+        let (shared, _echo_rx) = Shared::new(controls());
+        let _updates = shared.controls.control_update_subscribe();
+        let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(1);
+
+        assert!(handle(&packet_u8(MSG_TRANSMIT_MODE, 1), &shared, &reply_tx).is_none());
     }
 
     #[test]
