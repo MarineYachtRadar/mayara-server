@@ -271,6 +271,7 @@ impl KodenReportReceiver {
                 let seconds = data[2];
                 if seconds == WARMUP_COMPLETE {
                     log::info!("{}: Warmup complete, standby", self.common.key);
+                    self.common.set_value_enabled(&ControlId::WarmupTime, 0, 0);
                     let _ = self.common.info.controls.set(
                         &ControlId::Power,
                         Power::Standby as u32 as f64,
@@ -283,6 +284,8 @@ impl KodenReportReceiver {
                         seconds / 60,
                         seconds % 60
                     );
+                    self.common
+                        .set_value_enabled(&ControlId::WarmupTime, seconds, 1);
                     let _ = self.common.info.controls.set(
                         &ControlId::Power,
                         Power::Preparing as u32 as f64,
@@ -722,6 +725,29 @@ mod tests {
             super::super::settings::new(id, tx, &args)
         });
         KodenReportReceiver::new(&args, SharedRadars::new(), info)
+    }
+
+    #[test]
+    fn the_warm_up_time_left_is_reported_while_the_radar_warms_up() {
+        let mut receiver = receiver();
+        let controls = receiver.common.info.controls.clone();
+        let warmup = || controls.get(&ControlId::WarmupTime).unwrap();
+        let power = || controls.get(&ControlId::Power).unwrap().value;
+
+        receiver.process_control_response(&[CONTROL_PREFIX, RESP_WARMUP, 115, PACKET_END]);
+        assert_eq!(warmup().value, Some(115.));
+        assert_eq!(warmup().enabled, Some(true));
+        assert_eq!(power(), Some(Power::Preparing as u32 as f64));
+
+        receiver.process_control_response(&[
+            CONTROL_PREFIX,
+            RESP_WARMUP,
+            WARMUP_COMPLETE,
+            PACKET_END,
+        ]);
+        assert_eq!(warmup().value, Some(0.));
+        assert_eq!(warmup().enabled, Some(false));
+        assert_eq!(power(), Some(Power::Standby as u32 as f64));
     }
 
     /// An MDS-51R's ranges: 1/8 NM rounded down so it is not taken as 1/4,
