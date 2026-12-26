@@ -115,6 +115,21 @@ impl Encoder {
     }
 }
 
+impl Encoder {
+    /// The samples of a spoke as a frame for `range` carries them.
+    fn compressed(&self, spoke: &Spoke, range: WireRange) -> Option<Vec<u8>> {
+        let samples = rescale(
+            &spoke.data,
+            &self.intensity,
+            spoke.range,
+            range.meters()?,
+            SWEEP_LENGTH,
+            SCALE,
+        );
+        Some(compress(&samples))
+    }
+}
+
 impl SpokeEncoder for Encoder {
     fn configure(&mut self, info: &RadarInfo) {
         self.set_geometry(info.picture_spokes(), &info.get_legend());
@@ -126,24 +141,24 @@ impl SpokeEncoder for Encoder {
             // read together, once a frame.
             self.range = self.shared.range();
         }
-        let Some(range) = self.range else {
+        let Some(mut range) = self.range else {
             return;
         };
-        let Some(range_m) = range.meters() else {
+        let Some(mut data) = self.compressed(spoke, range) else {
             return;
         };
-
-        let samples = rescale(
-            &spoke.data,
-            &self.intensity,
-            spoke.range,
-            range_m,
-            SWEEP_LENGTH,
-            SCALE,
-        );
-        let data = compress(&samples);
         if HEADER_LENGTH + self.spokes.len() + SPOKE_HEADER_LENGTH + data.len() > MAX_FRAME_LENGTH {
             out.push_back(self.frame(range));
+            // This spoke opens a frame after all, so it goes by the range of
+            // now as well.
+            self.range = self.shared.range();
+            let now = self
+                .range
+                .and_then(|range| Some((range, self.compressed(spoke, range)?)));
+            let Some(now) = now else {
+                return;
+            };
+            (range, data) = now;
         }
 
         // The modulo also wraps an angle beyond a revolution before it is
@@ -364,6 +379,30 @@ mod tests {
         assert!(frames.len() > 1);
         for frame in &frames {
             assert!(frame.len() <= MAX_FRAME_LENGTH);
+            spokes_of(frame);
+        }
+    }
+
+    #[test]
+    fn a_new_range_is_taken_up_between_frames_full_of_echoes() {
+        let mut encoder = encoder(8192, THREE_QUARTER_NM);
+        let noise: Vec<u8> = (0..1024).map(|i| (i % 16) as u8).collect();
+        let spokes = |angles| {
+            std::iter::Iterator::map(angles, |angle| spoke(angle, THREE_QUARTER_NM, &noise))
+        };
+
+        let before = encode(&mut encoder, spokes(0..8));
+        assert!(before.iter().all(|frame| frame[12] == 3), "3/4 NM");
+
+        // Frames this full never reach the count that ends a frame.
+        encoder
+            .shared
+            .controls
+            .set(&ControlId::Range, 1852., None)
+            .unwrap();
+        let after = encode(&mut encoder, spokes(8..24));
+        assert_eq!(after.last().unwrap()[12], 4, "1 NM");
+        for frame in &after {
             spokes_of(frame);
         }
     }

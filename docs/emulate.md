@@ -469,6 +469,7 @@ TimeZero and the NavNet displays know: one range and no Target Analyzer.
   on the interface the display is reachable through. Furuno equipment numbers
   itself in that network and a display connects to the radar's address, so
   without such an address Mayara does not start the emulation, and says so.
+  With `--interface`, the address has to be on that interface.
 
 - TCP ports 10010 and 10100 and UDP port 10010 free on that address, and
   open in the host's firewall: unlike a plotter of the other brands, a Furuno

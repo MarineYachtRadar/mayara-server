@@ -42,6 +42,13 @@ const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 /// Replies to forwarded commands that may queue up before they are read.
 const REPLY_CHANNEL_DEPTH: usize = 16;
 
+/// How long a display gets to send its login. One sends it at once.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The longest line a display is read up to. Its lines are a few dozen
+/// bytes; a peer that sends more without ending the line is not a display.
+const MAX_LINE_LENGTH: usize = 1024;
+
 /// What a line is about.
 const RANGE: &str = "62";
 const GAIN: &str = "63";
@@ -121,10 +128,29 @@ fn login_reply() -> Vec<u8> {
     reply
 }
 
-async fn answer_login(mut stream: TcpStream) {
+/// Answer a login. A peer that does not send one in time is dropped, so it
+/// does not hold its connection for good.
+async fn answer_login<S: AsyncReadExt + AsyncWriteExt + Unpin>(mut stream: S) {
     let mut message = vec![0; LOGIN_MESSAGE.len()];
-    if stream.read_exact(&mut message).await.is_ok() && message == *LOGIN_MESSAGE {
+    let read = tokio::time::timeout(LOGIN_TIMEOUT, stream.read_exact(&mut message)).await;
+    if matches!(read, Ok(Ok(_))) && message == *LOGIN_MESSAGE {
         let _ = stream.write_all(&login_reply()).await;
+    }
+}
+
+/// Read on to the end of a line, into what `line` already holds of it. An
+/// error for a line that grows beyond [`MAX_LINE_LENGTH`].
+async fn read_line<R: AsyncBufReadExt + Unpin>(
+    read: &mut R,
+    line: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    let room = (MAX_LINE_LENGTH - line.len()) as u64;
+    match read.take(room).read_until(b'\n', line).await? {
+        0 => Err(std::io::ErrorKind::UnexpectedEof.into()),
+        _ if line.ends_with(b"\n") => Ok(()),
+        _ if line.len() >= MAX_LINE_LENGTH => Err(std::io::ErrorKind::InvalidData.into()),
+        // The peer closed in the middle of a line.
+        _ => Err(std::io::ErrorKind::UnexpectedEof.into()),
     }
 }
 
@@ -239,10 +265,10 @@ impl Connection {
                 }
             }
             tokio::select! {
-                Some(reply) = self.reply_rx.recv() => log_rejection(&reply),
+                Some(reply) = self.reply_rx.recv() => self.answered(&reply),
                 reply = next_reply(&mut self.range_reply) => match reply {
                     Some(reply) => {
-                        log_rejection(&reply);
+                        self.answered(&reply);
                         if reply.error.is_some() {
                             self.shared.pending_range.clear();
                         }
@@ -261,17 +287,24 @@ impl Connection {
                         return e;
                     }
                 }
-                received = read.read_until(b'\n', &mut line) => {
-                    match received {
-                        Ok(0) => return std::io::ErrorKind::UnexpectedEof.into(),
-                        Ok(_) => {
-                            out = self.handle(&String::from_utf8_lossy(&line));
-                            line.clear();
-                        }
-                        Err(e) => return e,
+                received = read_line(&mut read, &mut line) => {
+                    if let Err(e) = received {
+                        return e;
                     }
+                    out = self.handle(&String::from_utf8_lossy(&line));
+                    line.clear();
                 }
             }
+        }
+    }
+
+    /// Take the radar's answer to a command. The display was told the
+    /// setting it asked for when it asked; if the radar refused, it is told
+    /// the whole state again, which puts that right.
+    fn answered(&mut self, reply: &ControlValue) {
+        log_rejection(reply);
+        if reply.error.is_some() {
+            self.told = Reported::default();
         }
     }
 
@@ -534,6 +567,77 @@ mod tests {
         let control = updates.try_recv().unwrap().control_value;
         assert_eq!(control.id, ControlId::Power);
         assert_eq!(control.as_f64().unwrap(), Power::Transmit as u32 as f64);
+    }
+
+    #[test]
+    fn a_refused_command_has_the_display_told_the_state_again() {
+        let mut connection = connection();
+        let told = connection.changes();
+        assert!(connection.changes().is_empty());
+
+        let mut refused = ControlValue::new(ControlId::Gain, json!(50));
+        refused.error = Some("no automatic gain".to_string());
+        connection.answered(&refused);
+        assert_eq!(connection.changes(), told);
+    }
+
+    #[test]
+    fn an_accepted_command_changes_nothing_the_display_was_told() {
+        let mut connection = connection();
+        connection.changes();
+
+        connection.answered(&ControlValue::new(ControlId::Gain, json!(50)));
+        assert!(connection.changes().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_does_not_log_in_is_dropped() {
+        let (ours, mut theirs) = tokio::io::duplex(64);
+        let login = tokio::spawn(answer_login(ours));
+
+        tokio::time::sleep(LOGIN_TIMEOUT + Duration::from_secs(1)).await;
+        assert!(login.is_finished());
+        let mut answer = Vec::new();
+        theirs.read_to_end(&mut answer).await.unwrap();
+        assert!(answer.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_login_is_answered() {
+        let (ours, mut theirs) = tokio::io::duplex(64);
+        theirs.write_all(&LOGIN_MESSAGE).await.unwrap();
+        answer_login(ours).await;
+
+        let mut answer = Vec::new();
+        theirs.read_to_end(&mut answer).await.unwrap();
+        assert_eq!(answer, login_reply());
+    }
+
+    #[tokio::test]
+    async fn a_line_is_read_whole_however_it_arrives() {
+        let mut line = Vec::new();
+        let mut first: &[u8] = b"$S69,2";
+        // The peer has more to send: the line is not over.
+        let partial = read_line(&mut first, &mut line).await;
+        assert_eq!(
+            partial.unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+
+        let mut rest: &[u8] = b",0,0\r\n$S62";
+        read_line(&mut rest, &mut line).await.unwrap();
+        assert_eq!(line, b"$S69,2,0,0\r\n");
+    }
+
+    #[tokio::test]
+    async fn a_line_without_an_end_is_not_read_for_ever() {
+        let endless = vec![b'x'; 4 * MAX_LINE_LENGTH];
+        let mut read: &[u8] = &endless;
+        let mut line = Vec::new();
+
+        let ended = read_line(&mut read, &mut line).await;
+        assert_eq!(ended.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(line.len(), MAX_LINE_LENGTH);
     }
 
     #[test]

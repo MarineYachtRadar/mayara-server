@@ -113,10 +113,18 @@ impl Shared {
 }
 
 /// Local address to pose as the radar from: the one this host has on the
-/// Furuno network. A display connects to the radar's address, so one it has
-/// no route to will not do.
-fn local_addr() -> Option<Ipv4Addr> {
-    choose_addr(network::host_ipv4_addresses()?)
+/// Furuno network, on the interface given with `--interface` when there is
+/// one. A display connects to the radar's address, so one it has no route to
+/// will not do.
+fn local_addr(interface: Option<&str>) -> Option<Ipv4Addr> {
+    match interface {
+        Some(name) => choose_addr(
+            network::interface_networks(name)
+                .into_iter()
+                .map(|(own, _mask)| own),
+        ),
+        None => choose_addr(network::host_ipv4_addresses()?),
+    }
 }
 
 /// [`local_addr`], given the addresses of this host.
@@ -135,7 +143,7 @@ pub(super) fn spawn(
 ) -> Option<Running> {
     let key = info.key();
 
-    let Some(local_addr) = local_addr() else {
+    let Some(local_addr) = local_addr(info.interface.as_deref()) else {
         log::error!(
             "{key}: --emulate furuno: no address on the Furuno network; give the \
              interface the display is on one in 172.31.x.x, netmask 255.255.0.0"
@@ -230,6 +238,11 @@ mod tests {
             .chunks(2)
             .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn a_named_interface_limits_where_the_address_is_looked_for() {
+        assert_eq!(local_addr(Some("no such interface")), None);
     }
 
     #[test]
