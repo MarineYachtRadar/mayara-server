@@ -28,8 +28,10 @@ fn configure(a: &RadarInfo, b: &RadarInfo) {
         json!({ "value": 1f64.to_radians(), "endValue": 358f64.to_radians(),
                 "startDistance": start, "endDistance": end, "enabled": true })
     };
-    set(a, ControlId::GuardZone1, zone(1000.0, 1500.0));
-    set(b, ControlId::GuardZone1, zone(5000.0, 6000.0));
+    // The reporter's zones were 1000-1500 m and 5000-6000 m in a mayara that
+    // read every range 2.4% short, so this is the water they covered.
+    set(a, ControlId::GuardZone1, zone(1024.0, 1536.0));
+    set(b, ControlId::GuardZone1, zone(5120.0, 6144.0));
     for info in [a, b] {
         set(info, ControlId::ArpaDetectMaxSpeed, json!({ "value": 2 }));
     }
