@@ -13,7 +13,9 @@ use std::net::Ipv4Addr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use tokio_graceful_shutdown::{NestedSubsystem, SubsystemBuilder, SubsystemHandle};
+use tokio_graceful_shutdown::{
+    NestedSubsystem, SubsystemBuilder, SubsystemFinishedFuture, SubsystemHandle,
+};
 
 use crate::Brand;
 use crate::radar::{RadarError, RadarInfo, SharedRadars};
@@ -142,7 +144,8 @@ struct Running {
 struct State {
     selection: Selection,
     running: Option<Running>,
-    /// Emulations told to stop that may still hold their sockets.
+    /// Emulations told to stop that may still hold their sockets. They stay
+    /// here until they have ended, so every replacement finds them.
     retired: Vec<NestedSubsystem>,
 }
 
@@ -155,6 +158,14 @@ impl State {
         running.tasks.initiate_shutdown();
         self.retired.push(running.tasks);
         true
+    }
+
+    /// One future for each retired emulation that has not ended yet and so
+    /// may still hold its sockets: the ports are fixed, and not every system
+    /// lets a second socket bind one that is still open.
+    fn winding_down(&mut self) -> Vec<SubsystemFinishedFuture> {
+        self.retired.retain(|tasks| !tasks.is_finished());
+        self.retired.iter().map(NestedSubsystem::finished).collect()
     }
 
     fn launch(
@@ -170,16 +181,6 @@ impl State {
             // is next found rather than passed over as already shown.
             self.selection.shown = None;
         }
-    }
-}
-
-/// Wait until every emulation in `retired` has ended and so let go of its
-/// sockets: the ports are fixed, and not every system lets a second socket
-/// bind one that is still open.
-async fn closed(retired: Vec<NestedSubsystem>) {
-    for tasks in retired {
-        // How it ended does not matter, only that it has.
-        let _ = tasks.join().await;
     }
 }
 
@@ -213,11 +214,10 @@ pub(crate) fn start(info: &RadarInfo, radars: &SharedRadars, subsys: &SubsystemH
     match state.selection.offer(&key, info.emulate_radar.as_deref()) {
         Verdict::Pass => {}
         Verdict::Show => {
-            let retired = std::mem::take(&mut state.retired);
-            if retired.is_empty() {
+            if state.winding_down().is_empty() {
                 state.launch(brand, info, radars, subsys);
             } else {
-                restart(brand, info.clone(), radars.clone(), retired, subsys);
+                restart(brand, info.clone(), radars.clone(), subsys);
             }
         }
         Verdict::Ambiguous(found) => {
@@ -231,27 +231,32 @@ pub(crate) fn start(info: &RadarInfo, radars: &SharedRadars, subsys: &SubsystemH
     }
 }
 
-/// Show `info` once the emulations in `retired` have ended, unless it stopped
+/// Show `info` once the retired emulations have ended, unless it stopped
 /// being the radar to show while they did.
-fn restart(
-    brand: EmulateBrand,
-    info: RadarInfo,
-    radars: SharedRadars,
-    retired: Vec<NestedSubsystem>,
-    subsys: &SubsystemHandle,
-) {
+fn restart(brand: EmulateBrand, info: RadarInfo, radars: SharedRadars, subsys: &SubsystemHandle) {
     let key = info.key();
     subsys.start(SubsystemBuilder::new(
         format!("{key}/Emulate"),
         async move |s: &mut SubsystemHandle| {
-            closed(retired).await;
-            {
-                let mut state = STATE.lock().unwrap();
-                if let Some(state) = state.as_mut()
-                    && state.selection.shown.as_deref() == Some(key.as_str())
-                    && state.running.is_none()
-                {
-                    state.launch(brand, &info, &radars, s);
+            loop {
+                let winding_down = {
+                    let mut state = STATE.lock().unwrap();
+                    let Some(state) = state.as_mut() else {
+                        break;
+                    };
+                    let winding_down = state.winding_down();
+                    if winding_down.is_empty() {
+                        if state.selection.shown.as_deref() == Some(key.as_str())
+                            && state.running.is_none()
+                        {
+                            state.launch(brand, &info, &radars, s);
+                        }
+                        break;
+                    }
+                    winding_down
+                };
+                for ended in winding_down {
+                    ended.await;
                 }
             }
             // The emulation runs under this task, so it stays for as long.
@@ -327,8 +332,14 @@ mod tests {
 
             assert!(state.retire());
             assert!(!ended.load(Ordering::Relaxed));
-            closed(std::mem::take(&mut state.retired)).await;
+            // Asking does not lift the wait: a radar that goes and comes back
+            // meanwhile is a second replacement, and it has to wait as well.
+            assert_eq!(state.winding_down().len(), 1);
+            for old in state.winding_down() {
+                old.await;
+            }
             assert!(ended.load(Ordering::Relaxed));
+            assert!(state.winding_down().is_empty());
 
             subsys.request_shutdown();
         })
