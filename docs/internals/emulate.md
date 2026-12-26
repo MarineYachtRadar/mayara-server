@@ -335,3 +335,10 @@ spoke before). A frame takes eight spokes, fewer when they would not fit one
 packet. A spoke that came with a bearing carries the heading, the bearing
 less the spoke's angle, and a frame says its headings are valid when all its
 spokes have one.
+
+**Open.** With a Raymarine Quantum as the source, TimeZero repeats its
+transmit line (`$S69,2`) every 15 to 20 seconds while the radar transmits,
+although every report says it does. A Navico 4G does not trigger it and
+sending more spokes a turn does not stop it. The radar's state is not
+affected. The Quantum in question had a no-transmit sector set, the 4G none;
+whether that is the cause is not established.
