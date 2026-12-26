@@ -41,8 +41,8 @@ const fn voyage(
         vessels,
         association_m: 150.0,
         land_m: 1000.0,
-        // The short range ends at 2 NM.
-        in_view_m: 3700.0,
+        // Set to 2 NM, the short range's picture reaches 6,366 m.
+        in_view_m: 6300.0,
         // The radar does not transmit from 77° round to 248°.
         in_view_deg: Some((248.0, 77.0)),
         fixed_heading_deg: None,
