@@ -492,10 +492,13 @@ impl TrailBuffer {
     fn zoom_true_trails(&mut self, zoom_factor: f64) {
         let trail_size = self.trail_size as usize;
         let mut new_trails = Box::new(Array2::<u8>::zeros((trail_size, trail_size)));
+        // Signed: half the image lies before the centre.
+        let center = self.trail_size / 2;
+        let zoomed = |k: usize| ((k as i16 - center) as f64 * zoom_factor) as i16 + center;
 
         // zoom true trails
         for i in MARGIN_USIZE..trail_size - MARGIN_USIZE {
-            let index_i = ((i - trail_size / 2) as f64 * zoom_factor) as i16 + self.trail_size / 2;
+            let index_i = zoomed(i);
             if index_i >= self.trail_size - 1 {
                 // allow adding an additional pixel later
                 break;
@@ -504,8 +507,7 @@ impl TrailBuffer {
                 continue;
             }
             for j in MARGIN_USIZE..trail_size - MARGIN_USIZE {
-                let index_j: i16 =
-                    ((j - trail_size / 2) as f64 * zoom_factor) as i16 + self.trail_size / 2;
+                let index_j = zoomed(j);
                 if index_j >= self.trail_size - 1 {
                     break;
                 }
@@ -853,5 +855,21 @@ mod tests {
         // Every point off the image: the samples are skipped, not retried.
         buffer.true_trails_offset = PointInt { x: 10_000, y: 0 };
         buffer.update_true_trails(1000, 0, &mut vec![10; len]);
+    }
+
+    /// Pixels on both sides of the centre move away from it by the zoom
+    /// factor, and none is lost.
+    #[test]
+    fn zooming_true_trails_scales_around_the_centre() {
+        let mut buffer = trail_buffer();
+        let center = (buffer.trail_size / 2) as usize;
+        buffer.true_trails[[center + 5, center + 5]] = 7;
+        buffer.true_trails[[center - 5, center - 3]] = 9;
+
+        buffer.zoom_true_trails(2.0);
+
+        assert_eq!(buffer.true_trails[[center + 10, center + 10]], 7);
+        assert_eq!(buffer.true_trails[[center - 10, center - 6]], 9);
+        assert_eq!(buffer.true_trails[[center + 5, center + 5]], 0);
     }
 }
