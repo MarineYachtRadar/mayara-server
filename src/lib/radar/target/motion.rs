@@ -70,6 +70,7 @@ const TRANSITION_PROB: [[f64; 3]; 3] = [
 /// - Constant Velocity (CV): For straight-line motion
 /// - Constant Acceleration (CA): For speeding up/slowing down
 /// - Coordinated Turn (CT): For maneuvering targets
+#[derive(Clone)]
 pub struct ImmMotionModel {
     /// Kalman filter for constant velocity model
     cv_filter: KalmanFilter,
@@ -393,18 +394,7 @@ impl MotionModel for ImmMotionModel {
     }
 
     fn clone_box(&self) -> Box<dyn MotionModel> {
-        Box::new(ImmMotionModel {
-            cv_filter: KalmanFilter::new(),
-            ca_filter: KalmanFilter::new(),
-            ct_filter: KalmanFilter::new(),
-            model_probs: self.model_probs,
-            last_position: self.last_position,
-            sog: self.sog,
-            cog: self.cog,
-            last_time: self.last_time,
-            update_count: self.update_count,
-            initialized: self.initialized,
-        })
+        Box::new(self.clone())
     }
 }
 
@@ -431,6 +421,23 @@ mod tests {
 
     /// The isotropic 5 m noise these filter tests were written against.
     const TEST_COV: PositionCovariance = PositionCovariance::isotropic(25.0);
+
+    #[test]
+    fn a_copy_of_a_model_predicts_as_the_model_does() {
+        let mut model = ImmMotionModel::new();
+        model.init(GeoPosition::new(52.0, 4.0), 0, TEST_COV);
+        for i in 1..6u64 {
+            model.update(
+                GeoPosition::new(52.0 + i as f64 * 0.0002, 4.0),
+                i * 3_000,
+                TEST_COV,
+            );
+        }
+        let copy = model.clone_box();
+        let (ours, theirs) = (model.predict(30_000), copy.predict(30_000));
+        assert_eq!((ours.lat(), ours.lon()), (theirs.lat(), theirs.lon()));
+        assert!(ours.lat() > 52.0015, "the model has learnt the motion");
+    }
 
     /// One sweep's worth of jitter for a target 5 km away whose blob centre
     /// wanders 1.5 degrees in bearing: 131 m across the beam, no change in
