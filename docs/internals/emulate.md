@@ -178,3 +178,43 @@ Left out, and why:
 - **The quick-adjust panel.** `QUICK_ADJUST_PANEL` gates the on-screen
   sliders, but which control each of its three slots adjusts is not known, and
   a slot guessed wrong is a slider that moves the wrong setting.
+
+# Navico: a Broadband 3G
+
+`src/lib/output/navico/` poses as a 3G on the multicast groups scanner A of a
+real one uses. A 3G rather than a 4G or HALO because it has one range and no
+Doppler, so the plotter offers nothing the emulation would have to fake.
+
+| Module       | Direction | Endpoint          | Contents                       |
+| ------------ | --------- | ----------------- | ------------------------------ |
+| `beacon.rs`  | in, out   | `236.6.7.5:6878`  | answers `0xB101` with `0xB201` |
+| `report.rs`  | out       | `236.6.7.9:6679`  | state reports `0xC4xx`         |
+| `spokes.rs`  | out       | `236.6.7.8:6678`  | frames of 32 spokes            |
+| `command.rs` | in        | `236.6.7.10:6680` | commands and queries           |
+
+**Beacon.** Built field by field and identical to a real 3G's but for the
+serial number and address; a test compares the two. It lists four service
+groups, of which only the radar service is served.
+
+**Reports.** `0xC403`, `0xC404`, `0xC407`, `0xC408` and `0xC409` say what the
+radar is and are a real 3G's, byte for byte. `0xC401` and `0xC402` carry the
+source radar's power, range, gain, sea and rain. Everything goes out once a
+second, and the two state reports again right after any command or query, so
+the plotter sees its change confirmed. `PendingRange` covers the time the
+radar needs to take a new range.
+
+**Commands.** A plotter showing a radar sends `0xC1A0` pings and `0xC2xx`
+queries to the command group several times a second. That is what stamps
+`PlotterWatch`: the discovery query cannot be used, because mayara's own
+Navico locator sends it too. Transmit, range and the three `0xC106` gain
+commands are passed on; the rest is ignored.
+
+**Spokes.** The frame format fixes 32 spokes of 1024 four-bit samples, so
+`Encoder` resamples every spoke to 1024 samples and sends a frame when it has
+32. The angle is per spoke, in 1/4096 of a turn, and is taken from the
+picture's spoke count. The range fields are the inverse of what
+`brand::navico::report` decodes.
+
+A second mayara started with `--brand navico` finds the emulated radar as a
+"3G" and shows its picture and settings, which makes a quick check without a
+plotter.

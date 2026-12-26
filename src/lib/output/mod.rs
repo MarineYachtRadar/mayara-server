@@ -9,22 +9,25 @@
 //! knowing whether a plotter is listening, mapping samples and pacing spokes.
 //! Each brand's module below adds only its own wire format.
 
-use std::net::Ipv4Addr;
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use tokio::net::UdpSocket;
 use tokio_graceful_shutdown::{
     NestedSubsystem, SubsystemBuilder, SubsystemFinishedFuture, SubsystemHandle,
 };
 
-use crate::Brand;
+use crate::radar::settings::ControlValue;
 use crate::radar::{RadarError, RadarInfo, SharedRadars};
+use crate::{Brand, network};
 
 #[cfg(feature = "garmin")]
 mod garmin_xhd;
-#[cfg(feature = "garmin")]
+#[cfg(feature = "navico")]
+mod navico;
 mod samples;
-#[cfg(feature = "garmin")]
 mod stream;
 
 /// The chartplotter brands mayara can pose as a radar for.
@@ -32,6 +35,8 @@ mod stream;
 pub enum EmulateBrand {
     /// A Garmin GMR xHD on the Garmin Marine Network
     Garmin,
+    /// A Navico Broadband 3G, for Simrad, B&G and Lowrance plotters
+    Navico,
 }
 
 impl EmulateBrand {
@@ -40,6 +45,7 @@ impl EmulateBrand {
     fn brand(self) -> Brand {
         match self {
             Self::Garmin => Brand::Garmin,
+            Self::Navico => Brand::Navico,
         }
     }
 }
@@ -74,6 +80,109 @@ impl PlotterWatch {
             .unwrap()
             .is_some_and(|heard| now.saturating_duration_since(heard) < PLOTTER_TIMEOUT)
     }
+}
+
+/// How long the range the plotter asked for overrides the range the radar
+/// reports. Long enough for a radar to act on the command and report back,
+/// short enough that a command the radar ignored does not stick.
+const RANGE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The range the plotter last asked for, reported back to it until the radar
+/// confirms it.
+///
+/// Without this the reports would keep announcing the old range for as long
+/// as the radar needs to act on the command, and the plotter would snap its
+/// range ring back to where it was.
+#[derive(Default)]
+pub(crate) struct PendingRange {
+    wanted: Mutex<Option<(u32, Instant)>>,
+}
+
+impl PendingRange {
+    /// The plotter asked for `range_m`.
+    pub(crate) fn set(&self, range_m: u32) {
+        *self.wanted.lock().unwrap() = Some((range_m, Instant::now() + RANGE_CONFIRM_TIMEOUT));
+    }
+
+    /// The range to report, given what the radar reports now.
+    pub(crate) fn resolve(&self, radar_range: Option<u32>) -> Option<u32> {
+        let mut wanted = self.wanted.lock().unwrap();
+        if let Some((range_m, until)) = *wanted {
+            if radar_range == Some(range_m) || Instant::now() >= until {
+                *wanted = None;
+            } else {
+                return Some(range_m);
+            }
+        }
+        radar_range
+    }
+
+    /// The radar refused the range: report its own again.
+    pub(crate) fn clear(&self) {
+        *self.wanted.lock().unwrap() = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire(&self) {
+        if let Some((_, until)) = self.wanted.lock().unwrap().as_mut() {
+            *until = Instant::now();
+        }
+    }
+}
+
+/// The channel the answer to a plotter's range request comes on. Each request
+/// has one of its own: an answer does not say which request it is to, so
+/// this is how a refusal is known to be of the range being reported.
+pub(crate) type Replies = tokio::sync::mpsc::Receiver<ControlValue>;
+
+/// The next reply on `replies`, or never while there is no such channel.
+pub(crate) async fn next_reply(replies: &mut Option<Replies>) -> Option<ControlValue> {
+    match replies {
+        Some(replies) => replies.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Wait for the answer on `replies` from now on. The request before it may
+/// still be answered, and the radar's receiver takes a reply nobody is there
+/// for as mayara shutting down, so that channel is listened to until the
+/// radar is done with it. What it says only goes to `log`: it is not about
+/// the range the plotter is being told now.
+pub(crate) fn supersede(
+    range_reply: &mut Option<Replies>,
+    replies: Replies,
+    log: fn(&ControlValue),
+) {
+    if let Some(mut superseded) = range_reply.replace(replies) {
+        tokio::spawn(async move {
+            while let Some(reply) = superseded.recv().await {
+                log(&reply);
+            }
+        });
+    }
+}
+
+/// Create a socket the emulated radar sends one of its multicast streams from.
+///
+/// The socket binds the well-known port it also sends to: a plotter may
+/// identify the stream by its source port, and a Garmin one ignores traffic
+/// from an ephemeral port. The outgoing interface is pinned rather than left
+/// to the routing table, which would send the traffic out of the default
+/// route on a host whose plotter network is not the one it reaches the world
+/// by. The TTL keeps the traffic on this segment.
+///
+/// Multicast loopback is left on, so a display on the same host, such as an
+/// OpenCPN with radar_pi, sees the emulated radar just as one across the
+/// network does.
+pub(crate) fn multicast_send(dest: &SocketAddr, local_addr: Ipv4Addr) -> io::Result<UdpSocket> {
+    let SocketAddr::V4(dest) = dest else {
+        unreachable!("radar multicast addresses are IPv4");
+    };
+    let socket = network::create_connected_send(dest, &local_addr)?;
+    let options = socket2::SockRef::from(&socket);
+    options.set_multicast_if_v4(&local_addr)?;
+    options.set_multicast_ttl_v4(1)?;
+    Ok(socket)
 }
 
 /// What to do with a radar that was just found.
@@ -312,6 +421,14 @@ fn spawn(
             log::error!("--emulate garmin: this build has no Garmin support");
             None
         }
+        #[cfg(feature = "navico")]
+        EmulateBrand::Navico => navico::spawn(info, radars, subsys),
+        #[cfg(not(feature = "navico"))]
+        EmulateBrand::Navico => {
+            let _ = (info, radars, subsys);
+            log::error!("--emulate navico: this build has no Navico support");
+            None
+        }
     }
 }
 
@@ -442,6 +559,27 @@ mod tests {
             selection.offer("fur2", None),
             Verdict::Ambiguous(_)
         ));
+    }
+
+    #[test]
+    fn the_range_the_plotter_asked_for_holds_until_the_radar_confirms() {
+        let pending = PendingRange::default();
+        assert_eq!(pending.resolve(Some(3704)), Some(3704));
+
+        pending.set(11112);
+        assert_eq!(pending.resolve(Some(3704)), Some(11112), "not acted on yet");
+        assert_eq!(pending.resolve(Some(11112)), Some(11112));
+
+        // Once confirmed, the radar is back in charge of what is reported.
+        assert_eq!(pending.resolve(Some(3704)), Some(3704));
+    }
+
+    #[test]
+    fn a_range_the_radar_never_takes_stops_being_reported() {
+        let pending = PendingRange::default();
+        pending.set(11112);
+        pending.expire();
+        assert_eq!(pending.resolve(Some(3704)), Some(3704));
     }
 
     #[test]

@@ -11,9 +11,10 @@ and the transmit button on the plotter change the setting on the real radar,
 and a change made from Mayara's own GUI or another display shows up on the
 plotter.
 
-| Plotter brand | Setting            | Mayara poses as | Tried on         |
-| ------------- | ------------------ | --------------- | ---------------- |
-| Garmin        | `--emulate garmin` | GMR 18 xHD      | GPSMAP 723xsv    |
+| Plotter brand         | Setting            | Mayara poses as | Tried on             |
+| --------------------- | ------------------ | --------------- | -------------------- |
+| Garmin                | `--emulate garmin` | GMR 18 xHD      | GPSMAP 723xsv        |
+| Simrad, B&G, Lowrance | `--emulate navico` | Broadband 3G    | B&G Vulcan 12        |
 
 ## Which radar is shown
 
@@ -199,3 +200,94 @@ refused it.
 
 For the protocol details and how the translation works, see
 [Emulating a Radar](internals/emulate.md).
+
+# Simrad, B&G and Lowrance (Navico)
+
+`--emulate navico` makes Mayara pose as a Broadband 3G, the plainest Navico
+radar a current plotter knows: one range and no Doppler.
+
+## What you need
+
+- Mayara and the plotter on the same network segment. A Navico radar and its
+  plotter talk by multicast only, so the addresses need not be in the same
+  range.
+- Mayara has to know which network port the plotter is on. It uses the one the
+  radar is on. When the plotter is on another port, or the radar is the
+  built-in emulator, name it: `--interface eth1`.
+
+The log says which radar is shown and from where:
+
+```text
+fur1234: shown to Navico chartplotters as a Broadband 3G on 169.254.1.2
+```
+
+A plotter that had another radar before keeps asking for that one and says
+"No Radar". Choose the new one on the plotter: on the radar page, open the
+menu, then **Sources**, and pick the radar named `3G-001`.
+
+Do not use `--emulate navico` on a network that also has a real Navico radar:
+the emulated one uses the multicast addresses a real 3G or 4G does.
+
+## What the plotter shows
+
+| Control      | Effect on the source radar                                    |
+| ------------ | ------------------------------------------------------------- |
+| Transmit     | Standby / Transmit                                            |
+| Range        | Range, snapped by the radar to the nearest range it supports  |
+| Gain         | Gain, manual or automatic                                     |
+| Sea clutter  | Sea clutter, manual or automatic (harbor and offshore alike)  |
+| Rain clutter | Rain clutter level                                            |
+
+The plotter's other 3G settings — interference rejection, target boost,
+target expansion, bearing alignment — are accepted and do nothing. Use
+Mayara's GUI or the Signal K API for those.
+
+A Navico spoke is always 1024 samples, so the radar's spokes are stretched or
+shortened to that. They keep their own angles: the plotter fills the picture
+whether the radar sends 250 spokes a turn or 8192. Samples have 16 levels, and
+moving targets from a Doppler radar are drawn as strong echoes.
+
+## What works with which radar
+
+What each radar gives a Navico plotter. The table follows from what Mayara
+can do with each radar; on a plotter only the built-in emulator has been
+tried.
+
+Every radar: **Transmit** and **Standby** work, the plotter chooses ranges
+from 1/32 NM to 24 NM, and moving-target colours are not shown.
+
+| Radar | Range | Gain | Sea clutter | Rain clutter | Picture |
+| ----- | ----- | ---- | ----------- | ------------ | ------- |
+| Furuno DRS-NXT | 1/16 NM to 24 NM | manual, auto | manual, auto | level | full; moving targets as strong echoes, rain as moderate ones |
+| Furuno DRS, DRS X-Class, DRS4DL | 1/16 NM to 24 NM | manual, auto | manual, auto | level | full |
+| Furuno DRS4W | 1/8 NM to 24 NM | manual, auto | manual, auto | level | full |
+| Furuno FAR-15x3, FAR-3000 | 1/8 NM to 24 NM | manual only | manual, auto | level | full |
+| Furuno FAR-21x7, FAR-14x7, FAR-14x6 | 1/8 NM to 24 NM | manual only | manual only | level | full |
+| Raymarine Quantum, Cyclone | the radar's ranges to 24 NM | manual, auto | manual, auto | level; 0 switches it off | coarse: 250 spokes a turn; moving targets as strong echoes |
+| Raymarine RD, HD, Magnum, open array | 1/8 NM to 24 NM | manual, auto | manual, auto | level; 0 switches it off | full |
+| Garmin HD | 1/8 NM to 24 NM | manual, auto | manual, auto | level | every echo equally strong: the radar sends one bit a sample |
+| Garmin xHD, Fantom | the radar's ranges to 24 NM | manual, auto | manual, auto | level | full; moving targets as strong echoes |
+| Koden | 1/8 NM to 24 NM | manual, auto | manual, auto | level | full |
+| ONWA KRA-1009 | 1/8 NM to 24 NM | manual only | manual only | level | full |
+| Built-in emulator | to 24 NM | manual, auto | manual, auto | level | full |
+| Navico | not emulated: the plotter shows a Navico radar as it is | | | | |
+
+Limits that apply to several radars:
+
+- **Range.** A range above 24 NM cannot be chosen on the plotter. A range
+  shorter or longer than the radar has gives the radar's nearest.
+- **Two ranges.** A radar with two ranges (Furuno DRS-NXT, some Garmin)
+  shows one of them, the one named with `--emulate-radar`.
+- **Sea clutter modes.** The plotter's harbor and offshore both mean
+  automatic. The automatic modes of a Furuno or Koden stay as they are set
+  on the radar.
+- **Automatic gain or sea clutter on a radar without it.** The plotter still
+  offers it. An ONWA refuses it; on a Furuno FAR what the radar does with it
+  is not known.
+- **Rain clutter.** Automatic rain clutter (Furuno DRS and FAR-15x3, the
+  emulator) cannot be chosen, and any rain clutter change from the plotter
+  switches it to manual.
+- **ONWA warm-up.** The radar refuses Transmit for its first 100 seconds.
+- **Raymarine HD.** Mayara does not read the gain, sea and rain settings of an
+  RD-type HD radar back, so the plotter does not show the radar's real values.
+- **Koden.** Levels run to 99, so 100% is shown as 99%.

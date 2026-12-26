@@ -18,7 +18,7 @@ use super::{LocatorId, RadarLocator};
 pub(crate) mod capabilities;
 mod command;
 mod info;
-mod protocol;
+pub(crate) mod protocol;
 mod report;
 mod settings;
 
