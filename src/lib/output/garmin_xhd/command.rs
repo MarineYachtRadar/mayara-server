@@ -66,7 +66,7 @@ pub(super) async fn run(
                     }
                 };
                 if let Some(replies) = handle(&buffer[..length], &shared, &reply_tx) {
-                    range_reply = Some(replies);
+                    supersede(&mut range_reply, replies);
                 }
             }
         }
@@ -80,6 +80,21 @@ async fn next_reply(replies: &mut Option<Replies>) -> Option<ControlValue> {
     match replies {
         Some(replies) => replies.recv().await,
         None => std::future::pending().await,
+    }
+}
+
+/// Wait for the answer on `replies` from now on. The request before it may
+/// still be answered, and the radar's receiver takes a reply nobody is there
+/// for as mayara shutting down, so that channel is listened to until the
+/// radar is done with it. What it says is only logged: it is not about the
+/// range the plotter is being told now.
+fn supersede(range_reply: &mut Option<Replies>, replies: Replies) {
+    if let Some(mut superseded) = range_reply.replace(replies) {
+        tokio::spawn(async move {
+            while let Some(reply) = superseded.recv().await {
+                log_rejection(&reply);
+            }
+        });
     }
 }
 
@@ -444,6 +459,25 @@ mod tests {
         };
         range_answered(&shared, &refused);
         assert_eq!(shared.range_m(), 3704);
+    }
+
+    /// The radar may still answer a range request the plotter has replaced,
+    /// and must find someone listening.
+    #[tokio::test]
+    async fn a_superseded_range_request_can_still_be_answered() {
+        let (first_tx, first_rx) = tokio::sync::mpsc::channel(1);
+        let (_second_tx, second_rx) = tokio::sync::mpsc::channel(1);
+        let mut range_reply = Some(first_rx);
+
+        supersede(&mut range_reply, second_rx);
+
+        let refused = ControlValue {
+            error: Some("cannot reach the radar".to_string()),
+            ..ControlValue::new(ControlId::Range, json!(11112))
+        };
+        assert!(first_tx.send(refused.clone()).await.is_ok());
+        // Twice, so the first was taken off the one-deep channel.
+        assert!(first_tx.send(refused).await.is_ok());
     }
 
     /// Only a range request is answered on its own channel: the answer to
