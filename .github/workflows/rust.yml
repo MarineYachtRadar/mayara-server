@@ -151,12 +151,12 @@ jobs:
         git init -q ../radar-recordings
         cd ../radar-recordings
         git remote add origin https://github.com/keesverruijt/radar-recordings.git
-        git sparse-checkout set --no-cone 'navico/halo/halo20plus-722*' 'furuno/moin/drs4dnxt-anchor-approaching*' 'furuno/moin/drs4dnxt-anchor-guard-zone*' 'raymarine/Quantum2/E704980862751-mayara-lab/q24d-doppler-passage*'
+        git sparse-checkout set --no-cone 'navico/halo/halo20plus-722*' 'furuno/moin/drs4dnxt-anchor-approaching*' 'furuno/moin/drs4dnxt-anchor-guard-zone*' 'raymarine/Quantum2/E704980862751-mayara-lab/q24d-doppler-passage*' 'navico/lauwersoog/halo3006-lauwersoog-ais-20261225T131707Z*' 'navico/lauwersoog/halo3006-lauwersoog-ais-20261225T143707Z*'
         git fetch -q --depth 1 --filter=blob:none origin "$RECORDINGS_REF"
         git checkout -q FETCH_HEAD
       env:
         GIT_LFS_SKIP_SMUDGE: "1"
-        RECORDINGS_REF: c6897fd44baf81d0e96ac94c2bdd7280ff14126e
+        RECORDINGS_REF: 6dd24cf0b8b14314c52344ffb929808d68b2efaa
     - name: Run tests
       run: cargo nextest run --features pcap-replay
       env:
