@@ -27,8 +27,14 @@ Radars that were shown on a real plotter this way, and what was checked:
 | Furuno DRS2D-NXT  | not tried            | picture, distance of fixed echoes           | not tried                                   | its own display                             |
 | Navico 4G         | picture, controls, distance of fixed echoes | its own plotter                             | not tried                                   | picture, controls, distance of fixed echoes |
 | Raymarine Quantum Q24D | picture, distance of a fixed echo | not tried | its own plotter | picture, distance of fixed echoes |
+| ONWA KRA1009 | not tried | picture, controls | picture, controls | not tried |
+| Koden MDS-51R | not tried | picture, controls | picture, controls | not tried |
 
 Any other combination is expected to work and has not been tried.
+
+A radar that warms up is not shown as warming up: a B&G plotter says
+"Detecting scanner" and a Raymarine plotter "Standby" until the radar is
+ready. Transmit pressed before that does nothing.
 
 ## Which radar is shown
 
