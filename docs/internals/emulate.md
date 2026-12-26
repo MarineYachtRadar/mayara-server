@@ -212,9 +212,11 @@ commands are passed on; the rest is ignored.
 **Spokes.** The frame format fixes 32 spokes of 1024 four-bit samples, so
 `Encoder` resamples every spoke to 1024 samples and sends a frame when it has
 32. The angle is per spoke, in 1/4096 of a turn, and is taken from the
-picture's spoke count. The range fields are the inverse of what
-`brand::navico::report` decodes.
+picture's spoke count. The range fields say how far the 1024 samples reach,
+at 500 to the metre, which is the scale a plotter draws by: found with fixed
+echoes on a B&G Vulcan, and the same for a real 4G.
 
 A second mayara started with `--brand navico` finds the emulated radar as a
 "3G" and shows its picture and settings, which makes a quick check without a
-plotter.
+plotter. Do not check distances that way while `brand::navico::report` reads
+the range fields at 512 to the metre: it puts every echo 2.4% short.

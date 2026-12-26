@@ -141,8 +141,15 @@ fn state_setup(shared: &Shared) -> Vec<u8> {
 }
 
 /// The two reports that change when the plotter changes something.
-fn state_reports(shared: &Shared) -> [Vec<u8>; 2] {
-    [state_mode(shared), state_setup(shared)]
+///
+/// The setup report waits for the source radar's range: until then its
+/// range would be the one of the radar the report was captured from.
+fn state_reports(shared: &Shared) -> Vec<Vec<u8>> {
+    let mut reports = vec![state_mode(shared)];
+    if shared.range_m().is_some() {
+        reports.push(state_setup(shared));
+    }
+    reports
 }
 
 /// The reports that only say what the radar is.
@@ -247,6 +254,17 @@ mod tests {
         assert_eq!(report[SETUP_SEA_AUTO], 1);
         assert_eq!(report[SETUP_SEA], 51);
         assert_eq!(report[SETUP_RAIN], 255);
+    }
+
+    #[test]
+    fn no_setup_is_reported_until_the_radar_has_a_range() {
+        let shared = Shared::new(controls());
+        assert_eq!(state_reports(&shared).len(), 1, "the mode only");
+
+        shared.controls.set(&ControlId::Range, 1852., None).unwrap();
+        let reports = state_reports(&shared);
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[1][SETUP_RANGE..][..4], 18520u32.to_le_bytes());
     }
 
     #[test]

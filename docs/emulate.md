@@ -221,9 +221,11 @@ radar a current plotter knows: one range and no Doppler.
 - Mayara and the plotter on the same network segment. A Navico radar and its
   plotter talk by multicast only, so the addresses need not be in the same
   range.
-- Mayara has to know which network port the plotter is on. It uses the one the
-  radar is on. When the plotter is on another port, or the radar is the
-  built-in emulator, name it: `--interface eth1`.
+- The radar and the plotter on the same network port of the computer Mayara
+  runs on. Mayara announces the emulated radar on the port the radar is on.
+  With the built-in emulator there is no such port, so name the plotter's:
+  `--interface eth1`. `--interface` also limits where Mayara looks for
+  radars, so it cannot point at a plotter on another port than the radar's.
 
 The log says which radar is shown and from where:
 

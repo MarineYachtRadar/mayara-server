@@ -88,30 +88,59 @@ impl PlotterWatch {
 const RANGE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The range the plotter last asked for, reported back to it until the radar
-/// confirms it.
+/// acts on it.
 ///
 /// Without this the reports would keep announcing the old range for as long
 /// as the radar needs to act on the command, and the plotter would snap its
 /// range ring back to where it was.
 #[derive(Default)]
 pub(crate) struct PendingRange {
-    wanted: Mutex<Option<(u32, Instant)>>,
+    state: Mutex<PendingState>,
+}
+
+#[derive(Default)]
+struct PendingState {
+    /// What the plotter asked for, and until when that is reported.
+    wanted: Option<Wanted>,
+    /// What the radar last reported.
+    radar_range: Option<u32>,
+}
+
+struct Wanted {
+    range_m: u32,
+    /// What the radar reported when the plotter asked.
+    radar_range: Option<u32>,
+    until: Instant,
 }
 
 impl PendingRange {
     /// The plotter asked for `range_m`.
     pub(crate) fn set(&self, range_m: u32) {
-        *self.wanted.lock().unwrap() = Some((range_m, Instant::now() + RANGE_CONFIRM_TIMEOUT));
+        let mut state = self.state.lock().unwrap();
+        state.wanted = Some(Wanted {
+            range_m,
+            radar_range: state.radar_range,
+            until: Instant::now() + RANGE_CONFIRM_TIMEOUT,
+        });
     }
 
     /// The range to report, given what the radar reports now.
+    ///
+    /// A radar takes the range it has that is nearest to the one asked for,
+    /// so any change of its range since the plotter asked is its answer, not
+    /// only a change to the range asked for.
     pub(crate) fn resolve(&self, radar_range: Option<u32>) -> Option<u32> {
-        let mut wanted = self.wanted.lock().unwrap();
-        if let Some((range_m, until)) = *wanted {
-            if radar_range == Some(range_m) || Instant::now() >= until {
-                *wanted = None;
+        let mut state = self.state.lock().unwrap();
+        state.radar_range = radar_range;
+        if let Some(wanted) = &state.wanted {
+            // Without a range from before the request there is no change
+            // to see, only the range asked for itself.
+            let changed = wanted.radar_range.is_some() && radar_range != wanted.radar_range;
+            let acted = radar_range == Some(wanted.range_m) || changed;
+            if acted || Instant::now() >= wanted.until {
+                state.wanted = None;
             } else {
-                return Some(range_m);
+                return Some(wanted.range_m);
             }
         }
         radar_range
@@ -119,13 +148,13 @@ impl PendingRange {
 
     /// The radar refused the range: report its own again.
     pub(crate) fn clear(&self) {
-        *self.wanted.lock().unwrap() = None;
+        self.state.lock().unwrap().wanted = None;
     }
 
     #[cfg(test)]
     pub(crate) fn expire(&self) {
-        if let Some((_, until)) = self.wanted.lock().unwrap().as_mut() {
-            *until = Instant::now();
+        if let Some(wanted) = self.state.lock().unwrap().wanted.as_mut() {
+            wanted.until = Instant::now();
         }
     }
 }
@@ -574,9 +603,23 @@ mod tests {
         assert_eq!(pending.resolve(Some(3704)), Some(3704));
     }
 
+    /// A radar set to metric ranges answers a request for 6 NM with 12 km.
+    /// Holding out for the range asked for kept the plotter on 11112 m for
+    /// five seconds while the spokes already covered 12 km.
+    #[test]
+    fn the_radars_nearest_range_is_its_answer() {
+        let pending = PendingRange::default();
+        assert_eq!(pending.resolve(Some(4000)), Some(4000));
+
+        pending.set(11112);
+        assert_eq!(pending.resolve(Some(4000)), Some(11112), "not acted on yet");
+        assert_eq!(pending.resolve(Some(12000)), Some(12000));
+    }
+
     #[test]
     fn a_range_the_radar_never_takes_stops_being_reported() {
         let pending = PendingRange::default();
+        pending.resolve(Some(3704));
         pending.set(11112);
         pending.expire();
         assert_eq!(pending.resolve(Some(3704)), Some(3704));
