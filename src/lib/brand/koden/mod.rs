@@ -343,7 +343,7 @@ impl KodenLocator {
 
         if let Some(info) = radars.add(radar_info) {
             let report_name = info.key();
-            info.start_outputs(subsys);
+            info.start_outputs(radars, subsys);
 
             let report_receiver =
                 report::KodenReportReceiver::new(&self.args, radars.clone(), info);

@@ -50,7 +50,7 @@ use crate::radar::target::{
 };
 use crate::radar::trail::TrailBuffer;
 use crate::stream::SignalKDelta;
-use crate::{Brand, Cli, TargetMode};
+use crate::{Brand, Cli, EmulateBrand, TargetMode};
 use range::Ranges;
 
 /// 1 nautical mile in metres, integer.
@@ -420,6 +420,8 @@ pub struct RadarInfo {
     targets: TargetMode,
     replay: bool,
     output: bool,
+    pub(crate) emulate: Option<EmulateBrand>,
+    pub(crate) emulate_radar: Option<String>,
 
     pub brand: Brand,
     pub serial_no: Option<String>, // Serial # for this radar
@@ -668,6 +670,8 @@ impl RadarInfo {
             targets,
             replay,
             output,
+            emulate: args.emulate,
+            emulate_radar: args.emulate_radar.clone(),
             key,
             brand,
             serial_no: serial_no.map(String::from),
@@ -780,6 +784,7 @@ impl RadarInfo {
         for task in self.tasks.0.lock().unwrap().drain(..) {
             task.initiate_shutdown();
         }
+        crate::output::forget(&self.key);
     }
 
     fn mark_watched_at(&self, now: u64) {
@@ -1050,9 +1055,10 @@ impl RadarInfo {
     }
 
     /// Start whatever re-publishes this radar's spokes outside the Signal K
-    /// API; today that is `--output` on stdout. Every brand calls this once
-    /// the radar is registered, so an output need not know the brand.
-    pub fn start_outputs(&self, subsys: &SubsystemHandle) {
+    /// API: `--output` on stdout and `--emulate` towards a chartplotter. Every
+    /// brand calls this once the radar is registered, so an output need not
+    /// know the brand.
+    pub(crate) fn start_outputs(&self, radars: &SharedRadars, subsys: &SubsystemHandle) {
         if self.output {
             let info_clone2 = self.clone();
 
@@ -1061,6 +1067,8 @@ impl RadarInfo {
                 async move |s: &mut SubsystemHandle| info_clone2.forward_output(s).await,
             )));
         }
+
+        crate::output::start(self, radars, subsys);
     }
 
     async fn forward_output(self, subsys: &mut SubsystemHandle) -> Result<(), RadarError> {
@@ -1483,6 +1491,26 @@ impl SharedRadars {
     pub fn have_discovered(&self) -> bool {
         let radars = self.radars.read().unwrap();
         !radars.info.is_empty()
+    }
+
+    /// The brands a radar has been found of.
+    pub(crate) fn brands(&self) -> HashSet<Brand> {
+        let radars = self.radars.read().unwrap();
+        radars.info.values().map(|info| info.brand).collect()
+    }
+
+    /// Whether the locator goes on listening for radars.
+    ///
+    /// It stops at the first radar found unless told to find them all. A radar
+    /// named with `--emulate-radar` is one the user is waiting for, so finding
+    /// a different one first does not end the search.
+    pub(crate) fn keep_looking(&self, args: &Cli) -> bool {
+        args.multiple_radar
+            || !self.have_discovered()
+            || args
+                .emulate_radar
+                .as_deref()
+                .is_some_and(|key| self.get_by_key(key).is_none())
     }
 
     /// Recompute the `UserName` control for every radar that has reported a name
@@ -1939,7 +1967,7 @@ const OPAQUE: u8 = 255;
 /// - `0` — no Doppler (HD, plain xHD)
 /// - `1` — single flat Doppler color per direction (Navico HALO)
 /// - `4` — 4-level brightness gradient per direction (Garmin Fantom)
-fn default_legend(
+pub(crate) fn default_legend(
     targets: &TargetMode,
     doppler_levels: u8,
     has_rain_class: bool,
@@ -3419,6 +3447,34 @@ mod tests {
         assert_eq!(forgotten, vec![lost.key()]);
         assert!(radars.get_by_key(&kept.key()).is_some());
         assert!(radars.get_by_key(&lost.key()).is_none());
+    }
+
+    #[test]
+    fn the_search_goes_on_until_the_radar_to_emulate_is_found() {
+        use clap::Parser;
+        let radars = SharedRadars::new();
+        let first = radars
+            .add(test_helpers::radar_info(&radars, "0001", None))
+            .unwrap();
+        let wanted = test_helpers::radar_info(&radars, "0002", None);
+
+        let plain = Cli::parse_from(["mayara-server"]);
+        assert!(!radars.keep_looking(&plain), "one radar is enough");
+
+        let named = |key: &str| {
+            Cli::parse_from([
+                "mayara-server",
+                "--emulate",
+                "garmin",
+                "--emulate-radar",
+                key,
+            ])
+        };
+        assert!(!radars.keep_looking(&named(&first.key())));
+        assert!(radars.keep_looking(&named(&wanted.key())));
+
+        radars.add(wanted.clone()).unwrap();
+        assert!(!radars.keep_looking(&named(&wanted.key())));
     }
 
     const NOW: u64 = 10 * 60 * 60 * 1000;

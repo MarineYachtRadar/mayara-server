@@ -1,0 +1,297 @@
+//! Conversion of mayara spokes into Garmin xHD `0x0998` sweep packets.
+//!
+//! A spoke goes out as the radar sent it: at its own angle, with its own
+//! number of samples. An xHD turns 1440 spokes of 695 samples, but the wire
+//! format carries the angle in 1/8 degree and the sample count in each spoke,
+//! and a GPSMAP draws whatever it is given — from a Quantum's 250 spokes a
+//! turn to a Furuno's 8192 — filling in between spokes itself. Two things
+//! are converted:
+//!
+//! * **Sample values.** mayara spokes carry legend indices, whose meaning
+//!   depends on the radar's legend, while an xHD carries 8-bit echo strength.
+//! * **Spoke length**, when it is more than the plotter draws.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use crate::brand::garmin::protocol::{
+    ANGLE_UNITS_PER_SPOKE, MSG_SPOKE, SPOKE_HEADER_SIZE, SPOKES_PER_REVOLUTION,
+};
+use crate::output::samples::{echo_strengths, intensity_table};
+use crate::output::stream::SpokeEncoder;
+use crate::protos::RadarMessage::radar_message::Spoke;
+use crate::radar::{Legend, RadarInfo};
+
+use super::Shared;
+
+/// The ranges an xHD offers, in meters: 1/8 NM to 48 NM. The plotter picks
+/// what it shows from this list, so the emulated radar has to speak it too.
+pub(super) const XHD_RANGES_M: &[u32] = &[
+    232, 463, 926, 1389, 1852, 2778, 3704, 5556, 7408, 11112, 14816, 22224, 29632, 44448, 66672,
+    88896,
+];
+
+/// Most samples a spoke may carry. A GPSMAP 723xsv draws spokes of 1024
+/// samples and nothing at all of spokes of 1436 or more.
+const MAX_SAMPLES: usize = 1024;
+
+/// Angle units in a full turn: 1/8 degree.
+const ANGLE_UNITS_PER_REVOLUTION: u64 = SPOKES_PER_REVOLUTION as u64 * ANGLE_UNITS_PER_SPOKE as u64;
+
+/// `scan_length` header field, constant in every real xHD capture.
+const SCAN_LENGTH: u16 = 0x02d3;
+
+/// `fill_1` header field. Documented as padding, but a plotter fed zeroes here
+/// locks up, so send what a real radar sends.
+const FILL_1: u16 = 1;
+
+/// `fills_4` header field, same story as [`FILL_1`].
+const FILLS_4: u16 = 0x0108;
+
+/// Return the xHD range-table entry closest to `meters`.
+pub(super) fn nearest_xhd_range(meters: u32) -> u32 {
+    XHD_RANGES_M
+        .iter()
+        .copied()
+        .min_by_key(|&r| r.abs_diff(meters))
+        .expect("xHD range table is not empty")
+}
+
+/// Turns mayara spokes into xHD spoke packets.
+pub(super) struct XhdEncoder {
+    shared: Arc<Shared>,
+    spokes_per_revolution: u64,
+    intensity: [u8; 256],
+}
+
+impl XhdEncoder {
+    pub(super) fn new(shared: Arc<Shared>, spokes_per_revolution: u16, legend: &Legend) -> Self {
+        let mut encoder = Self {
+            shared,
+            spokes_per_revolution: 1,
+            intensity: [0; 256],
+        };
+        encoder.set_geometry(spokes_per_revolution, legend);
+        encoder
+    }
+
+    fn set_geometry(&mut self, spokes_per_revolution: u16, legend: &Legend) {
+        self.spokes_per_revolution = spokes_per_revolution.max(1) as u64;
+        self.intensity = intensity_table(legend);
+    }
+}
+
+impl SpokeEncoder for XhdEncoder {
+    fn configure(&mut self, info: &RadarInfo) {
+        self.set_geometry(info.picture_spokes(), &info.get_legend());
+    }
+
+    fn encode(&mut self, spoke: &Spoke, out: &mut VecDeque<Vec<u8>>) {
+        // The modulo also wraps an angle beyond a revolution — a radar that
+        // reports more than it claims, or one whose spoke count changed
+        // under us — before it is narrowed.
+        let angle = (spoke.angle as u64 * ANGLE_UNITS_PER_REVOLUTION / self.spokes_per_revolution
+            % ANGLE_UNITS_PER_REVOLUTION) as u16;
+        let samples = echo_strengths(&spoke.data, &self.intensity, MAX_SAMPLES);
+        out.push_back(spoke_packet(
+            angle,
+            &samples,
+            self.shared.range_m(),
+            spoke.range,
+        ));
+    }
+}
+
+/// Build one `0x0998` spoke packet.
+///
+/// `range_m` is the range the plotter shows, an entry of [`XHD_RANGES_M`].
+/// `display_m` is the distance the samples cover, which is what the plotter
+/// scales the image by. They differ on some radars: a Furuno keeps sweeping
+/// past the selected range and delivers the overshoot.
+///
+/// ```text
+///   [0]  u32 packet_type         0x0998
+///   [4]  u32 payload_len
+///   [8]  u16 fill_1              1
+///   [10] u16 scan_length         0x02d3
+///   [12] u16 angle               1/8 degree units, 0..11519
+///   [14] u16 fill_2              0
+///   [16] u32 range_meters        range the plotter displays
+///   [20] u32 display_meters      distance the samples cover
+///   [24] u8  range_indicator     0 = range A
+///   [25] u8  dual_range          0
+///   [26] u16 scan_length_bytes_s sample count
+///   [28] u16 fills_4             0x0108
+///   [30] u32 scan_length_bytes_i sample count again
+///   [34] u16 fills_5             0
+///   [36] u8  line_data[]
+/// ```
+fn spoke_packet(angle: u16, samples: &[u8], range_m: u32, display_m: u32) -> Vec<u8> {
+    let payload_len = (SPOKE_HEADER_SIZE - 8 + samples.len()) as u32;
+    let mut packet = Vec::with_capacity(SPOKE_HEADER_SIZE + samples.len());
+
+    packet.extend_from_slice(&MSG_SPOKE.to_le_bytes());
+    packet.extend_from_slice(&payload_len.to_le_bytes());
+    packet.extend_from_slice(&FILL_1.to_le_bytes());
+    packet.extend_from_slice(&SCAN_LENGTH.to_le_bytes());
+    packet.extend_from_slice(&angle.to_le_bytes());
+    packet.extend_from_slice(&0u16.to_le_bytes()); // fill_2
+    packet.extend_from_slice(&range_m.to_le_bytes());
+    packet.extend_from_slice(&display_m.to_le_bytes());
+    packet.push(0); // range_indicator: range A
+    packet.push(0); // dual_range
+    packet.extend_from_slice(&(samples.len() as u16).to_le_bytes());
+    packet.extend_from_slice(&FILLS_4.to_le_bytes());
+    packet.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+    packet.extend_from_slice(&0u16.to_le_bytes()); // fills_5
+    packet.extend_from_slice(samples);
+    packet
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TargetMode;
+    use crate::output::garmin_xhd::tests::controls;
+    use crate::radar::default_legend;
+    use crate::radar::settings::ControlId;
+
+    fn encoder(spokes_per_revolution: u16) -> XhdEncoder {
+        let (shared, _echo_rx) = Shared::new(controls());
+        let legend = default_legend(&TargetMode::None, 0, false, 16);
+        XhdEncoder::new(Arc::new(shared), spokes_per_revolution, &legend)
+    }
+
+    fn spoke(angle: u32, range: u32, data: &[u8]) -> Spoke {
+        let mut spoke = Spoke::new();
+        spoke.angle = angle;
+        spoke.range = range;
+        spoke.data = data.to_vec();
+        spoke
+    }
+
+    fn encode(encoder: &mut XhdEncoder, spoke: &Spoke) -> Vec<u8> {
+        let mut out = VecDeque::new();
+        encoder.encode(spoke, &mut out);
+        assert_eq!(out.len(), 1, "one packet a spoke");
+        out.pop_front().unwrap()
+    }
+
+    fn angle_of(packet: &[u8]) -> u16 {
+        u16::from_le_bytes([packet[12], packet[13]])
+    }
+
+    fn sample_count_of(packet: &[u8]) -> usize {
+        u16::from_le_bytes([packet[26], packet[27]]) as usize
+    }
+
+    #[test]
+    fn nearest_range_snaps_to_the_table() {
+        assert_eq!(nearest_xhd_range(3704), 3704);
+        assert_eq!(nearest_xhd_range(6000), 5556);
+        assert_eq!(nearest_xhd_range(7000), 7408);
+        assert_eq!(nearest_xhd_range(0), 232);
+        assert_eq!(nearest_xhd_range(u32::MAX), 88896);
+    }
+
+    #[test]
+    fn a_spoke_keeps_its_own_angle_whatever_the_radar_turns() {
+        for spokes in [250u16, 720, 1440, 2048, 4096, 8192] {
+            let mut encoder = encoder(spokes);
+            let astern = encode(&mut encoder, &spoke(spokes as u32 / 2, 3704, &[1; 64]));
+            assert_eq!(
+                angle_of(&astern),
+                5760,
+                "{spokes} spokes a turn: 180 degrees"
+            );
+
+            let last = encode(&mut encoder, &spoke(spokes as u32 - 1, 3704, &[1; 64]));
+            assert!(angle_of(&last) < 11520, "{spokes} spokes a turn");
+        }
+    }
+
+    #[test]
+    fn an_angle_beyond_a_revolution_wraps_instead_of_truncating() {
+        let mut encoder = encoder(2048);
+        // 100000 x 11520 / 2048 = 562500, which wraps to 9540. Narrowing
+        // before the wrap would give 38212, not an angle at all.
+        let packet = encode(&mut encoder, &spoke(100_000, 3704, &[1; 64]));
+        assert_eq!(angle_of(&packet), 9540);
+    }
+
+    #[test]
+    fn a_spoke_keeps_its_own_length() {
+        let mut encoder = encoder(250);
+        let packet = encode(&mut encoder, &spoke(0, 3704, &[1; 252]));
+
+        assert_eq!(packet.len(), SPOKE_HEADER_SIZE + 252);
+        assert_eq!(sample_count_of(&packet), 252);
+        assert_eq!(
+            u32::from_le_bytes(packet[4..8].try_into().unwrap()) as usize,
+            SPOKE_HEADER_SIZE - 8 + 252
+        );
+        assert_eq!(u32::from_le_bytes(packet[30..34].try_into().unwrap()), 252);
+    }
+
+    #[test]
+    fn a_spoke_longer_than_the_plotter_draws_is_shortened() {
+        let mut encoder = encoder(2048);
+        let mut data = vec![0u8; 4096];
+        data[3000] = 15;
+        let packet = encode(&mut encoder, &spoke(0, 3704, &data));
+
+        assert_eq!(sample_count_of(&packet), MAX_SAMPLES);
+        assert_eq!(
+            packet[SPOKE_HEADER_SIZE + 750],
+            u8::MAX,
+            "the echo survives"
+        );
+    }
+
+    #[test]
+    fn packet_carries_the_constants_a_plotter_insists_on() {
+        let packet = encode(&mut encoder(1440), &spoke(0, 3704, &[0; 695]));
+
+        assert_eq!(
+            u32::from_le_bytes(packet[0..4].try_into().unwrap()),
+            MSG_SPOKE
+        );
+        assert_eq!(
+            u16::from_le_bytes(packet[8..10].try_into().unwrap()),
+            FILL_1
+        );
+        assert_eq!(
+            u16::from_le_bytes(packet[28..30].try_into().unwrap()),
+            FILLS_4
+        );
+    }
+
+    #[test]
+    fn range_fields_keep_display_range_apart_from_selected_range() {
+        let mut encoder = encoder(1440);
+        encoder
+            .shared
+            .controls
+            .set(&ControlId::Range, 5556., None)
+            .unwrap();
+        // A Furuno at 3 NM sweeps well past the range it displays.
+        let packet = encode(&mut encoder, &spoke(0, 9902, &[1; 512]));
+
+        assert_eq!(u32::from_le_bytes(packet[16..20].try_into().unwrap()), 5556);
+        assert_eq!(u32::from_le_bytes(packet[20..24].try_into().unwrap()), 9902);
+    }
+
+    #[test]
+    fn samples_become_echo_strengths() {
+        let samples: Vec<u8> = (0..16).collect();
+        let packet = encode(&mut encoder(1440), &spoke(0, 3704, &samples));
+
+        let data = &packet[SPOKE_HEADER_SIZE..];
+        assert_eq!(data[0], 0, "no return stays black");
+        assert_eq!(
+            data[15],
+            u8::MAX,
+            "the strongest index is the strongest echo"
+        );
+    }
+}

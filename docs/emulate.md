@@ -1,0 +1,201 @@
+# Showing a Radar on Another Brand's Chartplotter
+
+A chartplotter only draws radar from a radar of its own brand. Mayara can close
+that gap: started with `--emulate <brand>` it poses as a radar of that brand on
+the plotter's network and feeds it the picture of the radar it found — a Furuno
+DRS, a Navico HALO, a Raymarine Quantum, a Koden, or the built-in emulator. The
+plotter discovers it by itself.
+
+The controls work in both directions. Range, gain, sea clutter, rain clutter,
+and the transmit button on the plotter change the setting on the real radar,
+and a change made from Mayara's own GUI or another display shows up on the
+plotter.
+
+| Plotter brand | Setting            | Mayara poses as | Tried on         |
+| ------------- | ------------------ | --------------- | ---------------- |
+| Garmin        | `--emulate garmin` | GMR 18 xHD      | GPSMAP 723xsv    |
+
+## Which radar is shown
+
+A plotter gets one emulated radar. When Mayara finds a single radar, that is
+the one. When it finds several — and a dual range radar counts as two — it
+shows none and says so in the log, with the id of each:
+
+```text
+--emulate: found several radars (nav1034A, nav1034B), showing none of them; say which with --emulate-radar <id>
+```
+
+Start it again with the one you want: `--emulate garmin --emulate-radar nav1034A`.
+The other radars stay available through Mayara's own GUI and the Signal K API
+as usual.
+
+Without `--multiple-radar` Mayara stops looking once it has found a radar, so
+it does not see a second antenna and shows the first; the two ranges of a dual
+range radar are found together and still need one to be named. Naming a radar
+keeps Mayara listening until that one is found. It goes on asking for radars
+of the brands it has none of yet; if the named radar is of the same brand as
+one already found and does not turn up, add `--multiple-radar`.
+
+A radar of the plotter's own brand is never emulated: the plotter shows it as
+it is.
+
+The picture is sent only while a plotter is on the network. With no plotter
+switched on, nobody is watching the radar through the emulation, and Mayara's
+auto standby treats it that way.
+
+# Garmin
+
+## What you need
+
+- An address on the Garmin Marine Network, `172.16.x.x` with netmask
+  `255.240.0.0`, on the interface the plotter is reachable through. If the
+  radar is on a different subnet — a Furuno on `172.31.x.x`, say — give the
+  same interface both addresses:
+
+  ```text
+  enp0s13f0u2
+    172.31.254.217/16   Furuno radar
+    172.16.254.217/12   Garmin Marine Network
+  ```
+
+  Mayara picks the `172.16.x.x` address on the radar's own interface, or
+  failing that on any other. Addresses in `172.17`–`172.31` are never used:
+  that is where a Furuno radar and Docker bridges live, not Garmin equipment.
+
+- Mayara and the plotter on the same network segment. Multicast is sent with a
+  TTL of 1, so nothing crosses a router.
+
+The log says which radar is shown and from where:
+
+```text
+fur1234: shown to Garmin chartplotters as a GMR xHD on 172.16.254.217
+```
+
+- A Mayara built with Garmin support, which the released binaries are.
+
+- A network with only your own equipment on it. Like a real radar, the
+  emulated one does what any device on its network tells it.
+
+## With a real Garmin radar on the network
+
+Do not use `--emulate garmin` on a boat that also has a real Garmin radar on
+the same network: the emulated one uses the addresses and ports the real one
+does, and the plotter would see the two pictures interleaved.
+
+## What the plotter shows
+
+The emulated radar reports itself as a GMR xHD, so the plotter offers the
+controls an xHD has:
+
+| Control       | Effect on the source radar                                     |
+| ------------- | -------------------------------------------------------------- |
+| Transmit      | Standby / Transmit                                              |
+| Range         | Range, snapped by the radar to the nearest range it supports    |
+| Gain          | Gain, manual or automatic                                       |
+| Sea clutter   | Sea clutter: off, manual, or automatic                          |
+| Rain clutter  | Rain clutter: off, or a level. Switching it on uses the level the radar had, or 50% |
+
+Those five are all the plotter offers. The emulated radar reports only the
+features Mayara can actually pass on, so a control that would do nothing —
+timed transmit, no-transmit zones, antenna rotation speed, a second range — is
+absent rather than dead. Use Mayara's GUI or the Signal K API for those.
+
+Ranges come from the xHD's own table (1/8 NM to 48 NM). The plotter can only
+choose from that list; the radar then picks whatever it supports that is
+closest. On a radar set to metric ranges the two ladders do not line up, and
+the range ring the plotter draws can be a few percent off. The echoes stay in
+the right place regardless — the picture is scaled by the distance the radar
+says its samples cover, not by the range the plotter displays. Switching the
+radar to nautical ranges in Mayara makes the two agree.
+
+The plotter draws the radar's own spokes: as many a turn as the radar sends,
+each as long as the radar makes it, up to the 1024 samples a GPSMAP draws. It
+fills in between the spokes of a radar that sends few of them, so a Quantum's
+250 spokes a turn give a full picture, only a coarser one.
+
+Radars that classify moving targets — Navico Doppler, Furuno Target Analyzer,
+Garmin MotionScope — have nowhere to put that on an xHD, which knows only echo
+strength. Approaching and receding targets are drawn as strong echoes, and
+Furuno's rain classification as a moderate one.
+
+## What works with which radar
+
+What each radar gives a Garmin plotter. The table follows from what Mayara
+can do with each radar; on a plotter only the built-in emulator has been
+tried.
+
+Every radar: **Transmit** and **Standby** work, the plotter chooses ranges
+from 1/8 NM to 48 NM, and moving-target colours are not shown.
+
+| Radar | Range | Gain | Sea clutter | Rain clutter | Picture |
+| ----- | ----- | ---- | ----------- | ------------ | ------- |
+| Navico BR24, 3G, 4G | up to the radar's longest | manual, auto | off, manual, auto | off, level | full |
+| Navico HALO | up to the radar's longest | manual, auto | off, manual, auto | off, level | full; moving targets as strong echoes |
+| Furuno DRS-NXT | to 48 NM | manual, auto | off, manual, auto | off, level | full; moving targets as strong echoes, rain as moderate ones |
+| Furuno DRS, DRS X-Class, DRS4DL | to 36 NM | manual, auto | off, manual, auto | off, level | full |
+| Furuno DRS4W | to 24 NM | manual, auto | off, manual, auto | off, level | full |
+| Furuno FAR-15x3, FAR-3000 | to 48 NM | manual only | off, manual, auto | off, level | full |
+| Furuno FAR-21x7, FAR-14x7, FAR-14x6 | to 48 NM | manual only | off, manual | off, level | full |
+| Raymarine Quantum, Cyclone | to 48 NM | manual, auto | off, manual, auto | off, level; the level is kept while off | coarse: 250 spokes a turn; moving targets as strong echoes |
+| Raymarine RD, HD, Magnum, open array | to 48 NM | manual, auto | off, manual, auto | off, level; the level is kept while off | full |
+| Koden | to 48 NM; MDS-51R to 36 NM | manual, auto | off, manual, auto | off, level | full |
+| ONWA KRA-1009 | to 36 NM | manual only | off, level | off, level | full |
+| Built-in emulator | to 48 NM | manual, auto | off, manual, auto | off, level | full |
+| Garmin | not emulated: the plotter shows a Garmin radar as it is | | | | |
+
+Limits that apply to several radars:
+
+- **Range.** A range below 1/8 NM or above 48 NM cannot be chosen on the
+  plotter; a radar set to one from elsewhere is shown at 1/8 NM or 48 NM. A
+  range longer than the radar has gives the radar's longest.
+- **Two ranges.** A radar with two ranges (Navico 4G and HALO, Furuno
+  DRS-NXT) shows one of them, the one named with `--emulate-radar`.
+- **Sea clutter modes.** Harbor and offshore on a Navico 4G, the sea state
+  and the automatic offset on a HALO, and the automatic modes of a Furuno or
+  Koden stay as they are set on the radar. The plotter only switches between
+  off, manual and automatic.
+- **Rain clutter.** Where the table does not say the level is kept, off sets
+  the level to 0 and on gives 50%. Automatic rain clutter (Furuno DRS and
+  FAR-15x3, the emulator) cannot be chosen, and any rain clutter change from
+  the plotter switches it to manual.
+- **Automatic sea clutter on a radar without it.** The plotter still offers
+  it. An ONWA refuses it; on a Furuno FAR-21x7, FAR-14x7 or FAR-14x6 what the
+  radar does with it is not known.
+- **ONWA warm-up.** The radar refuses Transmit for its first 100 seconds. The
+  plotter shows it as accepted and then falls back to standby.
+- **Raymarine HD.** Mayara does not read the gain, sea and rain settings of an
+  RD-type HD radar back, so the plotter does not show the radar's real values.
+- **Koden.** Levels run to 99, so 100% is shown as 99%.
+
+## Troubleshooting
+
+**The plotter never lists the radar.**
+Check the log for `shown to Garmin chartplotters as a GMR xHD on …`. If it says no
+address on the Garmin Marine Network was found, the host has no `172.16.x.x`
+address. Otherwise, confirm the announcement is going out on the right
+interface:
+
+```sh
+sudo tcpdump -i <interface> udp port 50050
+```
+
+There should be a packet to `239.254.2.2` every second for the first half
+minute, then every five seconds.
+
+**The radar is listed but stays blank.**
+The log says `a chartplotter is listening, sending it the picture` once the
+plotter has asked the radar who it is; without that line the plotter's requests
+to UDP port 50051 are not arriving. Beyond that, the source radar has to be
+transmitting: press Transmit on the plotter, or
+check the radar's power state in Mayara's GUI. If it is transmitting, watch the
+sweep data with `tcpdump -i <interface> udp port 50102`.
+
+**Range or gain buttons do nothing.**
+Run `mayara-server -vv` and watch for `Garmin xHD command:` lines. They log the
+command received, the control it was translated into, and any reason the radar
+refused it.
+
+## Under the hood
+
+For the protocol details and how the translation works, see
+[Emulating a Radar](internals/emulate.md).
