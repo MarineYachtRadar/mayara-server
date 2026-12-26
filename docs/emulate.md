@@ -11,18 +11,19 @@ and the transmit button on the plotter change the setting on the real radar,
 and a change made from Mayara's own GUI or another display shows up on the
 plotter.
 
-| Plotter brand         | Setting            | Mayara poses as | Tried on             |
-| --------------------- | ------------------ | --------------- | -------------------- |
-| Garmin                | `--emulate garmin` | GMR 18 xHD      | GPSMAP 723xsv        |
-| Simrad, B&G, Lowrance | `--emulate navico` | Broadband 3G    | B&G Vulcan 12        |
+| Plotter brand         | Setting               | Mayara poses as | Tried on                        |
+| --------------------- | --------------------- | --------------- | ------------------------------- |
+| Garmin                | `--emulate garmin`    | GMR 18 xHD      | GPSMAP 723xsv                   |
+| Simrad, B&G, Lowrance | `--emulate navico`    | Broadband 3G    | B&G Vulcan 12                   |
+| Raymarine             | `--emulate raymarine` | Quantum Q24C    | Axiom+ 7 RV, LightHouse 4.11.16 |
 
 Radars that were shown on a real plotter this way, and what was checked:
 
-| Radar              | Garmin GPSMAP 723xsv | B&G Vulcan 12                               |
-| ------------------ | -------------------- | ------------------------------------------- |
-| Mayara's emulator  | picture, controls    | picture, controls                           |
-| Garmin Fantom 18x  | its own plotter      | picture, controls, distance of fixed echoes |
-| Furuno DRS2D-NXT   | not tried            | picture, distance of fixed echoes           |
+| Radar              | Garmin GPSMAP 723xsv | B&G Vulcan 12                               | Raymarine Axiom+ 7 RV                       |
+| ------------------ | -------------------- | ------------------------------------------- | ------------------------------------------- |
+| Mayara's emulator  | picture, controls    | picture, controls                           | not tried                                   |
+| Garmin Fantom 18x  | its own plotter      | picture, controls, distance of fixed echoes | picture, controls, distance of fixed echoes |
+| Furuno DRS2D-NXT   | not tried            | picture, distance of fixed echoes           | not tried                                   |
 
 Any other combination is expected to work and has not been tried.
 
@@ -301,3 +302,127 @@ Limits that apply to several radars:
 - **Raymarine HD.** Mayara does not read the gain, sea and rain settings of an
   RD-type HD radar back, so the plotter does not show the radar's real values.
 - **Koden.** Levels run to 99, so 100% is shown as 99%.
+
+# Raymarine
+
+`--emulate raymarine` makes Mayara pose as a Quantum Q24C on a cable, the
+plainest radar a current Raymarine plotter knows: one range and no Doppler.
+
+## What you need
+
+- An address on the plotters' network, `198.18.0.0` with netmask
+  `255.255.248.0`, on the interface the plotter is reachable through. An Axiom
+  numbers itself from `198.18.0.32` up and hands out `198.18.4.0` and above;
+  `198.18.0.2` to `198.18.0.19` is left for other equipment, so take one of
+  those. A plotter sends its commands straight to the radar's address, so
+  without such an address Mayara does not start the emulation, and says so.
+
+- Mayara and the plotter on the same wired network segment. Multicast is sent
+  with a TTL of 1, so nothing crosses a router, and a second plotter that is
+  linked to the first by Wi-Fi does not get the picture.
+
+The log says which radar is shown and from where:
+
+```text
+fur1234: shown to Raymarine chartplotters as a Quantum on 198.18.0.2
+```
+
+The plotter lists the radar as `Quantum Radome`, followed by a serial number
+that Mayara makes from its address: `(-00002)` for `198.18.0.2`. A plotter
+that had another radar before keeps that one selected and shows it as
+"Off/Not connected". Choose the new one on the plotter: in the radar app, tap
+**Change scanner** and pick the `Quantum Radome`.
+
+## What the plotter shows
+
+| Control      | Effect on the source radar                                    |
+| ------------ | ------------------------------------------------------------- |
+| Transmit     | Standby / Transmit                                            |
+| Range        | Range, snapped by the radar to the nearest range it supports  |
+| Gain         | Gain, manual or automatic                                     |
+| Sea clutter  | Sea clutter, manual or automatic                              |
+| Rain clutter | Rain clutter: off, or a level                                 |
+
+The plotter's other Quantum settings — mode (harbor, coastal, offshore,
+weather), colour gain, interference rejection, target expansion, bearing
+alignment, and **Off**, which puts a real Quantum to sleep — are not passed
+on. Use Mayara's GUI or the Signal K API for what the radar has of those.
+
+A Quantum sends 250 spokes a turn of 252 samples, so the radar's spokes are
+merged and shortened to that, keeping the strongest echo of every group. The
+picture is as coarse as a Quantum's, whatever the radar. Moving targets from a
+Doppler radar are drawn as strong echoes.
+
+Ranges come from the Quantum's own table, 1/32 NM to 64 NM. The radar picks
+whatever it supports that is closest, and the plotter is told the table range
+nearest to that. On a radar set to metric ranges the two do not line up, and
+the range rings can be off; the echoes stay at their true distance, because
+every spoke is scaled to the range the plotter was told.
+
+## What works with which radar
+
+What each radar gives a Raymarine plotter. The table follows from what Mayara
+can do with each radar; on a plotter only the Garmin Fantom has been tried.
+
+Every radar: **Transmit** and **Standby** work, a range chosen on the plotter
+gives the radar's nearest, the picture has a Quantum's 250 spokes a turn, and
+moving-target colours are not shown.
+
+| Radar | Gain | Sea clutter | Rain clutter | Picture |
+| ----- | ---- | ----------- | ------------ | ------- |
+| Navico BR24, 3G, 4G | manual, auto | manual, auto | level; off is level 0 | 16 levels of echo strength |
+| Navico HALO | manual, auto | manual, auto | level; off is level 0 | 16 levels; moving targets as strong echoes |
+| Furuno DRS-NXT | manual, auto | manual, auto | level; off is level 0 | moving targets as strong echoes, rain as moderate ones |
+| Furuno DRS, DRS X-Class, DRS4DL | manual, auto | manual, auto | level; off is level 0 | full |
+| Furuno DRS4W | manual, auto | manual, auto | level; off is level 0 | full |
+| Furuno FAR-15x3, FAR-3000 | manual only | manual, auto | level; off is level 0 | full |
+| Furuno FAR-21x7, FAR-14x7, FAR-14x6 | manual only | manual only | level; off is level 0 | full |
+| Garmin HD | manual, auto | manual, auto | level; off is level 0 | every echo equally strong: the radar sends one bit a sample |
+| Garmin xHD, Fantom | manual, auto | manual, auto | level; off is level 0 | full; moving targets as strong echoes |
+| Koden | manual, auto | manual, auto | level; off is level 0 | full |
+| ONWA KRA-1009 | manual only | manual only | level; off is level 0 | full |
+| Built-in emulator | manual, auto | manual, auto | level; off is level 0 | full |
+| Raymarine | not emulated: the plotter shows a Raymarine radar as it is | | | |
+
+Limits that apply to several radars:
+
+- **Range.** The plotter decides how far its range buttons go, from what it
+  knows of a Q24C, which reaches 24 NM. Only 3/4 NM and 1 NM were tried.
+- **Two ranges.** A radar with two ranges (Navico 4G and HALO, Furuno
+  DRS-NXT, Garmin Fantom) shows one of them, the one named with
+  `--emulate-radar`.
+- **Sea clutter modes.** Harbor and offshore on a Navico 4G, the sea state on
+  a HALO, and the automatic modes of a Furuno or Koden stay as they are set on
+  the radar. The plotter only switches between manual and automatic.
+- **Automatic gain or sea clutter on a radar without it.** The plotter still
+  offers it. An ONWA refuses it; on a Furuno FAR what the radar does with it
+  is not known.
+- **Rain clutter.** On these radars the plotter's rain switch is always shown
+  as on, and switching it off sets the level to 0. Automatic rain clutter
+  (Furuno DRS and FAR-15x3, the emulator) cannot be chosen, and any rain
+  clutter change from the plotter switches it to manual.
+- **ONWA warm-up.** The radar refuses Transmit for its first 100 seconds.
+- **Koden.** Levels run to 99, so 100% is shown as 99%.
+
+## Troubleshooting
+
+**The plotter never lists the radar.**
+Check the log for `shown to Raymarine chartplotters as a Quantum on …`. If it
+says there is no address on the Raymarine network, give the interface one.
+Otherwise confirm the announcements leave on the right interface, six packets
+a second:
+
+```sh
+sudo tcpdump -i <interface> udp port 5800 and src host <mayara's address>
+```
+
+**The radar is listed but stays blank.**
+The log says `a chartplotter is listening, sending it the picture` once the
+plotter sends the radar its heartbeat; without that line the plotter cannot
+reach UDP port 2575 on Mayara's address. Beyond that, the source radar has to
+be transmitting: press Transmit on the plotter.
+
+**A control does nothing.**
+Run `mayara-server -v` and watch for `Quantum command:` lines. They log the
+command received, the control it was translated into, and any reason the
+radar refused it.
