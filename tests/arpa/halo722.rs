@@ -29,8 +29,7 @@ const VOYAGE: rig::Voyage = rig::Voyage {
         // NEW DREAM and her tender 92 m astern on the line of sight: one echo.
         ("pair", &[538071225, 985380226]),
     ],
-    // Mayara reads ranges 90–165 m short here, and a beam is ~200 m wide at
-    // 5 km.
+    // A beam is ~200 m wide at 5 km.
     association_m: 300.0,
     // On this voyage, a track that far from every vessel is the coast.
     land_m: 2000.0,
