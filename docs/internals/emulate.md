@@ -23,7 +23,8 @@ produced the spokes it is converting.
   named radar is found (`SharedRadars::keep_looking`), asking only the brands
   it has no radar of yet, so a Raymarine radar already found is not sent its
   wake burst again (`requests_due` in `locator.rs`). A radar mayara
-  forgets takes its emulation with it, so it starts afresh when found again.
+  forgets takes its emulation with it, so it starts afresh when found again,
+  once the old one has ended and let go of its ports.
 - **Whether a plotter listens.** `PlotterWatch` is stamped by whatever the
   brand's module hears from a plotter. `stream.rs` subscribes to the radar's
   spokes only while one was heard in the last `PLOTTER_TIMEOUT`. Auto standby

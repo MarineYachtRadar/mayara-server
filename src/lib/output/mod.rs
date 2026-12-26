@@ -13,10 +13,10 @@ use std::net::Ipv4Addr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use tokio_graceful_shutdown::{NestedSubsystem, SubsystemHandle};
+use tokio_graceful_shutdown::{NestedSubsystem, SubsystemBuilder, SubsystemHandle};
 
 use crate::Brand;
-use crate::radar::{RadarInfo, SharedRadars};
+use crate::radar::{RadarError, RadarInfo, SharedRadars};
 
 #[cfg(feature = "garmin")]
 mod garmin_xhd;
@@ -142,6 +142,45 @@ struct Running {
 struct State {
     selection: Selection,
     running: Option<Running>,
+    /// Emulations told to stop that may still hold their sockets.
+    retired: Vec<NestedSubsystem>,
+}
+
+impl State {
+    /// Stop the running emulation, if any.
+    fn retire(&mut self) -> bool {
+        let Some(running) = self.running.take() else {
+            return false;
+        };
+        running.tasks.initiate_shutdown();
+        self.retired.push(running.tasks);
+        true
+    }
+
+    fn launch(
+        &mut self,
+        brand: EmulateBrand,
+        info: &RadarInfo,
+        radars: &SharedRadars,
+        subsys: &SubsystemHandle,
+    ) {
+        self.running = spawn(brand, info, radars, subsys);
+        if self.running.is_none() {
+            // Not shown after all, so it is tried again when the radar
+            // is next found rather than passed over as already shown.
+            self.selection.shown = None;
+        }
+    }
+}
+
+/// Wait until every emulation in `retired` has ended and so let go of its
+/// sockets: the ports are fixed, and not every system lets a second socket
+/// bind one that is still open.
+async fn closed(retired: Vec<NestedSubsystem>) {
+    for tasks in retired {
+        // How it ended does not matter, only that it has.
+        let _ = tasks.join().await;
+    }
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -174,17 +213,15 @@ pub(crate) fn start(info: &RadarInfo, radars: &SharedRadars, subsys: &SubsystemH
     match state.selection.offer(&key, info.emulate_radar.as_deref()) {
         Verdict::Pass => {}
         Verdict::Show => {
-            state.running = spawn(brand, info, radars, subsys);
-            if state.running.is_none() {
-                // Not shown after all, so it is tried again when the radar
-                // is next found rather than passed over as already shown.
-                state.selection.shown = None;
+            let retired = std::mem::take(&mut state.retired);
+            if retired.is_empty() {
+                state.launch(brand, info, radars, subsys);
+            } else {
+                restart(brand, info.clone(), radars.clone(), retired, subsys);
             }
         }
         Verdict::Ambiguous(found) => {
-            if let Some(running) = state.running.take() {
-                running.tasks.initiate_shutdown();
-            }
+            state.retire();
             log::error!(
                 "--emulate: found several radars ({}), showing none of them; \
                  say which with --emulate-radar <id>",
@@ -194,6 +231,36 @@ pub(crate) fn start(info: &RadarInfo, radars: &SharedRadars, subsys: &SubsystemH
     }
 }
 
+/// Show `info` once the emulations in `retired` have ended, unless it stopped
+/// being the radar to show while they did.
+fn restart(
+    brand: EmulateBrand,
+    info: RadarInfo,
+    radars: SharedRadars,
+    retired: Vec<NestedSubsystem>,
+    subsys: &SubsystemHandle,
+) {
+    let key = info.key();
+    subsys.start(SubsystemBuilder::new(
+        format!("{key}/Emulate"),
+        async move |s: &mut SubsystemHandle| {
+            closed(retired).await;
+            {
+                let mut state = STATE.lock().unwrap();
+                if let Some(state) = state.as_mut()
+                    && state.selection.shown.as_deref() == Some(key.as_str())
+                    && state.running.is_none()
+                {
+                    state.launch(brand, &info, &radars, s);
+                }
+            }
+            // The emulation runs under this task, so it stays for as long.
+            s.on_shutdown_requested().await;
+            Ok::<(), RadarError>(())
+        },
+    ));
+}
+
 /// `key` is no longer a radar mayara knows. Its emulation stops with it, so
 /// the radar starts a fresh one, on its new controls, when it is found again.
 pub(crate) fn forget(key: &str) {
@@ -201,11 +268,8 @@ pub(crate) fn forget(key: &str) {
     let Some(state) = state.as_mut() else {
         return;
     };
-    if state.selection.forget(key)
-        && let Some(running) = state.running.take()
-    {
+    if state.selection.forget(key) && state.retire() {
         log::info!("{key}: gone, no longer shown to chartplotters");
-        running.tasks.initiate_shutdown();
     }
 }
 
@@ -230,6 +294,48 @@ fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A replacement emulation binds the ports the old one had, so it must
+    /// not start while the old one is still winding down.
+    #[tokio::test]
+    async fn a_retired_emulation_is_waited_for() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio_graceful_shutdown::Toplevel;
+
+        const WIND_DOWN: Duration = Duration::from_millis(50);
+
+        Toplevel::new(async |subsys: &mut SubsystemHandle| {
+            let ended = Arc::new(AtomicBool::new(false));
+            let flag = ended.clone();
+            let tasks = subsys.start(SubsystemBuilder::new(
+                "old",
+                async move |s: &mut SubsystemHandle| {
+                    s.on_shutdown_requested().await;
+                    tokio::time::sleep(WIND_DOWN).await;
+                    flag.store(true, Ordering::Relaxed);
+                    Ok::<(), RadarError>(())
+                },
+            ));
+            let mut state = State {
+                running: Some(Running {
+                    tasks,
+                    source: Ipv4Addr::LOCALHOST,
+                }),
+                ..State::default()
+            };
+
+            assert!(state.retire());
+            assert!(!ended.load(Ordering::Relaxed));
+            closed(std::mem::take(&mut state.retired)).await;
+            assert!(ended.load(Ordering::Relaxed));
+
+            subsys.request_shutdown();
+        })
+        .handle_shutdown_requests(Duration::from_secs(1))
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn a_single_radar_is_shown_without_being_named() {
