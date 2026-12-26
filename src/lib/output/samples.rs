@@ -46,16 +46,23 @@ pub(super) fn intensity_table(legend: &Legend) -> [u8; 256] {
 }
 
 /// Map `samples` through `intensity`, shortened to at most `max_len` samples.
+pub(super) fn echo_strengths(samples: &[u8], intensity: &[u8; 256], max_len: usize) -> Vec<u8> {
+    resample(samples, intensity, samples.len().min(max_len))
+}
+
+/// Map `samples` through `intensity` onto exactly `len` samples.
 ///
 /// Shortening takes the strongest sample of each group rather than one
 /// arbitrary member of it: a buoy is one or two samples wide, and picking a
-/// neighbour instead drops it from the picture.
-pub(super) fn echo_strengths(samples: &[u8], intensity: &[u8; 256], max_len: usize) -> Vec<u8> {
-    let len = samples.len().min(max_len);
+/// neighbour instead drops it from the picture. Lengthening repeats samples.
+pub(super) fn resample(samples: &[u8], intensity: &[u8; 256], len: usize) -> Vec<u8> {
+    if samples.is_empty() {
+        return vec![0; len];
+    }
     (0..len)
         .map(|i| {
             let start = i * samples.len() / len;
-            let end = (i + 1) * samples.len() / len;
+            let end = ((i + 1) * samples.len() / len).max(start + 1);
             samples[start..end]
                 .iter()
                 .map(|&v| intensity[v as usize])
@@ -124,5 +131,12 @@ mod tests {
         assert_eq!(out.len(), 1024);
         assert_eq!(out[500], u8::MAX);
         assert_eq!(out.iter().filter(|&&v| v > 0).count(), 1);
+    }
+
+    #[test]
+    fn a_short_spoke_is_stretched_to_the_length_asked_for() {
+        let table = intensity_table(&legend(16, 0));
+        assert_eq!(resample(&[0, 15], &table, 4), vec![0, 0, u8::MAX, u8::MAX]);
+        assert_eq!(resample(&[], &table, 3), vec![0, 0, 0]);
     }
 }

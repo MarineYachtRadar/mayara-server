@@ -422,6 +422,8 @@ pub struct RadarInfo {
     output: bool,
     pub(crate) emulate: Option<EmulateBrand>,
     pub(crate) emulate_radar: Option<String>,
+    /// `--interface`, for an emulation that has to find the plotter's network.
+    pub(crate) interface: Option<String>,
 
     pub brand: Brand,
     pub serial_no: Option<String>, // Serial # for this radar
@@ -672,6 +674,7 @@ impl RadarInfo {
             output,
             emulate: args.emulate,
             emulate_radar: args.emulate_radar.clone(),
+            interface: args.interface.clone(),
             key,
             brand,
             serial_no: serial_no.map(String::from),

@@ -16,19 +16,15 @@
 //! | spokes    | out       | `239.254.2.0:50102`  | sweep data `0x0998`          |
 //! | `command` | in        | `<local addr>:50101` | control changes from plotter |
 
-use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 
 use network_interface::{NetworkInterface, NetworkInterfaceConfig};
-use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio_graceful_shutdown::{SubsystemBuilder, SubsystemHandle};
 
 use crate::brand::garmin::protocol::{DATA_ADDRESS, GMN_HEADER_LEN, REPORT_ADDRESS};
-use crate::network;
-use crate::output::{PlotterWatch, Running, stream};
+use crate::output::{PendingRange, PlotterWatch, Running, multicast_send, stream};
 use crate::radar::settings::{ControlId, SharedControls};
 use crate::radar::{RadarError, RadarInfo, SharedRadars};
 
@@ -46,11 +42,6 @@ const GARMIN_SUBNET: Ipv4Addr = Ipv4Addr::new(172, 16, 0, 0);
 /// Range reported until the source radar tells us what it is really doing
 /// (2 NM, an entry of the xHD range table).
 const DEFAULT_RANGE_M: u32 = 3704;
-
-/// How long the range the plotter asked for overrides the range the radar
-/// reports. Long enough for a radar to act on the command and report back,
-/// short enough that a command the radar ignored does not stick.
-const RANGE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Gain mode as the enhanced protocol expresses it.
 pub(super) const GAIN_MODE_MANUAL: u8 = 0;
@@ -70,11 +61,7 @@ pub(super) struct Shared {
     controls: SharedControls,
     /// Fed by everything a plotter sends the emulated radar.
     plotter: Arc<PlotterWatch>,
-    /// Range the plotter last asked for, and when we stop insisting on it.
-    /// Without this the report stream would keep announcing the old range for
-    /// as long as the radar needs to act on the command, and the plotter would
-    /// snap its range ring back to where it was.
-    pending_range: Mutex<Option<(u32, Instant)>>,
+    pending_range: PendingRange,
     /// Command acknowledgements waiting to go out on the report stream, which
     /// owns the socket they have to be sent from.
     echo_tx: mpsc::Sender<Vec<u8>>,
@@ -87,7 +74,7 @@ impl Shared {
             Self {
                 controls,
                 plotter: Arc::default(),
-                pending_range: Mutex::new(None),
+                pending_range: PendingRange::default(),
                 echo_tx,
             },
             echo_rx,
@@ -132,24 +119,17 @@ impl Shared {
             .filter(|&meters| meters > 0.0)
             .map(|meters| nearest_xhd_range(meters as u32));
 
-        let mut pending = self.pending_range.lock().unwrap();
-        if let Some((wanted, until)) = *pending {
-            if radar_range == Some(wanted) || Instant::now() >= until {
-                *pending = None;
-            } else {
-                return wanted;
-            }
-        }
-        radar_range.unwrap_or(DEFAULT_RANGE_M)
+        self.pending_range
+            .resolve(radar_range)
+            .unwrap_or(DEFAULT_RANGE_M)
     }
 
     fn set_pending_range(&self, range_m: u32) {
-        *self.pending_range.lock().unwrap() =
-            Some((range_m, Instant::now() + RANGE_CONFIRM_TIMEOUT));
+        self.pending_range.set(range_m);
     }
 
     fn clear_pending_range(&self) {
-        *self.pending_range.lock().unwrap() = None;
+        self.pending_range.clear();
     }
 }
 
@@ -180,30 +160,6 @@ fn packet_u16(msg_id: u32, value: u16) -> Vec<u8> {
 
 fn packet_u32(msg_id: u32, value: u32) -> Vec<u8> {
     packet(msg_id, &value.to_le_bytes())
-}
-
-/// Create one of the outgoing multicast sockets.
-///
-/// The socket binds the well-known port it also sends to: the plotter
-/// identifies the stream by its source port, and an ephemeral one makes it
-/// ignore the traffic. The outgoing interface is pinned rather than left to
-/// the routing table, which would send the traffic out of the default route
-/// on a host whose Garmin network is not the one it reaches the world by. The
-/// TTL keeps the traffic on this segment.
-///
-/// Multicast loopback is left on, so a display on the same host, such as an
-/// OpenCPN with radar_pi, sees the emulated radar just as one across the
-/// network does. mayara's own locator ignores what mayara sends,
-/// which is what keeps it from discovering the radar it is emulating.
-fn multicast_send(dest: &SocketAddr, local_addr: Ipv4Addr) -> io::Result<UdpSocket> {
-    let SocketAddr::V4(dest) = dest else {
-        unreachable!("Garmin multicast addresses are IPv4");
-    };
-    let socket = network::create_connected_send(dest, &local_addr)?;
-    let options = socket2::SockRef::from(&socket);
-    options.set_multicast_if_v4(&local_addr)?;
-    options.set_multicast_ttl_v4(1)?;
-    Ok(socket)
 }
 
 /// Whether `ip` is an address Garmin equipment uses: `172.16.x.x`. The rest of
@@ -429,7 +385,8 @@ pub(super) mod tests {
         let (shared, _echo_rx) = Shared::new(controls());
         shared.controls.set(&ControlId::Range, 3704., None).unwrap();
 
-        *shared.pending_range.lock().unwrap() = Some((11112, Instant::now()));
+        shared.set_pending_range(11112);
+        shared.pending_range.expire();
         assert_eq!(shared.range_m(), 3704);
     }
 
