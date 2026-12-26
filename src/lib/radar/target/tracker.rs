@@ -131,6 +131,10 @@ const MAX_MATCH_COAST_MS: u64 = (MAX_MATCH_COAST_S * 1000.0) as u64;
 /// gate.
 const SAME_SWEEP_MS: u64 = 500;
 
+/// A confirmed target's turn is judged only over a leg at least this many
+/// standard deviations of the echo's position long.
+const MIN_TURN_LEG_SIGMAS: f64 = 2.0;
+
 /// Maximum COG difference (radians) for two close-by candidate targets
 /// to be treated as duplicates. Two real vessels close together (a tug
 /// and tow within 100 m, a row of moored boats) can sit inside the
@@ -562,7 +566,15 @@ impl ActiveTarget {
             if turn < -180.0 {
                 turn += 360.0;
             }
-            if turn.abs() > MAX_TURN_ANGLE_DEG {
+            // The course from the last echo to this one means something only
+            // over a leg longer than the echoes can be out. A vessel making
+            // 30 m a sweep at 3 km, where an echo's centre wanders by more,
+            // would be seen to turn about at random. A target still being
+            // acquired gets no such allowance: clutter turns about too.
+            let leg = calculate_distance(&self.position, &candidate.position);
+            let PositionCovariance { nn, ee, .. } = candidate.position_covariance;
+            let judged = !self.confirmed || leg > MIN_TURN_LEG_SIGMAS * nn.max(ee).sqrt();
+            if judged && turn.abs() > MAX_TURN_ANGLE_DEG {
                 log::debug!(
                     "Target {}: rejecting update - turn {:.1}° at {:.1} m/s (Kalman)",
                     self.id,
@@ -2820,6 +2832,27 @@ mod tests {
              but {} target(s) remain",
             tracker.active_count()
         );
+    }
+
+    #[test]
+    fn a_step_back_within_the_echoes_uncertainty_is_no_turn() {
+        // A confirmed target making 30 m a sweep east, whose next echo lies
+        // 30 m west of the last: a reversal by the course between the two,
+        // but each is only good to 25 m.
+        let lon_step = 30.0 / meters_per_degree_longitude(&52.0);
+        let echo = |i: f64, time: u64, sigma: f64| {
+            let mut candidate = make_candidate(52.0, 4.0 + lon_step * i, time);
+            candidate.position_covariance = PositionCovariance::isotropic(sigma * sigma);
+            candidate
+        };
+        let mut tracker = TargetTracker::new_merged();
+        for i in 0..10u64 {
+            tracker.process_candidate(echo(i as f64, i * 3000, 5.0));
+        }
+        assert!(tracker.get_target(1).unwrap().confirmed);
+
+        let result = tracker.process_candidate(echo(8.0, 30_000, 25.0));
+        assert!(matches!(result, ProcessResult::Updated(1)));
     }
 
     #[test]
