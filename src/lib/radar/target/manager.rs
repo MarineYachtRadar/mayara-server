@@ -955,15 +955,15 @@ fn blob_to_polar(blob: &CompletedBlob, ctx: &SpokeContext) -> Option<(f64, f64)>
     // Heading offset = ctx.bearing - ctx.angle (in spokes)
     // True bearing of blob = blob.center_spoke + heading_offset
     let heading_offset = spoke_true_bearing as i32 - ctx.angle as i32;
-    let blob_true_bearing = (blob.center_spoke as i32 + heading_offset)
-        .rem_euclid(ctx.spokes_per_revolution as i32) as u16;
+    let blob_true_bearing =
+        (blob.center_spoke + heading_offset as f64).rem_euclid(ctx.spokes_per_revolution as f64);
 
     // Convert true bearing from spokes to radians
-    let bearing_rad = (blob_true_bearing as f64 / ctx.spokes_per_revolution as f64) * TAU;
+    let bearing_rad = (blob_true_bearing / ctx.spokes_per_revolution as f64) * TAU;
 
     // Calculate distance from pixel position
     let distance_m = if ctx.spoke_len > 0 {
-        (blob.center_pixel as f64 / ctx.spoke_len as f64) * ctx.range as f64
+        (blob.center_pixel / ctx.spoke_len as f64) * ctx.range as f64
     } else {
         0.0
     };
@@ -1168,8 +1168,8 @@ mod tests {
         CompletedBlob {
             contour: vec![(center_spoke, center_pixel)],
             all_pixels: vec![(center_spoke, center_pixel)],
-            center_spoke,
-            center_pixel,
+            center_spoke: center_spoke as f64,
+            center_pixel: center_pixel as f64,
             spoke_extent: 1,
             pixel_extent: 1,
             size_meters,

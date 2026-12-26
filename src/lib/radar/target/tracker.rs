@@ -62,7 +62,7 @@ pub(super) const MIN_UPDATES_FOR_TRACKING: u32 = 6;
 /// (#849), mostly strays by 2 to 4. Scored on the recordings in
 /// `tests/arpa`: a higher limit lets more of those through, a lower one
 /// starts to delay real vessels.
-const MAX_MISFIT_SIGMAS: f64 = 1.0;
+const MAX_MISFIT_SIGMAS: f64 = 0.9;
 
 /// Minimum number of updates before a target can be considered stationary.
 ///

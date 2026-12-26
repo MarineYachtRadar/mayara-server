@@ -214,15 +214,15 @@ impl SpokeArc {
     /// at an edge, the mean moves by that pixel's share of the whole. Spokes
     /// are averaged as offsets from the arc's start, which is what makes the
     /// mean right for a blob that straddles spoke 0.
-    fn mean_position(&self, blob: &BlobInProgress, spokes_per_revolution: u16) -> (u16, usize) {
+    fn mean_position(&self, blob: &BlobInProgress, spokes_per_revolution: u16) -> (f64, f64) {
         let revolution = spokes_per_revolution as u32;
         let count = blob.pixels.len() as f64;
         let (spoke_offsets, pixels) = blob.pixels.iter().fold((0.0, 0.0), |(s, p), px| {
             let offset = (px.spoke as u32 + revolution - self.start as u32) % revolution;
             (s + offset as f64, p + px.pixel as f64)
         });
-        let spoke = (self.start as u32 + (spoke_offsets / count).round() as u32) % revolution;
-        (spoke as u16, (pixels / count).round() as usize)
+        let spoke = (self.start as f64 + spoke_offsets / count) % revolution as f64;
+        (spoke, pixels / count)
     }
 }
 
@@ -232,8 +232,8 @@ pub struct CompletedBlob {
     pub contour: Vec<(u16, usize)>,
     /// All pixels in the blob (for debug visualization)
     pub all_pixels: Vec<(u16, usize)>,
-    pub center_spoke: u16,
-    pub center_pixel: usize,
+    pub center_spoke: f64,
+    pub center_pixel: f64,
     /// Width of the blob in spokes, wrap-aware. Sets how well the centroid's
     /// bearing is known, which at range dominates its position uncertainty.
     pub spoke_extent: u16,
@@ -765,7 +765,10 @@ impl BlobDetector {
                     blob.pixels.iter().map(|p| (p.spoke, p.pixel)).collect();
                 let (center_spoke, center_pixel) =
                     spoke_arc.mean_position(&blob, self.spokes_per_revolution);
-                let in_guard_zones = self.check_guard_zones(center_spoke, center_pixel);
+                let in_guard_zones = self.check_guard_zones(
+                    center_spoke.round() as u16 % self.spokes_per_revolution,
+                    center_pixel.round() as usize,
+                );
                 completed.push(CompletedBlob {
                     contour,
                     all_pixels,
@@ -928,7 +931,7 @@ mod tests {
         blob
     }
 
-    fn mean_position(pixels: &[(u16, usize)], spokes_per_revolution: u16) -> (u16, usize) {
+    fn mean_position(pixels: &[(u16, usize)], spokes_per_revolution: u16) -> (f64, f64) {
         let blob = blob_from_pixels(pixels);
         SpokeArc::from_blob(&blob, spokes_per_revolution, &mut Vec::new())
             .mean_position(&blob, spokes_per_revolution)
@@ -940,11 +943,11 @@ mod tests {
         let mut pixels: Vec<(u16, usize)> = (100..103)
             .flat_map(|s| (50..53).map(move |p| (s, p)))
             .collect();
-        assert_eq!(mean_position(&pixels, 1024), (101, 51));
+        assert_eq!(mean_position(&pixels, 1024), (101.0, 51.0));
         // One more pixel far out on one spoke stretches the extent to twice
         // its length, whose middle would be pixel 53.
         pixels.push((101, 56));
-        assert_eq!(mean_position(&pixels, 1024), (101, 52));
+        assert_eq!(mean_position(&pixels, 1024), (101.0, 51.5));
     }
 
     #[test]
@@ -952,7 +955,7 @@ mod tests {
         // Three pixels on 1023 and one on each of 0 and 1: the mean offset
         // from 1023 is 3/5 of a spoke.
         let pixels = [(1023, 10), (1023, 11), (1023, 12), (0, 11), (1, 11)];
-        assert_eq!(mean_position(&pixels, 1024), (0, 11));
+        assert_eq!(mean_position(&pixels, 1024), (1023.6, 11.0));
     }
 
     /// Maximum return intensity for a 4-bit pixel, well above the test
