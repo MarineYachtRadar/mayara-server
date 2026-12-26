@@ -16,14 +16,16 @@ plotter.
 | Garmin                | `--emulate garmin`    | GMR 18 xHD      | GPSMAP 723xsv                   |
 | Simrad, B&G, Lowrance | `--emulate navico`    | Broadband 3G    | B&G Vulcan 12                   |
 | Raymarine             | `--emulate raymarine` | Quantum Q24C    | Axiom+ 7 RV, LightHouse 4.11.16 |
+| Furuno, TimeZero      | `--emulate furuno`    | DRS4DL+         | TimeZero Professional           |
 
 Radars that were shown on a real plotter this way, and what was checked:
 
-| Radar              | Garmin GPSMAP 723xsv | B&G Vulcan 12                               | Raymarine Axiom+ 7 RV                       |
-| ------------------ | -------------------- | ------------------------------------------- | ------------------------------------------- |
-| Mayara's emulator  | picture, controls    | picture, controls                           | not tried                                   |
-| Garmin Fantom 18x  | its own plotter      | picture, controls, distance of fixed echoes | picture, controls, distance of fixed echoes |
-| Furuno DRS2D-NXT   | not tried            | picture, distance of fixed echoes           | not tried                                   |
+| Radar             | Garmin GPSMAP 723xsv | B&G Vulcan 12                               | Raymarine Axiom+ 7 RV                       | TimeZero Professional                       |
+| ----------------- | -------------------- | ------------------------------------------- | ------------------------------------------- | ------------------------------------------- |
+| Mayara's emulator | picture, controls    | picture, controls                           | not tried                                   | not tried                                   |
+| Garmin Fantom 18x | its own plotter      | picture, controls, distance of fixed echoes | picture, controls, distance of fixed echoes | not tried                                   |
+| Furuno DRS2D-NXT  | not tried            | picture, distance of fixed echoes           | not tried                                   | its own display                             |
+| Navico 4G         | not tried            | its own plotter                             | not tried                                   | picture, controls, distance of fixed echoes |
 
 Any other combination is expected to work and has not been tried.
 
@@ -435,3 +437,129 @@ be transmitting: press Transmit on the plotter.
 Run `mayara-server -v` and watch for `Quantum command:` lines. They log the
 command received, the control it was translated into, and any reason the
 radar refused it.
+
+# Furuno and TimeZero
+
+`--emulate furuno` makes Mayara pose as a DRS4DL+ radome, the plainest radar
+TimeZero and the NavNet displays know: one range and no Target Analyzer.
+
+## What you need
+
+- An address on the Furuno network, `172.31.x.x` with netmask `255.255.0.0`,
+  on the interface the display is reachable through. Furuno equipment numbers
+  itself in that network and a display connects to the radar's address, so
+  without such an address Mayara does not start the emulation, and says so.
+
+- TCP ports 10010 and 10100 and UDP port 10010 free on that address, and
+  open in the host's firewall: unlike a plotter of the other brands, a Furuno
+  display works its radar over a TCP connection it opens itself.
+
+- TimeZero on another computer than Mayara. TimeZero does not connect to a
+  radar at its own address.
+
+The log says which radar is shown and from where:
+
+```text
+nav1234: shown to Furuno displays as a DRS4DL+ on 172.31.3.150
+```
+
+The display lists the radar under the host name `MAYARA` and shows it as a
+`DRS4DL`. In TimeZero, choose it under **Options > Radar > Radar Initial
+Setup > Radar Host**.
+
+A Furuno display keeps one entry for a host name. Run no second Mayara on
+the same Furuno network while one poses as a radar: it announces itself
+under the same name and takes the radar's place in the list.
+
+## What the display shows
+
+| Control      | Effect on the source radar                                    |
+| ------------ | ------------------------------------------------------------- |
+| Transmit     | Standby / Transmit                                            |
+| Range        | Range, snapped by the radar to the nearest range it supports  |
+| Gain         | Gain, manual or automatic                                     |
+| Sea clutter  | Sea clutter, manual or automatic                              |
+| Rain clutter | Rain clutter level; 0 is off                                  |
+
+The display's other radar settings — interference rejection, echo stretch,
+tuning, antenna height, sector blanking, bearing alignment and the rest — are
+not passed on and are not answered. Use Mayara's GUI or the Signal K API for
+what the radar has of those.
+
+Ranges come from Furuno's own table, 1/16 NM to 120 NM, in the unit the
+display is set to. The radar picks whatever it supports that is closest, and
+the display is told the table range nearest to that. Every spoke is scaled
+to the range the display was told, so echoes stay at their true distance
+also where the two do not line up.
+
+Moving targets from a Doppler radar are drawn as strong echoes.
+
+The heading goes with the picture when Mayara has one, from the radar or
+from the boat's navigation data. Without it TimeZero shows "No Heading
+received from Radar" and draws the picture head-up.
+
+The display is told that no sector is blanked, whatever the radar's own
+no-transmit sectors are.
+
+While gain or sea clutter is automatic, TimeZero shows the level the radar
+has stored for manual use, not what the radar is doing.
+
+## What works with which radar
+
+What each radar gives a Furuno display. The table follows from what Mayara
+can do with each radar; on a display only the Navico 4G has been tried.
+
+Every radar: **Transmit** and **Standby** work, a range chosen on the display
+gives the radar's nearest, and moving-target colours are not shown.
+
+| Radar | Gain | Sea clutter | Rain clutter | Picture |
+| ----- | ---- | ----------- | ------------ | ------- |
+| Navico BR24, 3G, 4G | manual, auto | manual, auto | level | 16 levels of echo strength |
+| Navico HALO | manual, auto | manual, auto | level | 16 levels; moving targets as strong echoes |
+| Raymarine Quantum, Cyclone | manual, auto | manual, auto | level; 0 switches it off | coarse: 250 spokes a turn; moving targets as strong echoes |
+| Raymarine RD, HD, Magnum, open array | manual, auto | manual, auto | level; 0 switches it off | full |
+| Garmin HD | manual, auto | manual, auto | level | every echo equally strong: the radar sends one bit a sample |
+| Garmin xHD, Fantom | manual, auto | manual, auto | level | full; moving targets as strong echoes |
+| Koden | manual, auto | manual, auto | level | full |
+| ONWA KRA-1009 | manual only | manual only | level | full |
+| Built-in emulator | manual, auto | manual, auto | level | full |
+| Furuno | not emulated: the display shows a Furuno radar as it is | | | |
+
+Limits that apply to several radars:
+
+- **Two ranges.** A radar with two ranges (Navico 4G and HALO, Garmin Fantom)
+  shows one of them, the one named with `--emulate-radar`. What the display
+  asks of a second range is not answered.
+- **Sea clutter modes.** Harbor and offshore on a Navico 4G, the sea state on
+  a HALO, and the automatic modes of a Koden stay as they are set on the
+  radar. The display only switches between manual and automatic.
+- **Automatic gain or sea clutter on a radar without it.** The display still
+  offers it; an ONWA refuses it.
+- **Rain clutter.** Automatic rain clutter cannot be chosen from the display,
+  and any rain clutter change from it is a manual level.
+- **ONWA warm-up.** The radar refuses Transmit for its first 100 seconds.
+- **Koden.** Levels run to 99, so 100% is shown as 99%.
+
+## Troubleshooting
+
+**The display never finds the radar.**
+A display shows the radar it had selected before until another is chosen;
+look for `MAYARA` in its list of radar hosts. Check the log for `shown to Furuno displays as a DRS4DL+ on …`. If it says
+there is no address on the Furuno network, give the interface one. Otherwise
+confirm the radar names itself on the right interface, once every 16 seconds
+and whenever a display asks:
+
+```sh
+sudo tcpdump -i <interface> udp port 10010 and src host <mayara's address>
+```
+
+**The radar is found but stays blank.**
+The log says `DRS4DL: display <address> connected` when a display opens its
+command connection; without that line the display cannot reach TCP ports
+10010 and 10100 on Mayara's address. Beyond that, the source radar has to be
+transmitting.
+
+**A control does nothing.**
+Run `mayara-server -v` and watch for `DRS4DL command:` lines. They log the
+line received, the control it was translated into, and any reason the radar
+refused it.

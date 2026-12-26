@@ -72,6 +72,38 @@ pub(super) fn resample(samples: &[u8], intensity: &[u8; 256], len: usize) -> Vec
         .collect()
 }
 
+/// Map `samples`, which cover `spoke_range_m`, onto `len` samples of which
+/// the first `within` cover `range_m`.
+///
+/// A plotter that draws a spoke by how many of its samples fall within the
+/// range it shows gets echoes at their true distance this way, whatever
+/// distance the radar's own spokes cover. Where the radar's spoke ends
+/// before the plotter's does, the rest is empty.
+pub(super) fn rescale(
+    samples: &[u8],
+    intensity: &[u8; 256],
+    spoke_range_m: u32,
+    range_m: u32,
+    len: usize,
+    within: usize,
+) -> Vec<u8> {
+    let mut scaled = vec![0; len];
+    // How many of the radar's samples the plotter's spoke reaches over.
+    let wanted = (samples.len() as u64 * range_m as u64 * len as u64)
+        .checked_div(spoke_range_m as u64 * within as u64)
+        .unwrap_or_default() as usize;
+    if wanted == 0 {
+        return scaled;
+    }
+    if wanted <= samples.len() {
+        scaled.copy_from_slice(&resample(&samples[..wanted], intensity, len));
+    } else {
+        let covered = len * samples.len() / wanted;
+        scaled[..covered].copy_from_slice(&resample(samples, intensity, covered));
+    }
+    scaled
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

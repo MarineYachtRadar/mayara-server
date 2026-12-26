@@ -15,7 +15,7 @@ use super::{LocatorId, RadarLocator};
 mod command;
 mod heading;
 mod own_ship;
-mod protocol;
+pub(crate) mod protocol;
 mod relay;
 mod report;
 mod settings;
@@ -429,17 +429,29 @@ impl FurunoLocator {
     }
 }
 
+/// What the locator sends to find radars and make itself known.
+///
+/// A Furuno device keeps one entry for a name and one for an address, the
+/// last sender winning. Posing as a Furuno radar, mayara is known by that
+/// radar's announcement, which its own would replace.
+fn locator_packets(args: &Cli) -> Vec<&'static [u8]> {
+    let mut packets = vec![
+        REQUEST_BEACON_PACKET.as_slice(),
+        REQUEST_MODEL_PACKET.as_slice(),
+    ];
+    if args.emulate != Some(crate::output::EmulateBrand::Furuno) {
+        packets.push(ANNOUNCE_MAYARA_PACKET.as_slice());
+    }
+    packets
+}
+
 pub(super) fn new(args: &Cli, addresses: &mut Vec<LocatorAddress>) {
     if !addresses.iter().any(|i| i.id == LocatorId::Furuno) {
         addresses.push(LocatorAddress::new(
             LocatorId::Furuno,
             &BEACON_ADDRESS,
             Brand::Furuno,
-            vec![
-                REQUEST_BEACON_PACKET.as_slice(),
-                REQUEST_MODEL_PACKET.as_slice(),
-                ANNOUNCE_MAYARA_PACKET.as_slice(),
-            ],
+            locator_packets(args),
             Box::new(FurunoLocator::new(args.clone())),
         ));
     }
@@ -447,6 +459,19 @@ pub(super) fn new(args: &Cli, addresses: &mut Vec<LocatorAddress>) {
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser as _;
+
+    #[test]
+    fn mayara_is_not_announced_as_a_client_while_it_poses_as_a_radar() {
+        let plain = crate::Cli::parse_from(["mayara"]);
+        assert_eq!(super::locator_packets(&plain).len(), 3);
+
+        let posing = crate::Cli::parse_from(["mayara", "--emulate", "furuno"]);
+        let packets = super::locator_packets(&posing);
+        assert_eq!(packets.len(), 2);
+        assert!(!packets.contains(&super::ANNOUNCE_MAYARA_PACKET.as_slice()));
+    }
+
     use super::{
         BEACON_REPORT_HEADER, BEACON_REPORT_LENGTH_MIN, FurunoRadarModelReport, FurunoRadarReport,
         MODEL_REPORT_LENGTH, login_reply_port,
