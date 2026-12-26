@@ -261,6 +261,11 @@ impl KodenReportReceiver {
         }
     }
 
+    /// The radar is past its warm-up: no time is left of it.
+    fn warmed_up(&mut self) {
+        self.common.set_value_enabled(&ControlId::WarmupTime, 0, 0);
+    }
+
     fn process_control_response(&mut self, data: &[u8]) {
         if data.len() < 3 || data[data.len() - 1] != PACKET_END {
             return;
@@ -268,9 +273,14 @@ impl KodenReportReceiver {
 
         match data[1] {
             RESP_WARMUP => {
+                // Without a value, the byte read would be the packet's end.
+                if data.len() < RESP_WARMUP_LENGTH {
+                    return;
+                }
                 let seconds = data[2];
                 if seconds == WARMUP_COMPLETE {
                     log::info!("{}: Warmup complete, standby", self.common.key);
+                    self.warmed_up();
                     let _ = self.common.info.controls.set(
                         &ControlId::Power,
                         Power::Standby as u32 as f64,
@@ -283,6 +293,8 @@ impl KodenReportReceiver {
                         seconds / 60,
                         seconds % 60
                     );
+                    self.common
+                        .set_value_enabled(&ControlId::WarmupTime, seconds, 1);
                     let _ = self.common.info.controls.set(
                         &ControlId::Power,
                         Power::Preparing as u32 as f64,
@@ -443,6 +455,8 @@ impl KodenReportReceiver {
             }
             CMD_TRANSMISSION_MODE => {
                 if data.len() == 4 {
+                    // The radar may have said so in a packet that was lost.
+                    self.warmed_up();
                     if data[2] == WIRE_TRUE {
                         log::info!("{}: Transmitting", self.common.key);
                         let _ = self.common.info.controls.set(
@@ -621,6 +635,7 @@ impl KodenReportReceiver {
             return;
         }
 
+        self.warmed_up();
         // Mark as transmitting
         let _ =
             self.common
@@ -722,6 +737,60 @@ mod tests {
             super::super::settings::new(id, tx, &args)
         });
         KodenReportReceiver::new(&args, SharedRadars::new(), info)
+    }
+
+    #[test]
+    fn the_warm_up_time_left_is_reported_while_the_radar_warms_up() {
+        let mut receiver = receiver();
+        let controls = receiver.common.info.controls.clone();
+        let warmup = || controls.get(&ControlId::WarmupTime).unwrap();
+        let power = || controls.get(&ControlId::Power).unwrap().value;
+
+        receiver.process_control_response(&[CONTROL_PREFIX, RESP_WARMUP, 115, PACKET_END]);
+        assert_eq!(warmup().value, Some(115.));
+        assert_eq!(warmup().enabled, Some(true));
+        assert_eq!(power(), Some(Power::Preparing as u32 as f64));
+
+        receiver.process_control_response(&[
+            CONTROL_PREFIX,
+            RESP_WARMUP,
+            WARMUP_COMPLETE,
+            PACKET_END,
+        ]);
+        assert_eq!(warmup().value, Some(0.));
+        assert_eq!(warmup().enabled, Some(false));
+        assert_eq!(power(), Some(Power::Standby as u32 as f64));
+    }
+
+    #[test]
+    fn a_warm_up_report_without_a_time_is_ignored() {
+        let mut receiver = receiver();
+        let controls = receiver.common.info.controls.clone();
+        let before = controls.get(&ControlId::WarmupTime).unwrap().enabled;
+
+        receiver.process_control_response(&[CONTROL_PREFIX, RESP_WARMUP, PACKET_END]);
+        assert_eq!(
+            controls.get(&ControlId::WarmupTime).unwrap().enabled,
+            before
+        );
+    }
+
+    #[test]
+    fn a_radar_that_transmits_is_past_its_warm_up() {
+        let mut receiver = receiver();
+        let controls = receiver.common.info.controls.clone();
+        receiver.process_control_response(&[CONTROL_PREFIX, RESP_WARMUP, 115, PACKET_END]);
+
+        // The report that ends the warm-up was lost.
+        receiver.process_status_response(&[
+            STATUS_PREFIX,
+            CMD_TRANSMISSION_MODE,
+            WIRE_TRUE,
+            PACKET_END,
+        ]);
+        let warmup = controls.get(&ControlId::WarmupTime).unwrap();
+        assert_eq!(warmup.value, Some(0.));
+        assert_eq!(warmup.enabled, Some(false));
     }
 
     /// An MDS-51R's ranges: 1/8 NM rounded down so it is not taken as 1/4,

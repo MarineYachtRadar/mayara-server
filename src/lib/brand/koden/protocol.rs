@@ -97,6 +97,9 @@ pub(crate) const RESP_WARMUP: u8 = b'a';
 pub(crate) const RESP_ERROR: u8 = b'e';
 pub(crate) const RESP_POWER: u8 = b'p';
 
+/// Length of an `&a` packet: prefix, `a`, the time left, end.
+pub(crate) const RESP_WARMUP_LENGTH: usize = 4;
+
 /// Warmup-complete sentinel (byte 2 of `&a` packet).
 pub(crate) const WARMUP_COMPLETE: u8 = 0x11;
 

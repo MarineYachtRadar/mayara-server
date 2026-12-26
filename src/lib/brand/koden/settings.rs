@@ -29,6 +29,11 @@ pub(crate) fn new(
         .read_only(true)
         .build(&mut controls);
 
+    new_numeric(ControlId::WarmupTime, 0., 255.)
+        .has_enabled()
+        .read_only(true)
+        .build(&mut controls);
+
     new_auto(ControlId::Gain, 0., MAX_LEVEL, HAS_AUTO_NOT_ADJUSTABLE).build(&mut controls);
     new_auto(ControlId::Sea, 0., MAX_LEVEL, HAS_AUTO_NOT_ADJUSTABLE).build(&mut controls);
     new_numeric(ControlId::Rain, 0., MAX_LEVEL).build(&mut controls);
