@@ -97,6 +97,9 @@ enum Verdict {
 struct Selection {
     found: Vec<String>,
     shown: Option<String>,
+    /// Counts the times a radar was chosen. A radar found again has the same
+    /// key but new controls, and this tells the two apart.
+    choice: u64,
 }
 
 impl Selection {
@@ -105,8 +108,7 @@ impl Selection {
             if named != key || self.shown.is_some() {
                 return Verdict::Pass;
             }
-            self.shown = Some(key.to_string());
-            return Verdict::Show;
+            return self.choose(key);
         }
 
         if !self.found.iter().any(|k| k == key) {
@@ -119,8 +121,18 @@ impl Selection {
         if self.shown.is_some() {
             return Verdict::Pass;
         }
+        self.choose(key)
+    }
+
+    fn choose(&mut self, key: &str) -> Verdict {
         self.shown = Some(key.to_string());
+        self.choice += 1;
         Verdict::Show
+    }
+
+    /// Whether the radar chosen as number `choice` is still the one to show.
+    fn is_choice(&self, choice: u64) -> bool {
+        self.shown.is_some() && self.choice == choice
     }
 
     /// The radar is gone. Returns whether it was the one shown.
@@ -217,7 +229,8 @@ pub(crate) fn start(info: &RadarInfo, radars: &SharedRadars, subsys: &SubsystemH
             if state.winding_down().is_empty() {
                 state.launch(brand, info, radars, subsys);
             } else {
-                restart(brand, info.clone(), radars.clone(), subsys);
+                let choice = state.selection.choice;
+                restart(brand, info.clone(), radars.clone(), choice, subsys);
             }
         }
         Verdict::Ambiguous(found) => {
@@ -231,9 +244,17 @@ pub(crate) fn start(info: &RadarInfo, radars: &SharedRadars, subsys: &SubsystemH
     }
 }
 
-/// Show `info` once the retired emulations have ended, unless it stopped
-/// being the radar to show while they did.
-fn restart(brand: EmulateBrand, info: RadarInfo, radars: SharedRadars, subsys: &SubsystemHandle) {
+/// Show `info`, chosen as number `choice`, once the retired emulations have
+/// ended, unless it stopped being the radar to show while they did. That
+/// includes the same radar found again: `info` then holds controls nothing
+/// listens to any more.
+fn restart(
+    brand: EmulateBrand,
+    info: RadarInfo,
+    radars: SharedRadars,
+    choice: u64,
+    subsys: &SubsystemHandle,
+) {
     let key = info.key();
     subsys.start(SubsystemBuilder::new(
         format!("{key}/Emulate"),
@@ -246,9 +267,7 @@ fn restart(brand: EmulateBrand, info: RadarInfo, radars: SharedRadars, subsys: &
                     };
                     let winding_down = state.winding_down();
                     if winding_down.is_empty() {
-                        if state.selection.shown.as_deref() == Some(key.as_str())
-                            && state.running.is_none()
-                        {
+                        if state.selection.is_choice(choice) && state.running.is_none() {
                             state.launch(brand, &info, &radars, s);
                         }
                         break;
@@ -346,6 +365,23 @@ mod tests {
         .handle_shutdown_requests(Duration::from_secs(1))
         .await
         .unwrap();
+    }
+
+    /// A restart waiting for the old emulation holds the radar as it was
+    /// found then. Found again meanwhile, only the newer one may start.
+    #[test]
+    fn a_radar_found_again_is_another_choice() {
+        let mut selection = Selection::default();
+        assert_eq!(selection.offer("nav1", None), Verdict::Show);
+        let first = selection.choice;
+        assert!(selection.is_choice(first));
+
+        assert!(selection.forget("nav1"));
+        assert!(!selection.is_choice(first), "none is shown");
+
+        assert_eq!(selection.offer("nav1", None), Verdict::Show);
+        assert!(!selection.is_choice(first));
+        assert!(selection.is_choice(selection.choice));
     }
 
     #[test]
