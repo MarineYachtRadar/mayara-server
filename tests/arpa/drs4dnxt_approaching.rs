@@ -47,6 +47,7 @@ const VOYAGE: rig::Voyage = rig::Voyage {
     // Range A shows 2,778 m.
     in_view_m: 2700.0,
     in_view_deg: None,
+    delay_from_under_way: false,
     fixed_heading_deg: None,
 };
 
