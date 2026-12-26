@@ -218,5 +218,4 @@ echoes on a B&G Vulcan, and the same for a real 4G.
 
 A second mayara started with `--brand navico` finds the emulated radar as a
 "3G" and shows its picture and settings, which makes a quick check without a
-plotter. Do not check distances that way while `brand::navico::report` reads
-the range fields at 512 to the metre: it puts every echo 2.4% short.
+plotter.
