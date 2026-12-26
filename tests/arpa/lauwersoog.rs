@@ -5,7 +5,8 @@
 //! on every run (#1030).
 //!
 //! The scored vessels lie moored within range for part of each capture, where
-//! Doppler cannot acquire them: `delay_s` and `coverage` count that time too.
+//! Doppler cannot acquire them: `delay_s` counts from when a vessel gets
+//! under way, while `coverage` counts her time at the berth too.
 
 #[path = "rig.rs"]
 mod rig;
@@ -45,6 +46,7 @@ const fn voyage(
         in_view_m: 6300.0,
         // The radar does not transmit from 77° round to 248°.
         in_view_deg: Some((248.0, 77.0)),
+        delay_from_under_way: true,
         fixed_heading_deg: None,
     }
 }

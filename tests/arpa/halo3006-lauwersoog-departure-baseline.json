@@ -6,7 +6,7 @@
   "land.track_ids": 3.0,
   "land.track_seconds": 321.963,
   "monnik.coverage": 1.0,
-  "monnik.delay_s": 269.716,
+  "monnik.delay_s": 219.716,
   "monnik.position_error_m": 89.16608752349734,
   "monnik.settled_cog_error_deg": 3.1173375577968647,
   "monnik.settled_sog_error_ms": 0.238060423835865,
