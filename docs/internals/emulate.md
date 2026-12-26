@@ -275,3 +275,70 @@ A second mayara started with `--brand raymarine` finds the emulated radar as
 a "Quantum Q24C" and shows its picture and settings, which makes a quick
 check without a plotter.
 
+# Furuno: a DRS4DL+
+
+`src/lib/output/furuno/` poses as a DRS4DL+ radome: one range and no Target
+Analyzer, on the network Furuno equipment numbers itself on, `172.31.0.0/16`.
+
+| Module       | Direction | Endpoint                 | Contents                          |
+| ------------ | --------- | ------------------------ | --------------------------------- |
+| `beacon.rs`  | in/out    | `172.31.255.255:10010`   | the radar's name and model        |
+| `command.rs` | in        | own address, TCP `10010` | login: says where commands go     |
+| `command.rs` | in/out    | own address, TCP `10100` | `$S` and `$R` in, `$N` out        |
+| `spokes.rs`  | out       | `239.255.0.2:10024`      | frames of up to eight spokes      |
+
+A Furuno display works its radar over TCP, which the other brands do not, so
+the emulation is a server: every display has a connection of its own, and a
+`Connection` keeps what that display was last told.
+
+**Beacons.** The name report goes out every 16 seconds and when asked for;
+the 170-byte model report only when asked. Both are a real radome's, compared
+in tests, with `MAYARA` as the host name (a radome says `RADAR`), `DRS4DL` as
+the model and a hardware address made from mayara's own. The name report
+ends in the functions the host offers; function 1, radar, is what puts a
+host in a display's list of radars. mayara's Furuno locator sends the same
+requests, so they do not count as a display being there.
+
+A Furuno device keeps one entry for a host name and one for an address, the
+last sender winning. So the locator does not send its own `MAYARA`
+announcement while mayara poses as a Furuno radar, and a second mayara on
+the network would take the emulated radar's place in a display's list.
+
+**Login.** A display quotes Furuno's copyright line at TCP port 10010 and is
+answered with the port commands are taken on, as an offset from 10000.
+
+**Commands.** Lines of text, `$S` to set, `$R` to ask, `$N` for what the
+radar reports; the number after the letter says what, and is the same for all
+three. A radar speaks first, with the part number a display takes the model
+from (`$N96,0359367-01.03`). A set is passed on to the source radar and
+echoed as a report; power (`69`), range (`62`), gain (`63`), sea (`64`) and
+rain (`65`) are, the rest is ignored. Once a second a connection compares the
+radar's state with what it last told its display and reports what changed,
+which covers changes made from anywhere. Lines about a second range are left
+unanswered: a DRS4DL+ has one. The sector blanking request (`77`) is
+answered with no sector and the hour counters (`8E`, `8F`) with the source
+radar's, because TimeZero otherwise keeps showing those of the radar it
+showed before; the 130 or so other settings TimeZero
+asks for every five seconds go unanswered, which it tolerates.
+
+A display can stay silent for half a minute, longer than `PlotterWatch`
+waits, so an open command connection is what counts as a display listening.
+
+**Ranges.** A range is a place in a table, with the unit the table is in
+(nautical miles, kilometres, statute miles, kiloyards). The radar's range is
+reported in the unit the display last set one in.
+
+**Spokes.** Every spoke is scaled to 884 samples of which 496 lie within the
+range the frame names, a radome's own shape and the scale a display draws by.
+Runs of equal samples are shortened (encoding 3, without reference to the
+spoke before). A frame takes eight spokes, fewer when they would not fit one
+packet. A spoke that came with a bearing carries the heading, the bearing
+less the spoke's angle, and a frame says its headings are valid when all its
+spokes have one.
+
+**Open.** With a Raymarine Quantum as the source, TimeZero repeats its
+transmit line (`$S69,2`) every 15 to 20 seconds while the radar transmits,
+although every report says it does. A Navico 4G does not trigger it and
+sending more spokes a turn does not stop it. The radar's state is not
+affected. The Quantum in question had a no-transmit sector set, the 4G none;
+whether that is the cause is not established.

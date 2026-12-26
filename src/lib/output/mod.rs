@@ -23,6 +23,8 @@ use crate::radar::settings::ControlValue;
 use crate::radar::{RadarError, RadarInfo, SharedRadars};
 use crate::{Brand, network};
 
+#[cfg(feature = "furuno")]
+mod furuno;
 #[cfg(feature = "garmin")]
 mod garmin_xhd;
 #[cfg(feature = "navico")]
@@ -41,6 +43,8 @@ pub enum EmulateBrand {
     Navico,
     /// A Raymarine Quantum, for Axiom plotters
     Raymarine,
+    /// A Furuno DRS4DL+, for TimeZero and NavNet displays
+    Furuno,
 }
 
 impl EmulateBrand {
@@ -51,6 +55,7 @@ impl EmulateBrand {
             Self::Garmin => Brand::Garmin,
             Self::Navico => Brand::Navico,
             Self::Raymarine => Brand::Raymarine,
+            Self::Furuno => Brand::Furuno,
         }
     }
 }
@@ -469,6 +474,14 @@ fn spawn(
         EmulateBrand::Raymarine => {
             let _ = (info, radars, subsys);
             log::error!("--emulate raymarine: this build has no Raymarine support");
+            None
+        }
+        #[cfg(feature = "furuno")]
+        EmulateBrand::Furuno => furuno::spawn(info, radars, subsys),
+        #[cfg(not(feature = "furuno"))]
+        EmulateBrand::Furuno => {
+            let _ = (info, radars, subsys);
+            log::error!("--emulate furuno: this build has no Furuno support");
             None
         }
     }

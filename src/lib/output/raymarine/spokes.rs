@@ -14,7 +14,7 @@ use std::sync::Arc;
 use crate::brand::raymarine::protocol::{
     MSG_QUANTUM_SPOKE, QUANTUM_MAX_SPOKE_LEN, QUANTUM_SPOKES_PER_REVOLUTION, RLE_MARKER,
 };
-use crate::output::samples::{intensity_table, resample};
+use crate::output::samples::{intensity_table, rescale};
 use crate::output::stream::SpokeEncoder;
 use crate::protos::RadarMessage::radar_message::Spoke;
 use crate::radar::{Legend, RadarInfo};
@@ -38,8 +38,6 @@ const STRONGEST: u8 = 0xfd;
 /// Runs from this length on are shortened: a run takes three bytes.
 const SHORTEST_RUN: usize = 4;
 
-type Samples = [u8; QUANTUM_MAX_SPOKE_LEN];
-
 /// Turns mayara spokes into Quantum spoke packets.
 pub(super) struct Encoder {
     spokes_per_revolution: u32,
@@ -50,7 +48,7 @@ pub(super) struct Encoder {
     range_m: Option<u32>,
     /// The spoke being gathered: a radar with more than 250 spokes a turn
     /// has several that point the same way for a Quantum.
-    gathered: Option<(u16, Samples)>,
+    gathered: Option<(u16, Vec<u8>)>,
 }
 
 impl Encoder {
@@ -80,28 +78,6 @@ impl Encoder {
         ((ahead + spokes / 2) % spokes) as u16
     }
 
-    /// The samples of a spoke that covers `spoke_range_m`, at the distances
-    /// a Quantum spoke for `range_m` has them.
-    fn scaled(&self, data: &[u8], spoke_range_m: u32, range_m: u32) -> Samples {
-        let mut samples = [0; QUANTUM_MAX_SPOKE_LEN];
-        // How many of the source samples the Quantum spoke reaches over.
-        let wanted = data.len() as u64 * range_m as u64 * QUANTUM_MAX_SPOKE_LEN as u64
-            / (spoke_range_m as u64 * RETURNS_PER_RANGE as u64);
-        let wanted = wanted as usize;
-        if wanted == 0 {
-            return samples;
-        }
-        if wanted <= data.len() {
-            let scaled = resample(&data[..wanted], &self.intensity, QUANTUM_MAX_SPOKE_LEN);
-            samples.copy_from_slice(&scaled);
-        } else {
-            // The source spoke ends before the Quantum one does.
-            let len = QUANTUM_MAX_SPOKE_LEN * data.len() / wanted;
-            samples[..len].copy_from_slice(&resample(data, &self.intensity, len));
-        }
-        samples
-    }
-
     fn next_sequence(&mut self) -> u16 {
         let sequence = self.sequence;
         self.sequence = self.sequence.wrapping_add(1);
@@ -118,7 +94,8 @@ impl SpokeEncoder for Encoder {
         let azimuth = self.azimuth(spoke.angle);
         if self
             .gathered
-            .is_none_or(|(gathering, _)| gathering != azimuth)
+            .as_ref()
+            .is_none_or(|(gathering, _)| *gathering != azimuth)
         {
             if let Some((azimuth, samples)) = self.gathered.take() {
                 let sequence = self.next_sequence();
@@ -132,7 +109,14 @@ impl SpokeEncoder for Encoder {
             return;
         };
 
-        let samples = self.scaled(&spoke.data, spoke.range, range_m);
+        let samples = rescale(
+            &spoke.data,
+            &self.intensity,
+            spoke.range,
+            range_m,
+            QUANTUM_MAX_SPOKE_LEN,
+            RETURNS_PER_RANGE,
+        );
         match &mut self.gathered {
             // The strongest of the spokes that share a direction, so a buoy
             // that only one of them hit stays in the picture.
