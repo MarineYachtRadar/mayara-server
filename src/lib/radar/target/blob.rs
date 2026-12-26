@@ -125,15 +125,14 @@ impl BlobInProgress {
 }
 
 /// The smallest circular arc on the spoke domain that covers every spoke a
-/// blob touches, together with its length and center. Computed once per blob
+/// blob touches, as its first spoke and its length. Computed once per blob
 /// at completion time, not maintained incrementally.
 #[derive(Debug, Clone, Copy)]
 struct SpokeArc {
     /// Length of the arc in spokes (1..=spokes_per_revolution).
     extent: u16,
-    /// Center spoke of the arc (the spoke at `floor(extent / 2)` positions
-    /// forward from the arc's starting spoke, modulo spokes_per_revolution).
-    center: u16,
+    /// The arc's first spoke, going forward around the circle.
+    start: u16,
 }
 
 impl SpokeArc {
@@ -171,7 +170,7 @@ impl SpokeArc {
         if spokes.len() == 1 {
             return SpokeArc {
                 extent: 1,
-                center: spokes[0],
+                start: spokes[0],
             };
         }
 
@@ -202,11 +201,28 @@ impl SpokeArc {
         }
 
         let extent = spokes_per_revolution - largest_gap;
-        let arc_start = spokes[arc_start_idx];
-        let center =
-            ((arc_start as u32 + (extent as u32 / 2)) % spokes_per_revolution as u32) as u16;
+        SpokeArc {
+            extent,
+            start: spokes[arc_start_idx],
+        }
+    }
 
-        SpokeArc { extent, center }
+    /// The mean position of the blob's pixels, as (spoke, pixel).
+    ///
+    /// An echo's outline changes from sweep to sweep while its mass stays
+    /// put: the middle of its extent follows every pixel that comes or goes
+    /// at an edge, the mean moves by that pixel's share of the whole. Spokes
+    /// are averaged as offsets from the arc's start, which is what makes the
+    /// mean right for a blob that straddles spoke 0.
+    fn mean_position(&self, blob: &BlobInProgress, spokes_per_revolution: u16) -> (u16, usize) {
+        let revolution = spokes_per_revolution as u32;
+        let count = blob.pixels.len() as f64;
+        let (spoke_offsets, pixels) = blob.pixels.iter().fold((0.0, 0.0), |(s, p), px| {
+            let offset = (px.spoke as u32 + revolution - self.start as u32) % revolution;
+            (s + offset as f64, p + px.pixel as f64)
+        });
+        let spoke = (self.start as u32 + (spoke_offsets / count).round() as u32) % revolution;
+        (spoke as u16, (pixels / count).round() as usize)
     }
 }
 
@@ -747,8 +763,8 @@ impl BlobDetector {
                 let contour = self.calculate_contour(&blob);
                 let all_pixels: Vec<(u16, usize)> =
                     blob.pixels.iter().map(|p| (p.spoke, p.pixel)).collect();
-                let center_spoke = spoke_arc.center;
-                let center_pixel = (blob.min_pixel + blob.max_pixel) / 2;
+                let (center_spoke, center_pixel) =
+                    spoke_arc.mean_position(&blob, self.spokes_per_revolution);
                 let in_guard_zones = self.check_guard_zones(center_spoke, center_pixel);
                 completed.push(CompletedBlob {
                     contour,
@@ -811,7 +827,7 @@ mod tests {
         let blob = blob_from_spokes(&[42]);
         let arc = SpokeArc::from_blob(&blob, 1024, &mut Vec::new());
         assert_eq!(arc.extent, 1);
-        assert_eq!(arc.center, 42);
+        assert_eq!(arc.start, 42);
     }
 
     #[test]
@@ -819,17 +835,17 @@ mod tests {
         let blob = blob_from_spokes(&[100, 101, 102, 103, 104, 105, 106, 107, 108, 109]);
         let arc = SpokeArc::from_blob(&blob, 1024, &mut Vec::new());
         assert_eq!(arc.extent, 10);
-        assert_eq!(arc.center, 105);
+        assert_eq!(arc.start, 100);
     }
 
     #[test]
     fn spoke_arc_wraps_across_zero() {
         // Blob spans spokes 1018..=1023, 0, 1, 2 in a 1024-spoke revolution.
-        // Smallest covering arc is 9 spokes long, centered ~1022.
+        // Smallest covering arc is 9 spokes long, from 1018.
         let blob = blob_from_spokes(&[1018, 1019, 1020, 1021, 1022, 1023, 0, 1, 2]);
         let arc = SpokeArc::from_blob(&blob, 1024, &mut Vec::new());
         assert_eq!(arc.extent, 9);
-        assert_eq!(arc.center, 1022);
+        assert_eq!(arc.start, 1018);
     }
 
     #[test]
@@ -840,7 +856,7 @@ mod tests {
         let blob = blob_from_spokes(&[1020, 1021, 1022, 1023]);
         let arc = SpokeArc::from_blob(&blob, 1024, &mut Vec::new());
         assert_eq!(arc.extent, 4);
-        assert_eq!(arc.center, 1022);
+        assert_eq!(arc.start, 1020);
     }
 
     #[test]
@@ -849,7 +865,7 @@ mod tests {
         let blob = blob_from_spokes(&[0, 1, 2, 3]);
         let arc = SpokeArc::from_blob(&blob, 1024, &mut Vec::new());
         assert_eq!(arc.extent, 4);
-        assert_eq!(arc.center, 2);
+        assert_eq!(arc.start, 0);
     }
 
     #[test]
@@ -867,7 +883,7 @@ mod tests {
         );
         let arc = SpokeArc::from_blob(&blob, 1024, &mut Vec::new());
         assert_eq!(arc.extent, 3);
-        assert_eq!(arc.center, 11);
+        assert_eq!(arc.start, 10);
     }
 
     #[test]
@@ -880,12 +896,11 @@ mod tests {
         //   0    -> 5:      4 empty
         //   5    -> 8180:   8174 empty  <- largest, from 5 forward to 8180
         // So the smallest covering arc starts at 8180 and has length
-        // 8192 - 8174 = 18, wrapping through 0 to 5. Center sits 9 spokes
-        // forward of 8180, which is spoke 8189.
+        // 8192 - 8174 = 18, wrapping through 0 to 5.
         let blob = blob_from_spokes(&[8180, 8185, 8190, 0, 5]);
         let arc = SpokeArc::from_blob(&blob, 8192, &mut Vec::new());
         assert_eq!(arc.extent, 18);
-        assert_eq!(arc.center, 8189);
+        assert_eq!(arc.start, 8180);
     }
 
     #[test]
@@ -896,9 +911,48 @@ mod tests {
         let arc = SpokeArc::from_blob(&blob, 8192, &mut Vec::new());
         assert_eq!(arc.extent, 2);
         // Arc starts at 8191 (the spoke after the largest empty gap from
-        // 0 forward to 8191, which is 8190 empty slots). Center =
-        // (8191 + 1) % 8192 = 0.
-        assert_eq!(arc.center, 0);
+        // 0 forward to 8191, which is 8190 empty slots).
+        assert_eq!(arc.start, 8191);
+    }
+
+    fn blob_from_pixels(pixels: &[(u16, usize)]) -> BlobInProgress {
+        let pixel = |&(spoke, pixel): &(u16, usize)| BlobPixel {
+            spoke,
+            pixel,
+            intensity: 15,
+        };
+        let mut blob = BlobInProgress::new(0, pixel(&pixels[0]));
+        for p in &pixels[1..] {
+            blob.add_pixel(pixel(p), p.0);
+        }
+        blob
+    }
+
+    fn mean_position(pixels: &[(u16, usize)], spokes_per_revolution: u16) -> (u16, usize) {
+        let blob = blob_from_pixels(pixels);
+        SpokeArc::from_blob(&blob, spokes_per_revolution, &mut Vec::new())
+            .mean_position(&blob, spokes_per_revolution)
+    }
+
+    #[test]
+    fn a_stray_pixel_at_the_edge_barely_moves_the_position() {
+        // A 3 × 3 echo around spoke 101, pixel 51.
+        let mut pixels: Vec<(u16, usize)> = (100..103)
+            .flat_map(|s| (50..53).map(move |p| (s, p)))
+            .collect();
+        assert_eq!(mean_position(&pixels, 1024), (101, 51));
+        // One more pixel far out on one spoke stretches the extent to twice
+        // its length, whose middle would be pixel 53.
+        pixels.push((101, 56));
+        assert_eq!(mean_position(&pixels, 1024), (101, 52));
+    }
+
+    #[test]
+    fn the_position_of_an_echo_across_spoke_zero_lies_inside_it() {
+        // Three pixels on 1023 and one on each of 0 and 1: the mean offset
+        // from 1023 is 3/5 of a spoke.
+        let pixels = [(1023, 10), (1023, 11), (1023, 12), (0, 11), (1, 11)];
+        assert_eq!(mean_position(&pixels, 1024), (0, 11));
     }
 
     /// Maximum return intensity for a 4-bit pixel, well above the test

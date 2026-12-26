@@ -55,13 +55,14 @@ pub(super) const MIN_UPDATES_FOR_TRACKING: u32 = 6;
 /// steady motion before it is confirmed, as their RMS distance from the best
 /// straight track in standard deviations of measurement error.
 ///
-/// A vessel strays by measurement error alone, so by about 1, and by more
-/// than this in one window out of ten. A track that hops between the echoes
-/// of a reef or of moored boats, and so shows 20-50 knots where nothing
-/// moves (#849), mostly strays by 2 to 4. Scored on the recordings in
+/// A vessel strays by measurement error alone, and its fixes, each the mean
+/// of an echo's samples, are steadier than that error is taken to be: it
+/// mostly strays by less than 1. A track that hops between the echoes of a
+/// reef or of moored boats, and so shows 20-50 knots where nothing moves
+/// (#849), mostly strays by 2 to 4. Scored on the recordings in
 /// `tests/arpa`: a higher limit lets more of those through, a lower one
 /// starts to delay real vessels.
-const MAX_MISFIT_SIGMAS: f64 = 1.3;
+const MAX_MISFIT_SIGMAS: f64 = 1.0;
 
 /// Minimum number of updates before a target can be considered stationary.
 ///
