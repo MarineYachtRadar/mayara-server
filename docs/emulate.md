@@ -35,6 +35,10 @@ Any other combination is expected to work and has not been tried.
 A Furuno TZMAP9 showed the Navico 4G with its picture and controls. The
 distance of echoes was not measured there.
 
+A radar that is warming up is shown as warming up, with the time it still
+needs when the radar reports that: Garmin, ONWA and Raymarine magnetron radars
+do. This has not been tried on a plotter yet.
+
 ## Which radar is shown
 
 A plotter gets one emulated radar. When Mayara finds a single radar, that is
