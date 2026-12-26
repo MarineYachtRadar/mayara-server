@@ -30,10 +30,10 @@ const NO_HEADING: u16 = 0x8000;
 const HEADER_TAIL_ROTATION: [u8; 2] = [0xb6, 0x83];
 const HEADER_TAIL: [u8; 8] = [0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0xa0];
 
-/// `small_range` holds the range in quarter meters.
-const SMALL_RANGE_PER_METER: u32 = 4;
-/// With a `large_range`, the range is `large_range * small_range / 512`.
-const LARGE_RANGE_DIVISOR: u32 = 512;
+/// A spoke reaches `large_range * small_range / 500` meters. Measured on a
+/// B&G Vulcan 12: with 512 here it drew a fixed echo at 1156 m that a Garmin
+/// radar and plotter put at 1125 m.
+const RANGE_DIVISOR: u64 = 500;
 
 /// The spoke counter in the header wraps here.
 const SCAN_NUMBER_WRAP: u16 = 4096;
@@ -46,15 +46,14 @@ const STRENGTH_TO_NIBBLE_SHIFT: u8 = 4;
 
 /// The two range fields of a spoke header for a spoke reaching `meters`.
 fn range_fields(meters: u32) -> (u16, u16) {
-    let quarter_meters = meters.saturating_mul(SMALL_RANGE_PER_METER);
-    if let Ok(small) = u16::try_from(quarter_meters)
+    let scaled = meters as u64 * RANGE_DIVISOR;
+    if let Ok(small) = u16::try_from((scaled as f64 / LARGE_RANGE_UNUSED as f64).round() as u64)
         && small != u16::MAX
     {
         return (LARGE_RANGE_UNUSED, small);
     }
     // Beyond what `small_range` holds: the smallest `large_range` that
     // brings it back in reach.
-    let scaled = meters as u64 * LARGE_RANGE_DIVISOR as u64;
     let large = scaled.div_ceil(u16::MAX as u64 - 1).min(u16::MAX as u64);
     let small = (scaled / large).min(u16::MAX as u64 - 1);
     (large as u16, small as u16)
@@ -175,11 +174,7 @@ mod tests {
 
     /// The range mayara's own Navico receiver reads from these fields.
     fn decoded_range(large: u16, small: u16) -> u32 {
-        if large == LARGE_RANGE_UNUSED {
-            small as u32 / 4
-        } else {
-            large as u32 * small as u32 / 512
-        }
+        (large as u64 * small as u64 / RANGE_DIVISOR) as u32
     }
 
     #[test]
@@ -200,10 +195,11 @@ mod tests {
     #[test]
     fn a_spoke_header_is_a_3gs() {
         let mut encoder = encoder(2048);
-        let frame = frame(&mut encoder, (0..32).map(|a| spoke(a, 225, &[0; 1024])));
+        let frame = frame(&mut encoder, (0..32).map(|a| spoke(a, 230, &[0; 1024])));
 
         // The header of a real 3G spoke at this range, its counter, angle and
-        // the two bytes after the range aside.
+        // the two bytes after the range aside. Its range is 230.4 m, which
+        // whole meters only come close to.
         let real = [
             0x18, 0x02, 0x98, 0x06, 0x00, 0x44, 0x80, 0x00, 0x2c, 0x0d, 0x00, 0x80, 0x84, 0x03,
             0xb6, 0x83, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0xa0,
@@ -211,7 +207,9 @@ mod tests {
         let (header, _) = spoke_of(&frame, 5);
         assert_eq!(header[..2], real[..2]);
         assert_eq!(header[4..8], real[4..8]);
-        assert_eq!(header[10..], real[10..]);
+        assert_eq!(header[10..12], real[10..12]);
+        assert!(field(header, 12).abs_diff(field(&real, 12)) <= 2);
+        assert_eq!(header[14..], real[14..]);
         assert_eq!(field(header, 2), 5, "spoke counter");
         assert_eq!(field(header, 8), 10, "angle in 1/4096 of a turn");
     }
@@ -233,12 +231,12 @@ mod tests {
             let (large, small) = range_fields(meters);
             let read = decoded_range(large, small);
             assert!(
-                read.abs_diff(meters) <= meters / 1000,
+                read.abs_diff(meters) <= (meters / 1000).max(1),
                 "{meters} m read back as {read} m"
             );
             assert_ne!(small, u16::MAX, "0xffff means no range");
         }
-        assert_eq!(range_fields(225), (LARGE_RANGE_UNUSED, 900));
+        assert_eq!(range_fields(1389), (LARGE_RANGE_UNUSED, 5426));
     }
 
     #[test]

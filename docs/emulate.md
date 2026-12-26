@@ -16,6 +16,16 @@ plotter.
 | Garmin                | `--emulate garmin` | GMR 18 xHD      | GPSMAP 723xsv        |
 | Simrad, B&G, Lowrance | `--emulate navico` | Broadband 3G    | B&G Vulcan 12        |
 
+Radars that were shown on a real plotter this way, and what was checked:
+
+| Radar              | Garmin GPSMAP 723xsv | B&G Vulcan 12                               |
+| ------------------ | -------------------- | ------------------------------------------- |
+| Mayara's emulator  | picture, controls    | picture, controls                           |
+| Garmin Fantom 18x  | its own plotter      | picture, controls, distance of fixed echoes |
+| Furuno DRS2D-NXT   | not tried            | picture, distance of fixed echoes           |
+
+Any other combination is expected to work and has not been tried.
+
 ## Which radar is shown
 
 A plotter gets one emulated radar. When Mayara finds a single radar, that is
