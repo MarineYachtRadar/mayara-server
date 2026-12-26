@@ -1,0 +1,23 @@
+{
+  "all.ids_broadcast": 81.0,
+  "false.track_ids": 79.0,
+  "false.track_seconds": 39027.52199999999,
+  "fast.coverage": 1.0,
+  "fast.delay_s": 957.69,
+  "fast.position_error_m": 67.8976414522037,
+  "fast.settled_cog_error_deg": 1.348019690963099,
+  "fast.settled_sog_error_ms": 0.24708617802820676,
+  "fast.sog_error_at_promotion_ms": 3.318511791755574,
+  "fast.track_ids": 1.0,
+  "land.max_sog_ms": 22.238078227147533,
+  "land.track_ids": 40.0,
+  "land.track_seconds": 19964.400999999998,
+  "monnik.coverage": 0.2571428571428571,
+  "monnik.delay_s": 124.075,
+  "monnik.position_error_m": 42.18668937904528,
+  "monnik.settled_cog_error_deg": 3.326925006863561,
+  "monnik.settled_sog_error_ms": 0.1297300425437613,
+  "monnik.sog_error_at_promotion_ms": 0.3086886581293493,
+  "monnik.track_ids": 1.0,
+  "own_ship.track_ids": 0.0
+}
