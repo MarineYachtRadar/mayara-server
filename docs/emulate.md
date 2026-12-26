@@ -118,6 +118,55 @@ Garmin MotionScope — have nowhere to put that on an xHD, which knows only echo
 strength. Approaching and receding targets are drawn as strong echoes, and
 Furuno's rain classification as a moderate one.
 
+## What works with which radar
+
+What each radar gives a Garmin plotter. The table follows from what Mayara
+can do with each radar; on a plotter only the built-in emulator has been
+tried.
+
+Every radar: **Transmit** and **Standby** work, the plotter chooses ranges
+from 1/8 NM to 48 NM, and moving-target colours are not shown.
+
+| Radar | Range | Gain | Sea clutter | Rain clutter | Picture |
+| ----- | ----- | ---- | ----------- | ------------ | ------- |
+| Navico BR24, 3G, 4G | up to the radar's longest | manual, auto | off, manual, auto | off, level | full |
+| Navico HALO | up to the radar's longest | manual, auto | off, manual, auto | off, level | full; moving targets as strong echoes |
+| Furuno DRS-NXT | to 48 NM | manual, auto | off, manual, auto | off, level | full; moving targets as strong echoes, rain as moderate ones |
+| Furuno DRS, DRS X-Class, DRS4DL | to 36 NM | manual, auto | off, manual, auto | off, level | full |
+| Furuno DRS4W | to 24 NM | manual, auto | off, manual, auto | off, level | full |
+| Furuno FAR-15x3, FAR-3000 | to 48 NM | manual only | off, manual, auto | off, level | full |
+| Furuno FAR-21x7, FAR-14x7, FAR-14x6 | to 48 NM | manual only | off, manual | off, level | full |
+| Raymarine Quantum, Cyclone | to 48 NM | manual, auto | off, manual, auto | off, level; the level is kept while off | coarse: 250 spokes a turn; moving targets as strong echoes |
+| Raymarine RD, HD, Magnum, open array | to 48 NM | manual, auto | off, manual, auto | off, level; the level is kept while off | full |
+| Koden | to 48 NM; MDS-51R to 36 NM | manual, auto | off, manual, auto | off, level | full |
+| ONWA KRA-1009 | to 36 NM | manual only | off, level | off, level | full |
+| Built-in emulator | to 48 NM | manual, auto | off, manual, auto | off, level | full |
+| Garmin | not emulated: the plotter shows a Garmin radar as it is | | | | |
+
+Limits that apply to several radars:
+
+- **Range.** A range below 1/8 NM or above 48 NM cannot be chosen on the
+  plotter; a radar set to one from elsewhere is shown at 1/8 NM or 48 NM. A
+  range longer than the radar has gives the radar's longest.
+- **Two ranges.** A radar with two ranges (Navico 4G and HALO, Furuno
+  DRS-NXT) shows one of them, the one named with `--emulate-radar`.
+- **Sea clutter modes.** Harbor and offshore on a Navico 4G, the sea state
+  and the automatic offset on a HALO, and the automatic modes of a Furuno or
+  Koden stay as they are set on the radar. The plotter only switches between
+  off, manual and automatic.
+- **Rain clutter.** Where the table does not say the level is kept, off sets
+  the level to 0 and on gives 50%. Automatic rain clutter (Furuno DRS and
+  FAR-15x3, the emulator) cannot be chosen, and any rain clutter change from
+  the plotter switches it to manual.
+- **Automatic sea clutter on a radar without it.** The plotter still offers
+  it. An ONWA refuses it; on a Furuno FAR-21x7, FAR-14x7 or FAR-14x6 what the
+  radar does with it is not known.
+- **ONWA warm-up.** The radar refuses Transmit for its first 100 seconds. The
+  plotter shows it as accepted and then falls back to standby.
+- **Raymarine HD.** Mayara does not read the gain, sea and rain settings of an
+  RD-type HD radar back, so the plotter does not show the radar's real values.
+- **Koden.** Levels run to 99, so 100% is shown as 99%.
+
 ## Troubleshooting
 
 **The plotter never lists the radar.**
