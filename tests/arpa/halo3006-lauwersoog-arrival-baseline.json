@@ -3,7 +3,7 @@
   "false.track_ids": 9.0,
   "false.track_seconds": 2493.4919999999997,
   "fast.coverage": 1.0,
-  "fast.delay_s": 966.233,
+  "fast.delay_s": 166.233,
   "fast.position_error_m": 69.79591996225237,
   "fast.settled_cog_error_deg": 1.1335968736306654,
   "fast.settled_sog_error_ms": 0.29706526972706193,
