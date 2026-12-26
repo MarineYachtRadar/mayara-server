@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.21.0 (2026-12-26)
+
+<!-- Release notes generated using configuration in .github/release.yml at main -->
+
+## What's Changed
+### 🚀 Features
+* feat(garmin): set MotionScope sensitivity by @negrusti in https://github.com/MarineYachtRadar/mayara-server/pull/1016
+* feat(raymarine): log the Quantum's own targets by @negrusti in https://github.com/MarineYachtRadar/mayara-server/pull/1023
+* feat(emulator): set the picture's spokes and length by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1028
+* feat(emulate): show any radar on a Garmin chartplotter by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1033
+### 🐛 Fixes
+* fix(raymarine): draw every Quantum 2 spoke by @negrusti in https://github.com/MarineYachtRadar/mayara-server/pull/1015
+* fix(furuno): sweep smoothly, not in quarter turns by @dirkwa in https://github.com/MarineYachtRadar/mayara-server/pull/1019
+* fix(raymarine): say a Quantum works without an MFD by @dirkwa in https://github.com/MarineYachtRadar/mayara-server/pull/1020
+* fix(replay): stop drawing a circle at the edge of the range by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1032
+* fix(radar): handle spokes that do not fit the radar by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1026
+* fix(trails): keep true trails when the range changes by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1027
+### Other
+* docs(raymarine): say what each radar family needs today by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1024
+* docs(raymarine): cite the target layout's source by @negrusti in https://github.com/MarineYachtRadar/mayara-server/pull/1025
+
+## New Contributors
+* @negrusti made their first contribution in https://github.com/MarineYachtRadar/mayara-server/pull/1015
+
+**Full Changelog**: https://github.com/MarineYachtRadar/mayara-server/compare/v3.20.0...v3.21.0
+
 ## 3.20.0 (2026-12-21)
 
 <!-- Release notes generated using configuration in .github/release.yml at main -->
