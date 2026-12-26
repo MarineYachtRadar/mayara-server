@@ -101,6 +101,11 @@ async fn replay_koden_mds51r() {
                         )
                         .await;
                         common::assert_spokes(&info, &spokes);
+                        // The capture starts at power-on: by the time the
+                        // picture comes, the warm-up it counted down is over.
+                        let warmup = info.controls.get(&ControlId::WarmupTime).unwrap();
+                        assert_eq!(warmup.value, Some(0.));
+                        assert_eq!(warmup.enabled, Some(false));
                         break;
                     }
                     if tokio::time::Instant::now() > deadline {
