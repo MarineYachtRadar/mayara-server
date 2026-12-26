@@ -3408,6 +3408,11 @@ impl Control {
         self.item.automatic.is_some()
     }
 
+    /// Whether this control is switched on and off apart from its value.
+    pub fn has_enabled(&self) -> bool {
+        self.item.has_enabled
+    }
+
     /// The `auto` flag as reported to clients. Auto-capable controls (those with
     /// an automatic mode — gain, sea, rain, ...) always report a flag,
     /// defaulting to `false` when the radar has not set one, so a client never

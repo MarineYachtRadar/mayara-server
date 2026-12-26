@@ -15,11 +15,11 @@ use tokio_graceful_shutdown::SubsystemHandle;
 use crate::brand::garmin::discovery::{
     CDM_CONTROL_PORT, MSG_CDM_PRODUCT_DATA, MSG_CDM_PRODUCT_DATA_REQUEST,
 };
-use crate::brand::garmin::protocol::{CDM_HEARTBEAT_ADDRESS, GMN_HEADER_LEN, MSG_CDM_HEARTBEAT};
+use crate::brand::garmin::protocol::{CDM_HEARTBEAT_ADDRESS, MSG_CDM_HEARTBEAT};
 use crate::output::PlotterWatch;
 use crate::radar::RadarError;
 
-use super::multicast_send;
+use super::{multicast_send, parse};
 
 /// Product id of the GMR xHD, which is what makes a plotter treat the
 /// announcement as coming from a radar it knows how to drive.
@@ -165,10 +165,7 @@ fn product_data() -> Vec<u8> {
 
 /// The reply a request on the CDM control port gets, if any.
 fn reply(request: &[u8]) -> Option<Vec<u8>> {
-    let message_id = u32::from_le_bytes(request.get(..4)?.try_into().unwrap());
-    if request.len() < GMN_HEADER_LEN {
-        return None;
-    }
+    let (message_id, _) = parse(request)?;
     (message_id == MSG_CDM_PRODUCT_DATA_REQUEST).then(product_data)
 }
 
@@ -200,8 +197,12 @@ pub(super) async fn run_control(
                 let Ok((length, from)) = received else {
                     continue;
                 };
-                plotter.heard();
                 log::trace!("Garmin xHD identity: {from} sent {:02x?}", &buffer[..length]);
+                // Only what a plotter would send counts as one listening.
+                if parse(&buffer[..length]).is_none() {
+                    continue;
+                }
+                plotter.heard();
                 if let Some(reply) = reply(&buffer[..length])
                     && let Err(e) = socket.send_to(&reply, from).await
                 {
@@ -216,6 +217,7 @@ pub(super) async fn run_control(
 mod tests {
     use super::*;
     use crate::brand::garmin::discovery;
+    use crate::brand::garmin::protocol::GMN_HEADER_LEN;
 
     #[test]
     fn heartbeat_identifies_the_radar_as_a_gmr_xhd() {

@@ -26,7 +26,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio_graceful_shutdown::{SubsystemBuilder, SubsystemHandle};
 
-use crate::brand::garmin::protocol::{DATA_ADDRESS, GARMIN_NETMASK};
+use crate::brand::garmin::protocol::{DATA_ADDRESS, GMN_HEADER_LEN, REPORT_ADDRESS};
 use crate::network;
 use crate::output::{PlotterWatch, Running, stream};
 use crate::radar::settings::{ControlId, SharedControls};
@@ -114,6 +114,15 @@ impl Shared {
             .unwrap_or_default()
     }
 
+    /// Whether a control the source radar switches on and off apart from its
+    /// level is switched on. `None` for a control that only has a level.
+    fn control_enabled(&self, id: ControlId) -> Option<bool> {
+        self.controls
+            .get(&id)
+            .filter(|c| c.has_enabled())
+            .map(|c| c.enabled.unwrap_or_default())
+    }
+
     /// Range to report to the plotter, always an entry of the xHD range table.
     fn range_m(&self) -> u32 {
         // A radar that has not reported a range yet leaves the control at
@@ -147,6 +156,14 @@ fn packet(msg_id: u32, payload: &[u8]) -> Vec<u8> {
     p.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     p.extend_from_slice(payload);
     p
+}
+
+/// The message id and payload of a TLV packet, if `datagram` is one.
+fn parse(datagram: &[u8]) -> Option<(u32, &[u8])> {
+    let message_id = u32::from_le_bytes(datagram.get(0..4)?.try_into().unwrap());
+    let payload_len = u32::from_le_bytes(datagram.get(4..8)?.try_into().unwrap()) as usize;
+    let payload = datagram.get(GMN_HEADER_LEN..GMN_HEADER_LEN.checked_add(payload_len)?)?;
+    Some((message_id, payload))
 }
 
 fn packet_u8(msg_id: u32, value: u8) -> Vec<u8> {
@@ -185,42 +202,43 @@ fn multicast_send(dest: &SocketAddr, local_addr: Ipv4Addr) -> io::Result<UdpSock
     Ok(socket)
 }
 
-/// Whether `ip` is part of the Garmin Marine Network.
-fn in_garmin_network(ip: Ipv4Addr) -> bool {
-    network::match_ipv4(&ip, &GARMIN_SUBNET, &GARMIN_NETMASK)
+/// Whether `ip` is an address Garmin equipment uses: `172.16.x.x`. The rest of
+/// the network's `/12` is where a Furuno radar (`172.31`) and Docker and
+/// friends (`172.17` and up) live, on the same host or even the same NIC.
+fn is_garmin_address(ip: Ipv4Addr) -> bool {
+    ip.octets()[..2] == GARMIN_SUBNET.octets()[..2]
 }
 
-/// Local address to emulate the radar from.
-///
-/// Preferred is an address on the same NIC as the source radar: that is how a
-/// single-NIC installation is set up, and it cannot pick up a container bridge
-/// address by accident. Failing that, any address in `172.16.0.0/16` qualifies
-/// — the range Garmin devices actually use, whereas the `172.17`–`172.31` half
-/// of the `/12` is where Docker and friends live.
+/// Local address to emulate the radar from: a Garmin address on the same NIC
+/// as the source radar, which is how a single-NIC installation is set up, or
+/// failing that one on any other NIC.
 fn local_addr(radar_nic: Ipv4Addr) -> Option<Ipv4Addr> {
-    fn addresses(iface: &NetworkInterface) -> impl Iterator<Item = Ipv4Addr> + '_ {
-        iface.addr.iter().filter_map(|a| match a.ip() {
-            IpAddr::V4(ip) => Some(ip),
-            IpAddr::V6(_) => None,
-        })
-    }
-
-    let interfaces = NetworkInterface::show().ok()?;
-
-    let radar_interface = interfaces
+    let interfaces: Vec<Vec<Ipv4Addr>> = NetworkInterface::show()
+        .ok()?
         .iter()
-        .find(|iface| addresses(iface).any(|ip| ip == radar_nic));
-    if let Some(iface) = radar_interface
-        && let Some(ip) = addresses(iface).find(|ip| in_garmin_network(*ip))
-    {
-        return Some(ip);
-    }
+        .map(|iface| {
+            iface
+                .addr
+                .iter()
+                .filter_map(|a| match a.ip() {
+                    IpAddr::V4(ip) => Some(ip),
+                    IpAddr::V6(_) => None,
+                })
+                .collect()
+        })
+        .collect();
+    choose_addr(&interfaces, radar_nic)
+}
 
-    let garmin_prefix = &GARMIN_SUBNET.octets()[..2];
+/// [`local_addr`], given the addresses of each network interface.
+fn choose_addr(interfaces: &[Vec<Ipv4Addr>], radar_nic: Ipv4Addr) -> Option<Ipv4Addr> {
+    let garmin =
+        |addresses: &Vec<Ipv4Addr>| addresses.iter().copied().find(|ip| is_garmin_address(*ip));
     interfaces
         .iter()
-        .flat_map(addresses)
-        .find(|ip| ip.octets()[..2] == *garmin_prefix)
+        .find(|addresses| addresses.contains(&radar_nic))
+        .and_then(garmin)
+        .or_else(|| interfaces.iter().find_map(garmin))
 }
 
 /// Start posing as a GMR xHD that shows `info`, unless the host has no
@@ -240,10 +258,20 @@ pub(super) fn spawn(
         );
         return None;
     };
-    let spoke_socket = match multicast_send(&DATA_ADDRESS, local_addr) {
-        Ok(socket) => socket,
+    // Every socket is opened before anything is announced: a radar the
+    // plotter can command but that cannot report back, or the reverse, is
+    // worse than none.
+    let sockets = multicast_send(&DATA_ADDRESS, local_addr).and_then(|spokes| {
+        Ok((
+            spokes,
+            multicast_send(&REPORT_ADDRESS, local_addr)?,
+            command::listen(local_addr)?,
+        ))
+    });
+    let (spoke_socket, report_socket, command_socket) = match sockets {
+        Ok(sockets) => sockets,
         Err(e) => {
-            log::error!("{key}: --emulate garmin: cannot open the spoke socket: {e}");
+            log::error!("{key}: --emulate garmin: cannot open its sockets on {local_addr}: {e}");
             return None;
         }
     };
@@ -273,7 +301,7 @@ pub(super) fn spawn(
             s.start(SubsystemBuilder::new(
                 "Status",
                 async move |s: &mut SubsystemHandle| {
-                    status::run(local_addr, status_shared, echo_rx, s).await
+                    status::run(report_socket, status_shared, echo_rx, s).await
                 },
             ));
 
@@ -287,7 +315,7 @@ pub(super) fn spawn(
 
             s.start(SubsystemBuilder::new(
                 "Command",
-                async move |s: &mut SubsystemHandle| command::run(local_addr, shared, s).await,
+                async move |s: &mut SubsystemHandle| command::run(command_socket, shared, s).await,
             ));
 
             s.on_shutdown_requested().await;
@@ -329,6 +357,23 @@ pub(super) mod tests {
         for &id in automatic {
             new_auto(id, 0., 100., HAS_AUTO_NOT_ADJUSTABLE).build(&mut controls);
         }
+        SharedControls::new(
+            "test".to_string(),
+            tokio::sync::broadcast::Sender::new(1),
+            &Cli::parse_from(["mayara"]),
+            controls,
+        )
+    }
+
+    /// Controls of a radar that switches rain filtering on and off apart from
+    /// its level, as a Raymarine does.
+    pub(super) fn controls_with_rain_switch() -> SharedControls {
+        use crate::radar::settings::new_numeric;
+
+        let mut controls = HashMap::new();
+        new_numeric(ControlId::Rain, 0., 100.)
+            .has_enabled()
+            .build(&mut controls);
         SharedControls::new(
             "test".to_string(),
             tokio::sync::broadcast::Sender::new(1),
@@ -392,10 +437,40 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn garmin_network_covers_the_whole_slash_12() {
-        assert!(in_garmin_network(Ipv4Addr::new(172, 16, 2, 0)));
-        assert!(in_garmin_network(Ipv4Addr::new(172, 31, 1, 1)));
-        assert!(!in_garmin_network(Ipv4Addr::new(172, 15, 255, 255)));
-        assert!(!in_garmin_network(Ipv4Addr::new(192, 168, 1, 1)));
+    fn only_a_whole_packet_parses() {
+        assert_eq!(parse(&packet_u8(0x0919, 1)), Some((0x0919, &[1u8][..])));
+        assert_eq!(parse(&packet(0x0391, &[])), Some((0x0391, &[][..])));
+        assert_eq!(parse(&[0x19, 0x09, 0, 0]), None, "no length");
+        assert_eq!(parse(&[0x19, 0x09, 0, 0, 2, 0, 0, 0, 1]), None, "cut short");
+    }
+
+    /// A Furuno radar and the Garmin network share a NIC, and both addresses
+    /// are in `172.16.0.0/12`: only the `172.16.x.x` one is Garmin's.
+    #[test]
+    fn the_garmin_address_is_chosen_not_another_in_the_slash_12() {
+        let furuno = Ipv4Addr::new(172, 31, 254, 217);
+        let garmin = Ipv4Addr::new(172, 16, 254, 217);
+        let docker = Ipv4Addr::new(172, 17, 0, 1);
+        let lan = Ipv4Addr::new(192, 168, 1, 10);
+
+        let shared_nic = [vec![docker], vec![furuno, garmin]];
+        assert_eq!(choose_addr(&shared_nic, furuno), Some(garmin));
+
+        let own_nic = [vec![lan], vec![furuno], vec![garmin]];
+        assert_eq!(choose_addr(&own_nic, furuno), Some(garmin));
+
+        assert_eq!(choose_addr(&[vec![docker], vec![furuno]], furuno), None);
+    }
+
+    /// The radar's own NIC wins when two have a Garmin address.
+    #[test]
+    fn the_radars_own_interface_is_preferred() {
+        let radar = Ipv4Addr::new(192, 168, 1, 10);
+        let near = Ipv4Addr::new(172, 16, 3, 1);
+        let far = Ipv4Addr::new(172, 16, 9, 9);
+        assert_eq!(
+            choose_addr(&[vec![far], vec![radar, near]], radar),
+            Some(near)
+        );
     }
 }

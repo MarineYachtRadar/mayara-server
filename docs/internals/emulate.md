@@ -19,7 +19,9 @@ produced the spokes it is converting.
   `--emulate-radar`. A second radar with none named stops the emulation again
   and logs the ids to choose from: the first radar found differs from one start
   to the next, so it is not a choice to make for the user. A radar of the
-  plotter's own brand is never a candidate.
+  plotter's own brand is never a candidate. The locator keeps looking until the
+  named radar is found (`SharedRadars::keep_looking`), and a radar mayara
+  forgets takes its emulation with it, so it starts afresh when found again.
 - **Whether a plotter listens.** `PlotterWatch` is stamped by whatever the
   brand's module hears from a plotter. `stream.rs` subscribes to the radar's
   spokes only while one was heard in the last `PLOTTER_TIMEOUT`. Auto standby
@@ -112,16 +114,11 @@ the chart overlay line up, on any brand, without knowing which brand it is.
 
 ## Controls
 
-`command.rs` translates a plotter command into a `ControlValue` and hands it to
-`SharedControls::process_client_request()` — the same entry point the REST and
-WebSocket API use, so the value is validated and unit-converted exactly as a
-request from mayara's own GUI would be. The reply channel is drained and any
-rejection logged.
-
-The plotter waits for the radar to confirm a command before it shows the new
-setting, so each accepted command is echoed back on the report stream. The echo
-has to leave from port 50100, which the status task owns, so `command.rs` sends
-it through a channel and `status.rs` forwards it immediately.
+A plotter command becomes a control change through the same entry point the
+REST and WebSocket API use, so it is validated and unit-converted exactly as a
+request from mayara's own GUI would be. The plotter shows a new setting only
+once the radar confirms it, so an accepted command is echoed on the report
+stream, by the task that owns that stream's socket.
 
 Range needs one thing more. Between the plotter's command and the radar acting
 on it, the Range control still holds the old value, and a report stream that
@@ -131,8 +128,9 @@ confirms it or `RANGE_CONFIRM_TIMEOUT` passes — after which a command the rada
 ignored stops being reported as though it had worked.
 
 Rain clutter has no automatic mode on an xHD: it is off, or it is set to a
-level. "Off" becomes a rain value of 0, and switching it on without a level
-becomes 50%.
+level. On a radar with a switch of its own for rain filtering (a Raymarine)
+the two map onto the switch and the level. On the others "off" becomes a rain
+value of 0, and switching it on without a level becomes 50%.
 
 ## What is not emulated
 

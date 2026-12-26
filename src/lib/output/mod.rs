@@ -120,6 +120,16 @@ impl Selection {
         self.shown = Some(key.to_string());
         Verdict::Show
     }
+
+    /// The radar is gone. Returns whether it was the one shown.
+    fn forget(&mut self, key: &str) -> bool {
+        self.found.retain(|k| k != key);
+        let was_shown = self.shown.as_deref() == Some(key);
+        if was_shown {
+            self.shown = None;
+        }
+        was_shown
+    }
 }
 
 /// A running emulation: its tasks and the address it sends from.
@@ -177,6 +187,21 @@ pub(crate) fn start(info: &RadarInfo, radars: &SharedRadars, subsys: &SubsystemH
     }
 }
 
+/// `key` is no longer a radar mayara knows. Its emulation stops with it, so
+/// the radar starts a fresh one, on its new controls, when it is found again.
+pub(crate) fn forget(key: &str) {
+    let mut state = STATE.lock().unwrap();
+    let Some(state) = state.as_mut() else {
+        return;
+    };
+    if state.selection.forget(key)
+        && let Some(running) = state.running.take()
+    {
+        log::info!("{key}: gone, no longer shown to chartplotters");
+        running.tasks.initiate_shutdown();
+    }
+}
+
 fn spawn(
     brand: EmulateBrand,
     info: &RadarInfo,
@@ -226,6 +251,23 @@ mod tests {
         assert_eq!(selection.offer("nav1", Some("fur2")), Verdict::Pass);
         assert_eq!(selection.offer("fur2", Some("fur2")), Verdict::Show);
         assert_eq!(selection.offer("ray3", Some("fur2")), Verdict::Pass);
+    }
+
+    #[test]
+    fn a_radar_that_went_away_is_shown_again_when_it_comes_back() {
+        let mut selection = Selection::default();
+        assert_eq!(selection.offer("nav1", None), Verdict::Show);
+        assert_eq!(selection.offer("nav1", None), Verdict::Pass);
+
+        assert!(selection.forget("nav1"));
+        assert_eq!(selection.offer("nav1", None), Verdict::Show);
+
+        let mut named = Selection::default();
+        assert_eq!(named.offer("fur2", Some("fur2")), Verdict::Show);
+        assert!(!named.forget("nav1"), "not the radar shown");
+        assert_eq!(named.offer("fur2", Some("fur2")), Verdict::Pass);
+        assert!(named.forget("fur2"));
+        assert_eq!(named.offer("fur2", Some("fur2")), Verdict::Show);
     }
 
     #[test]

@@ -18,7 +18,9 @@ use crate::radar::settings::{ControlId, ControlValue};
 use crate::radar::{Power, RadarError};
 
 use super::convert::nearest_xhd_range;
-use super::{GAIN_MODE_AUTO, SEA_MODE_AUTO, SEA_MODE_MANUAL, SEA_MODE_OFF, Shared, packet_u8};
+use super::{
+    GAIN_MODE_AUTO, SEA_MODE_AUTO, SEA_MODE_MANUAL, SEA_MODE_OFF, Shared, packet_u8, parse,
+};
 
 /// Rain clutter gain used when the plotter switches rain filtering on without
 /// saying how much. The xHD protocol has a separate on/off and gain command,
@@ -35,19 +37,10 @@ const REPLY_CHANNEL_DEPTH: usize = 16;
 const RECEIVE_BUFFER: usize = 2048;
 
 pub(super) async fn run(
-    local_addr: Ipv4Addr,
+    socket: UdpSocket,
     shared: Arc<Shared>,
     subsys: &mut SubsystemHandle,
 ) -> Result<(), RadarError> {
-    let socket = match listen(local_addr) {
-        Ok(socket) => socket,
-        Err(e) => {
-            log::error!("Garmin xHD command: cannot listen on {local_addr}:{COMMAND_PORT}: {e}");
-            return Ok(());
-        }
-    };
-    log::debug!("Garmin xHD command: listening on {local_addr}:{COMMAND_PORT}");
-
     let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<ControlValue>(REPLY_CHANNEL_DEPTH);
     let mut buffer = [0u8; RECEIVE_BUFFER];
 
@@ -68,14 +61,13 @@ pub(super) async fn run(
                         continue;
                     }
                 };
-                shared.plotter.heard();
                 handle(&buffer[..length], &shared, &reply_tx);
             }
         }
     }
 }
 
-fn listen(local_addr: Ipv4Addr) -> std::io::Result<UdpSocket> {
+pub(super) fn listen(local_addr: Ipv4Addr) -> std::io::Result<UdpSocket> {
     let socket = crate::network::new_socket()?;
     socket.bind(&SockAddr::from(SocketAddr::new(
         IpAddr::V4(local_addr),
@@ -86,18 +78,16 @@ fn listen(local_addr: Ipv4Addr) -> std::io::Result<UdpSocket> {
 
 /// Decode one command packet and act on it.
 fn handle(datagram: &[u8], shared: &Shared, reply_tx: &tokio::sync::mpsc::Sender<ControlValue>) {
-    if datagram.len() < GMN_HEADER_LEN {
-        return;
-    }
-    let message_id = u32::from_le_bytes(datagram[0..4].try_into().unwrap());
-    let payload_len = u32::from_le_bytes(datagram[4..8].try_into().unwrap()) as usize;
-    let Some(payload) = GMN_HEADER_LEN
-        .checked_add(payload_len)
-        .and_then(|end| datagram.get(GMN_HEADER_LEN..end))
-    else {
-        log::warn!("Garmin xHD command: 0x{message_id:04x} truncated");
+    let Some((message_id, payload)) = parse(datagram) else {
+        log::debug!(
+            "Garmin xHD command: ignoring {} bytes of something else",
+            datagram.len()
+        );
         return;
     };
+    // Only what a plotter would send counts as one listening: anything else
+    // landing on the port must not keep the radar from standing down.
+    shared.plotter.heard();
 
     let byte = payload.first().copied();
     let word = payload
@@ -124,7 +114,6 @@ fn handle(datagram: &[u8], shared: &Shared, reply_tx: &tokio::sync::mpsc::Sender
             // The plotter can only pick a range mayara offered it, but a
             // radar with a range table of its own will land on whatever it
             // has that is closest.
-            shared.set_pending_range(nearest_xhd_range(meters));
             ControlValue::new(ControlId::Range, json!(meters))
         }),
 
@@ -146,19 +135,26 @@ fn handle(datagram: &[u8], shared: &Shared, reply_tx: &tokio::sync::mpsc::Sender
 
         // Rain filtering has no automatic mode on an xHD: it is off, or it is
         // set to a level. Switching it on before the user has picked a level
-        // has to mean something, so it means half.
+        // has to mean something, so it means half. A radar with a switch of
+        // its own for rain filtering keeps its level while switched off.
         MSG_RANGE_A_RAIN_MODE => byte.map(|mode| {
-            let percent = if mode != 0 {
-                shared
-                    .control(ControlId::Rain)
-                    .filter(|&v| v > 0.0)
-                    .unwrap_or(RAIN_DEFAULT_PERCENT)
-            } else {
-                0.0
+            let on = mode != 0;
+            let has_switch = shared.control_enabled(ControlId::Rain).is_some();
+            let level = shared.control(ControlId::Rain).filter(|&v| v > 0.0);
+            let percent = match (on, has_switch) {
+                (true, _) => level.unwrap_or(RAIN_DEFAULT_PERCENT),
+                (false, true) => level.unwrap_or_default(),
+                (false, false) => 0.0,
             };
-            manual(ControlId::Rain, percent)
+            ControlValue {
+                enabled: has_switch.then_some(on),
+                ..manual(ControlId::Rain, percent)
+            }
         }),
-        MSG_RANGE_A_RAIN_GAIN => percent().map(|p| manual(ControlId::Rain, p)),
+        MSG_RANGE_A_RAIN_GAIN => percent().map(|p| ControlValue {
+            enabled: shared.control_enabled(ControlId::Rain),
+            ..manual(ControlId::Rain, p)
+        }),
 
         _ => {
             log::debug!("Garmin xHD command: ignoring 0x{message_id:04x}");
@@ -180,6 +176,11 @@ fn handle(datagram: &[u8], shared: &Shared, reply_tx: &tokio::sync::mpsc::Sender
     {
         log::warn!("Garmin xHD command: 0x{message_id:04x} cannot be forwarded: {e}");
         return;
+    }
+    if message_id == MSG_RANGE_A
+        && let Some(meters) = long
+    {
+        shared.set_pending_range(nearest_xhd_range(meters));
     }
 
     // Acknowledge by echoing the command, exactly as a real radar reports
@@ -216,7 +217,7 @@ fn auto(id: ControlId, automatic: bool) -> ControlValue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::output::garmin_xhd::tests::controls;
+    use crate::output::garmin_xhd::tests::{controls, controls_with_rain_switch};
     use crate::output::garmin_xhd::{packet_u16, packet_u32};
 
     /// Feed one command packet to the bridge and return the control change it
@@ -319,6 +320,72 @@ mod tests {
 
         let off = command(&shared, &packet_u8(MSG_RANGE_A_RAIN_MODE, 0)).expect("control change");
         assert_eq!(off.as_f64().unwrap(), 0.0);
+    }
+
+    /// A radar with its own rain switch reads a command without the switch
+    /// as "off", and would then drop the level too.
+    #[test]
+    fn rain_commands_carry_the_switch_of_a_radar_that_has_one() {
+        let (shared, _echo_rx) = Shared::new(controls_with_rain_switch());
+        let rain = |value: f64, enabled: bool| {
+            shared
+                .controls
+                .set_value_auto_enabled(&ControlId::Rain, value, None, Some(enabled))
+                .unwrap();
+        };
+
+        rain(30., false);
+        let on = command(&shared, &packet_u8(MSG_RANGE_A_RAIN_MODE, 1)).expect("control change");
+        assert_eq!(on.enabled, Some(true));
+        assert_eq!(on.as_f64().unwrap(), 30.0);
+
+        rain(30., true);
+        let level =
+            command(&shared, &packet_u16(MSG_RANGE_A_RAIN_GAIN, 6000)).expect("control change");
+        assert_eq!(
+            level.enabled,
+            Some(true),
+            "the level leaves the switch alone"
+        );
+        assert_eq!(level.as_f64().unwrap(), 60.0);
+
+        let off = command(&shared, &packet_u8(MSG_RANGE_A_RAIN_MODE, 0)).expect("control change");
+        assert_eq!(off.enabled, Some(false));
+        assert_eq!(
+            off.as_f64().unwrap(),
+            30.0,
+            "switched off, the level is kept"
+        );
+    }
+
+    #[test]
+    fn a_radar_without_a_rain_switch_gets_none() {
+        let (shared, _echo_rx) = Shared::new(controls());
+        let on = command(&shared, &packet_u8(MSG_RANGE_A_RAIN_MODE, 1)).expect("control change");
+        assert_eq!(on.enabled, None);
+    }
+
+    /// Nobody takes commands for the radar: its receiver is gone.
+    #[test]
+    fn a_range_that_cannot_be_forwarded_is_not_reported() {
+        let (shared, mut echo_rx) = Shared::new(controls());
+        let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(1);
+
+        handle(&packet_u32(MSG_RANGE_A, 5556), &shared, &reply_tx);
+
+        assert_eq!(shared.range_m(), super::super::DEFAULT_RANGE_M);
+        assert!(echo_rx.try_recv().is_err(), "nothing to acknowledge");
+    }
+
+    #[test]
+    fn only_a_command_counts_as_a_plotter_listening() {
+        let (shared, _echo_rx) = Shared::new(controls());
+        command(&shared, &[0x19, 0x09, 0, 0]);
+        command(&shared, b"anything else that lands on the port");
+        assert!(!shared.plotter.is_listening());
+
+        command(&shared, &packet_u8(MSG_TRANSMIT_MODE, 1));
+        assert!(shared.plotter.is_listening());
     }
 
     #[test]

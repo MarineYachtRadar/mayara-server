@@ -6,10 +6,10 @@
 //! sent once a second, and again immediately after the plotter changes
 //! something so its own commands are confirmed without a wait.
 
-use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio_graceful_shutdown::SubsystemHandle;
 
@@ -20,8 +20,8 @@ use crate::radar::{Power, RadarError};
 
 use super::convert::XHD_RANGES_M;
 use super::{
-    GAIN_MODE_AUTO, GAIN_MODE_MANUAL, SEA_MODE_AUTO, SEA_MODE_MANUAL, SEA_MODE_OFF, Shared,
-    multicast_send, packet, packet_u8, packet_u16, packet_u32,
+    GAIN_MODE_AUTO, GAIN_MODE_MANUAL, SEA_MODE_AUTO, SEA_MODE_MANUAL, SEA_MODE_OFF, Shared, packet,
+    packet_u8, packet_u16, packet_u32,
 };
 
 /// Interval between full state broadcasts.
@@ -126,19 +126,11 @@ const NO_STATE_CHANGE_PENDING: u32 = 0;
 const RANGE_B_M: u32 = 926;
 
 pub(super) async fn run(
-    local_addr: Ipv4Addr,
+    socket: UdpSocket,
     shared: Arc<Shared>,
     mut echo_rx: mpsc::Receiver<Vec<u8>>,
     subsys: &mut SubsystemHandle,
 ) -> Result<(), RadarError> {
-    let socket = match multicast_send(&REPORT_ADDRESS, local_addr) {
-        Ok(socket) => socket,
-        Err(e) => {
-            log::error!("Garmin xHD status: cannot open socket: {e}");
-            return Ok(());
-        }
-    };
-
     let send = async |report: &[u8]| {
         if let Err(e) = socket.send(report).await {
             log::warn!("Garmin xHD status: send failed: {e}");
@@ -193,10 +185,10 @@ fn reports(shared: &Shared) -> Vec<Vec<u8>> {
         SEA_MODE_OFF
     };
 
-    // Rain filtering is on or off on an xHD, with no automatic mode; a radar
-    // set to filter nothing is one with rain filtering switched off.
+    // Rain filtering is on or off on an xHD, with no automatic mode. A radar
+    // without such a switch has it off when it is set to filter nothing.
     let rain = percent_to_wire(shared.control(ControlId::Rain));
-    let rain_mode = u8::from(rain > 0);
+    let rain_mode = u8::from(shared.control_enabled(ControlId::Rain).unwrap_or(rain > 0));
 
     vec![
         packet_u8(MSG_SCANNER_STATE, scanner_state),
@@ -340,7 +332,7 @@ fn range_table() -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::brand::garmin::range_table;
-    use crate::output::garmin_xhd::tests::{controls, controls_with};
+    use crate::output::garmin_xhd::tests::{controls, controls_with, controls_with_rain_switch};
 
     /// The payload of one report, by message id.
     fn report_of(reports: &[Vec<u8>], message_id: u32) -> Vec<u8> {
@@ -430,6 +422,27 @@ mod tests {
             report_of(&reports, MSG_RANGE_A_RAIN_GAIN),
             4000u16.to_le_bytes()
         );
+    }
+
+    #[test]
+    fn rain_filtering_follows_the_switch_of_a_radar_that_has_one() {
+        let (shared, _echo_rx) = Shared::new(controls_with_rain_switch());
+        let rain = |enabled: bool| {
+            shared
+                .controls
+                .set_value_auto_enabled(&ControlId::Rain, 40., None, Some(enabled))
+                .unwrap();
+            super::reports(&shared)
+        };
+
+        let off = rain(false);
+        assert_eq!(report_of(&off, MSG_RANGE_A_RAIN_MODE), [0]);
+        assert_eq!(
+            report_of(&off, MSG_RANGE_A_RAIN_GAIN),
+            4000u16.to_le_bytes(),
+            "the level is still there"
+        );
+        assert_eq!(report_of(&rain(true), MSG_RANGE_A_RAIN_MODE), [1]);
     }
 
     #[test]

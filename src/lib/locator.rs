@@ -201,7 +201,7 @@ impl Locator {
             let mut set = JoinSet::new();
             let cancellation_token = cancellation_token.clone();
 
-            if self.args.multiple_radar || !radars.have_discovered() {
+            if radars.keep_looking(&self.args) {
                 // actively listening for new radars
                 // create a list of sockets for all listen addresses
                 for socket in
@@ -265,7 +265,7 @@ impl Locator {
                                         subsys,
                                     );
                                 }
-                                if self.args.multiple_radar || !radars.have_discovered() {
+                                if radars.keep_looking(&self.args) {
                                     // Respawn this task
                                     spawn_receive(&mut set, locator_socket);
                                 } else {
@@ -302,9 +302,7 @@ impl Locator {
                                         // an Axiom sends one burst when "On" is pressed, then
                                         // stays silent. Waking an already-discovered radar is
                                         // done on demand from the power command instead.
-                                        if !self.args.is_replay()
-                                            && (self.args.multiple_radar
-                                                || !radars.have_discovered())
+                                        if !self.args.is_replay() && radars.keep_looking(&self.args)
                                         {
                                             let _ = send_beacon_requests(
                                                 &beacon_messages,

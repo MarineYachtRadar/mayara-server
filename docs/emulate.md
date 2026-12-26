@@ -29,6 +29,10 @@ Start it again with the one you want: `--emulate garmin --emulate-radar nav1034A
 The other radars stay available through Mayara's own GUI and the Signal K API
 as usual.
 
+Without `--multiple-radar` Mayara stops looking once it has found a radar, so
+it never sees a second one and shows the first. Naming a radar keeps it
+looking until that one is found.
+
 A radar of the plotter's own brand is never emulated: the plotter shows it as
 it is.
 
@@ -51,10 +55,9 @@ auto standby treats it that way.
     172.16.254.217/12   Garmin Marine Network
   ```
 
-  Mayara picks the Garmin address on the radar's own interface. When the
-  plotter is on an interface of its own, any `172.16.x.x` address will do;
-  addresses in `172.17`–`172.31` are skipped, because that is where Docker and
-  similar bridges live rather than Garmin equipment.
+  Mayara picks the `172.16.x.x` address on the radar's own interface, or
+  failing that on any other. Addresses in `172.17`–`172.31` are never used:
+  that is where a Furuno radar and Docker bridges live, not Garmin equipment.
 
 - Mayara and the plotter on the same network segment. Multicast is sent with a
   TTL of 1, so nothing crosses a router.
@@ -64,6 +67,11 @@ The log says which radar is shown and from where:
 ```text
 fur1234: shown to Garmin chartplotters as a GMR xHD on 172.16.254.217
 ```
+
+- A Mayara built with Garmin support, which the released binaries are.
+
+- A network with only your own equipment on it. Like a real radar, the
+  emulated one does what any device on its network tells it.
 
 ## With a real Garmin radar on the network
 
@@ -82,7 +90,7 @@ controls an xHD has:
 | Range         | Range, snapped by the radar to the nearest range it supports    |
 | Gain          | Gain, manual or automatic                                       |
 | Sea clutter   | Sea clutter: off, manual, or automatic                          |
-| Rain clutter  | Rain clutter: off, or a level. Switching it on uses 50%         |
+| Rain clutter  | Rain clutter: off, or a level. Switching it on uses the level the radar had, or 50% |
 
 Those five are all the plotter offers. The emulated radar reports only the
 features Mayara can actually pass on, so a control that would do nothing —
