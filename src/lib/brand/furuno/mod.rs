@@ -37,10 +37,9 @@ pub(crate) use protocol::{BEACON_REPORT_HEADER, BEACON_REPORT_LENGTH_MIN, Furuno
 pub(crate) use protocol::BEACON_REPORT_FILLER;
 
 use protocol::{
-    ANNOUNCE_MAYARA_PACKET, BASE_PORT, BEACON_ADDRESS, DATA_PORT, FurunoRadarModelReport,
-    LOGIN_EXPECTED_HEADER, LOGIN_MESSAGE, LOGIN_TIMEOUT, MODEL_REPORT_LENGTH, PIXEL_VALUES,
-    REQUEST_BEACON_PACKET, REQUEST_MODEL_PACKET, RadarModel, SPOKE_DATA_MULTICAST_ADDRESS,
-    SPOKE_LEN, SPOKES,
+    BASE_PORT, BEACON_ADDRESS, DATA_PORT, FurunoRadarModelReport, LOGIN_EXPECTED_HEADER,
+    LOGIN_MESSAGE, LOGIN_TIMEOUT, MODEL_REPORT_LENGTH, PIXEL_VALUES, REQUEST_BEACON_PACKET,
+    REQUEST_MODEL_PACKET, RadarModel, SPOKE_DATA_MULTICAST_ADDRESS, SPOKE_LEN, SPOKES,
 };
 
 fn login_to_radar(radar_addr: SocketAddrV4) -> Result<u16, io::Error> {
@@ -429,20 +428,15 @@ impl FurunoLocator {
     }
 }
 
-/// What the locator sends to find radars and make itself known.
-///
-/// A Furuno device keeps one entry for a name and one for an address, the
-/// last sender winning. Posing as a Furuno radar, mayara is known by that
-/// radar's announcement, which its own would replace.
-fn locator_packets(args: &Cli) -> Vec<&'static [u8]> {
-    let mut packets = vec![
+/// What mayara sends to find radars: requests only. It does not announce
+/// itself with a beacon report: a report that says "radar" puts mayara in
+/// the radar list of every display on the network, and a radar answers the
+/// requests without one.
+fn locator_packets() -> Vec<&'static [u8]> {
+    vec![
         REQUEST_BEACON_PACKET.as_slice(),
         REQUEST_MODEL_PACKET.as_slice(),
-    ];
-    if args.emulate != Some(crate::output::EmulateBrand::Furuno) {
-        packets.push(ANNOUNCE_MAYARA_PACKET.as_slice());
-    }
-    packets
+    ]
 }
 
 pub(super) fn new(args: &Cli, addresses: &mut Vec<LocatorAddress>) {
@@ -451,7 +445,7 @@ pub(super) fn new(args: &Cli, addresses: &mut Vec<LocatorAddress>) {
             LocatorId::Furuno,
             &BEACON_ADDRESS,
             Brand::Furuno,
-            locator_packets(args),
+            locator_packets(),
             Box::new(FurunoLocator::new(args.clone())),
         ));
     }
@@ -459,25 +453,24 @@ pub(super) fn new(args: &Cli, addresses: &mut Vec<LocatorAddress>) {
 
 #[cfg(test)]
 mod tests {
-    use clap::Parser as _;
-
-    #[test]
-    fn mayara_is_not_announced_as_a_client_while_it_poses_as_a_radar() {
-        let plain = crate::Cli::parse_from(["mayara"]);
-        assert_eq!(super::locator_packets(&plain).len(), 3);
-
-        let posing = crate::Cli::parse_from(["mayara", "--emulate", "furuno"]);
-        let packets = super::locator_packets(&posing);
-        assert_eq!(packets.len(), 2);
-        assert!(!packets.contains(&super::ANNOUNCE_MAYARA_PACKET.as_slice()));
-    }
-
     use super::{
         BEACON_REPORT_HEADER, BEACON_REPORT_LENGTH_MIN, FurunoRadarModelReport, FurunoRadarReport,
         MODEL_REPORT_LENGTH, login_reply_port,
     };
     use crate::brand::furuno::protocol::BASE_PORT;
     use crate::util::{decode_exact, decode_head};
+
+    /// A beacon report under mayara's name, as it once sent, listed mayara
+    /// as a radar in TimeZero and on NavNet displays.
+    #[test]
+    fn mayara_does_not_announce_itself_to_the_network() {
+        for packet in super::locator_packets() {
+            assert!(
+                !packet.starts_with(&BEACON_REPORT_HEADER),
+                "{packet:02x?} is a beacon report"
+            );
+        }
+    }
 
     /// Both reports are read at a length stated as a constant, and the
     /// dispatcher matches on those same constants: a beacon report has to be

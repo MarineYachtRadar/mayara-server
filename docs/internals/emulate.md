@@ -305,9 +305,8 @@ host in a display's list of radars. mayara's Furuno locator sends the same
 requests, so they do not count as a display being there.
 
 A Furuno device keeps one entry for a host name and one for an address, the
-last sender winning. So the locator does not send its own `MAYARA`
-announcement while mayara poses as a Furuno radar, and a second mayara on
-the network would take the emulated radar's place in a display's list.
+last sender winning. The locator sends no announcement of its own, so only
+the emulated radar is known by the name `MAYARA`.
 
 **Login.** A display quotes Furuno's copyright line at TCP port 10010 and is
 answered with the port commands are taken on, as an offset from 10000.
