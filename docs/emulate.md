@@ -318,6 +318,7 @@ plainest radar a current Raymarine plotter knows: one range and no Doppler.
   `198.18.0.2` to `198.18.0.19` is left for other equipment, so take one of
   those. A plotter sends its commands straight to the radar's address, so
   without such an address Mayara does not start the emulation, and says so.
+  With `--interface`, the address has to be on that interface.
 
 - Mayara and the plotter on the same wired network segment. Multicast is sent
   with a TTL of 1, so nothing crosses a router, and a second plotter that is

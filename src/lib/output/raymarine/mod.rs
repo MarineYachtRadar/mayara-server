@@ -182,10 +182,18 @@ impl Shared {
 }
 
 /// Local address to pose as the radar from: the one this host has on the
-/// plotters' network. A plotter sends its commands straight to the radar's
-/// address, so one it has no route to will not do.
-fn local_addr() -> Option<Ipv4Addr> {
-    choose_addr(network::host_ipv4_addresses()?)
+/// plotters' network, on the interface given with `--interface` when there
+/// is one. A plotter sends its commands straight to the radar's address, so
+/// one it has no route to will not do.
+fn local_addr(interface: Option<&str>) -> Option<Ipv4Addr> {
+    match interface {
+        Some(name) => choose_addr(
+            network::interface_networks(name)
+                .into_iter()
+                .map(|(own, _mask)| own),
+        ),
+        None => choose_addr(network::host_ipv4_addresses()?),
+    }
 }
 
 /// [`local_addr`], given the addresses of this host.
@@ -215,7 +223,7 @@ pub(super) fn spawn(
 ) -> Option<Running> {
     let key = info.key();
 
-    let Some(local_addr) = local_addr() else {
+    let Some(local_addr) = local_addr(info.interface.as_deref()) else {
         log::error!(
             "{key}: --emulate raymarine: no address on the Raymarine network; give the \
              interface the chartplotter is on one from 198.18.0.2 to 198.18.0.19, \
@@ -373,6 +381,11 @@ mod tests {
         ];
         assert_eq!(choose_addr(addresses), Some(Ipv4Addr::new(198, 18, 0, 2)));
         assert_eq!(choose_addr([Ipv4Addr::new(10, 0, 0, 1)]), None);
+    }
+
+    #[test]
+    fn a_named_interface_limits_where_the_address_is_looked_for() {
+        assert_eq!(local_addr(Some("no such interface")), None);
     }
 
     #[test]
