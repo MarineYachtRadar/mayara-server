@@ -135,6 +135,14 @@ const SAME_SWEEP_MS: u64 = 500;
 /// standard deviations of the echo's position long.
 const MIN_TURN_LEG_SIGMAS: f64 = 2.0;
 
+/// A target is gated by its own speed from this many echoes on. Until then
+/// its next echo may lie anywhere ARPA Max Speed could have taken it, which
+/// on a reef or a breakwater is the next echo along: a young target allowed
+/// that for all six sweeps hops from one to the next and is confirmed as a
+/// vessel making 10 or 20 m/s. Three echoes are two steps, enough for the
+/// filter to have a speed.
+const MIN_UPDATES_FOR_OWN_SPEED: u32 = 3;
+
 /// Maximum COG difference (radians) for two close-by candidate targets
 /// to be treated as duplicates. Two real vessels close together (a tug
 /// and tow within 100 m, a row of moored boats) can sit inside the
@@ -677,9 +685,15 @@ enum Association {
     None,
 }
 
+/// The speed a target's gate allows for: its own once it has shown one, and
+/// `None`, for any speed up to ARPA Max Speed, before that.
+fn gate_speed(sog: Option<f64>, confirmed: bool, update_count: u32) -> Option<f64> {
+    sog.filter(|_| confirmed || update_count >= MIN_UPDATES_FOR_OWN_SPEED)
+}
+
 /// Where `candidate` lies in the gate of a target last updated at
 /// `last_update`: 0 at the position `model` predicts, 1 on the gate. `sog` is
-/// the speed of a confirmed target, `None` while it is still acquiring.
+/// the speed the gate allows for; see [`gate_speed`].
 fn gate_position(
     candidate: &TargetCandidate,
     sight: Option<f64>,
@@ -697,8 +711,8 @@ fn gate_position(
     let delta_time_s = (match_time.saturating_sub(last_update)) as f64 / 1000.0;
 
     // How far the target itself could have travelled since it was
-    // last seen: a confirmed target not much faster than its own
-    // estimate, one still acquiring at up to ARPA Max Speed. The 1.5
+    // last seen: one with a speed of its own not much faster than that,
+    // a new one at up to ARPA Max Speed. The 1.5
     // multiplier covers prediction error while it manoeuvres. This
     // term is the same in every direction.
     //
@@ -1157,14 +1171,14 @@ impl TargetTracker {
                     sight,
                     before.motion_model.as_ref(),
                     before.last_update,
-                    before.sog.filter(|_| before.confirmed),
+                    gate_speed(before.sog, before.confirmed, before.update_count),
                 ),
                 None => gate_position(
                     candidate,
                     sight,
                     target.motion_model.as_ref(),
                     target.last_update,
-                    target.sog.filter(|_| target.confirmed),
+                    gate_speed(target.sog, target.confirmed, target.update_count),
                 ),
             };
 
@@ -2832,6 +2846,27 @@ mod tests {
              but {} target(s) remain",
             tracker.active_count()
         );
+    }
+
+    /// Feeds a tracker `echoes` sweeps of an echo standing still, then one
+    /// 70 m north of it, and returns what it made of that.
+    fn hop_after(echoes: u64) -> ProcessResult {
+        let mut tracker = TargetTracker::new_merged();
+        for sweep in 0..echoes {
+            tracker.process_candidate(make_candidate(52.0, 4.0, sweep * 2500));
+        }
+        let north = 52.0 + 70.0 / METERS_PER_DEGREE_LATITUDE;
+        tracker.process_candidate(make_candidate(north, 4.0, echoes * 2500))
+    }
+
+    #[test]
+    fn a_new_target_may_be_as_fast_as_arpa_max_speed() {
+        assert!(matches!(hop_after(2), ProcessResult::Updated(1)));
+    }
+
+    #[test]
+    fn a_young_target_that_stood_still_does_not_hop_to_the_next_echo() {
+        assert!(matches!(hop_after(3), ProcessResult::NewAcquiring(2)));
     }
 
     #[test]
