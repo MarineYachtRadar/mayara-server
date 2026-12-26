@@ -85,8 +85,10 @@ plain bind. The outgoing interface is pinned with `IP_MULTICAST_IF` rather than
 left to the routing table, which on a host whose Garmin network is not its
 default route would send the traffic out of the wrong interface.
 
-Multicast loopback is left on, so a display on the same host sees the emulated
-radar too — a second mayara, or an OpenCPN with radar_pi.
+Multicast loopback is left on, so a display on the same host, such as an
+OpenCPN with radar_pi, sees the emulated radar too. A second mayara on the
+same host does not: its Garmin locator ignores heartbeats from any of the
+host's own addresses.
 
 ## Spoke conversion
 

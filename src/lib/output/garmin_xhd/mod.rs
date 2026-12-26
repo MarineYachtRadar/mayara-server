@@ -187,9 +187,9 @@ fn packet_u32(msg_id: u32, value: u32) -> Vec<u8> {
 /// on a host whose Garmin network is not the one it reaches the world by. The
 /// TTL keeps the traffic on this segment.
 ///
-/// Multicast loopback is left on, so a display on the same host — a second
-/// mayara, or an OpenCPN with radar_pi — sees the emulated radar just as one
-/// across the network does. mayara's own locator ignores what mayara sends,
+/// Multicast loopback is left on, so a display on the same host, such as an
+/// OpenCPN with radar_pi, sees the emulated radar just as one across the
+/// network does. mayara's own locator ignores what mayara sends,
 /// which is what keeps it from discovering the radar it is emulating.
 fn multicast_send(dest: &SocketAddr, local_addr: Ipv4Addr) -> io::Result<UdpSocket> {
     let SocketAddr::V4(dest) = dest else {
