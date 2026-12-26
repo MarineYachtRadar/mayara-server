@@ -121,12 +121,10 @@ fn state_mode(shared: &Shared) -> Vec<u8> {
 }
 
 /// `0xC402`: range, gain, sea and rain.
-fn state_setup(shared: &Shared) -> Vec<u8> {
+fn state_setup(shared: &Shared, range_m: u32) -> Vec<u8> {
     let mut report = SETUP_3G.to_vec();
-    if let Some(range_m) = shared.range_m() {
-        let decimeters = range_m.saturating_mul(DECIMETERS_PER_METER);
-        report[SETUP_RANGE..][..4].copy_from_slice(&decimeters.to_le_bytes());
-    }
+    let decimeters = range_m.saturating_mul(DECIMETERS_PER_METER);
+    report[SETUP_RANGE..][..4].copy_from_slice(&decimeters.to_le_bytes());
     let wire = |id| percent_to_wire(shared.control(id).unwrap_or_default());
     report[SETUP_GAIN_AUTO] = u8::from(shared.control_auto(ControlId::Gain));
     report[SETUP_GAIN] = wire(ControlId::Gain);
@@ -146,8 +144,8 @@ fn state_setup(shared: &Shared) -> Vec<u8> {
 /// range would be the one of the radar the report was captured from.
 fn state_reports(shared: &Shared) -> Vec<Vec<u8>> {
     let mut reports = vec![state_mode(shared)];
-    if shared.range_m().is_some() {
-        reports.push(state_setup(shared));
+    if let Some(range_m) = shared.range_m() {
+        reports.push(state_setup(shared, range_m));
     }
     reports
 }
@@ -222,7 +220,7 @@ mod tests {
                 .controls
                 .set_value_auto_enabled(&ControlId::Rain, 100., None, Some(enabled))
                 .unwrap();
-            state_setup(&shared)[SETUP_RAIN]
+            state_setup(&shared, 1852)[SETUP_RAIN]
         };
         assert_eq!(rain(true), 255);
         assert_eq!(rain(false), 0);
@@ -245,7 +243,7 @@ mod tests {
             .set(&ControlId::Rain, 100., Some(false))
             .unwrap();
 
-        let report = state_setup(&shared);
+        let report = state_setup(&shared, shared.range_m().unwrap());
         assert_eq!(report.len(), SETUP_3G.len());
         assert_eq!(report[..2], [0x02, 0xc4]);
         assert_eq!(report[SETUP_RANGE..][..4], 18520u32.to_le_bytes());
@@ -273,7 +271,7 @@ mod tests {
         shared.controls.set(&ControlId::Range, 1852., None).unwrap();
         shared.pending_range.set(3704);
 
-        let report = state_setup(&shared);
+        let report = state_setup(&shared, shared.range_m().unwrap());
         assert_eq!(report[SETUP_RANGE..][..4], 37040u32.to_le_bytes());
     }
 }

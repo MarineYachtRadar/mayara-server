@@ -616,11 +616,15 @@ mod tests {
         assert_eq!(pending.resolve(Some(12000)), Some(12000));
     }
 
+    /// A radar whose nearest range is the one it already has reports nothing
+    /// new, which looks the same as a radar that has not acted yet: only the
+    /// timeout ends that.
     #[test]
     fn a_range_the_radar_never_takes_stops_being_reported() {
         let pending = PendingRange::default();
         pending.resolve(Some(3704));
-        pending.set(11112);
+        pending.set(3800);
+        assert_eq!(pending.resolve(Some(3704)), Some(3800));
         pending.expire();
         assert_eq!(pending.resolve(Some(3704)), Some(3704));
     }
