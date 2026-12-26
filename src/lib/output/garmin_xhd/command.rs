@@ -136,10 +136,6 @@ fn handle(
         );
         return None;
     };
-    // Only what a plotter would send counts as one listening: anything else
-    // landing on the port must not keep the radar from standing down.
-    shared.plotter.heard();
-
     let byte = payload.first().copied();
     let word = payload
         .get(0..2)
@@ -223,6 +219,10 @@ fn handle(
         log::warn!("Garmin xHD command: 0x{message_id:04x} carries nothing we can act on");
         return None;
     };
+    // Only a command mayara understands counts as a plotter listening:
+    // anything else landing on the port must not keep the radar from
+    // standing down.
+    shared.plotter.heard();
 
     log::debug!("Garmin xHD command: 0x{message_id:04x} -> {control:?}");
     let range = (message_id == MSG_RANGE_A).then_some(long).flatten();
@@ -496,6 +496,9 @@ mod tests {
         let (shared, _echo_rx) = Shared::new(controls());
         command(&shared, &[0x19, 0x09, 0, 0]);
         command(&shared, b"anything else that lands on the port");
+        command(&shared, &packet_u8(MSG_RPM_MODE, 1));
+        // A command we know, without the value it should carry.
+        command(&shared, &[0x19, 0x09, 0, 0, 0, 0, 0, 0]);
         assert!(!shared.plotter.is_listening());
 
         command(&shared, &packet_u8(MSG_TRANSMIT_MODE, 1));
