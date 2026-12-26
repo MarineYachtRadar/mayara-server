@@ -25,7 +25,7 @@ Radars that were shown on a real plotter this way, and what was checked:
 | Mayara's emulator | picture, controls    | picture, controls                           | not tried                                   | not tried                                   |
 | Garmin Fantom 18x | its own plotter      | picture, controls, distance of fixed echoes | picture, controls, distance of fixed echoes | not tried                                   |
 | Furuno DRS2D-NXT  | not tried            | picture, distance of fixed echoes           | not tried                                   | its own display                             |
-| Navico 4G         | not tried            | its own plotter                             | not tried                                   | picture, controls, distance of fixed echoes |
+| Navico 4G         | picture, controls, distance of fixed echoes | its own plotter                             | not tried                                   | picture, controls, distance of fixed echoes |
 
 Any other combination is expected to work and has not been tried.
 
@@ -94,7 +94,8 @@ fur1234: shown to Garmin chartplotters as a GMR xHD on 172.16.254.217
 
 Do not use `--emulate garmin` on a boat that also has a real Garmin radar on
 the same network: the emulated one uses the addresses and ports the real one
-does, and the plotter would see the two pictures interleaved.
+does. The plotter then reports "Radar Service Lost" over and over and shows
+neither.
 
 ## What the plotter shows
 
@@ -113,6 +114,10 @@ Those five are all the plotter offers. The emulated radar reports only the
 features Mayara can actually pass on, so a control that would do nothing —
 timed transmit, no-transmit zones, antenna rotation speed, a second range — is
 absent rather than dead. Use Mayara's GUI or the Signal K API for those.
+
+A GPSMAP asks the radar for twice the range it shows, to fill the corners of
+its screen: 3/4 NM on the plotter sets the radar to 1.5 NM. A radar whose
+spokes have a fixed number of samples shows less detail for it.
 
 Ranges come from the xHD's own table (1/8 NM to 48 NM). The plotter can only
 choose from that list; the radar then picks whatever it supports that is
@@ -182,6 +187,11 @@ Limits that apply to several radars:
 - **Koden.** Levels run to 99, so 100% is shown as 99%.
 
 ## Troubleshooting
+
+**The plotter says "Radar Service Lost" and shows "Not Available".**
+A plotter that has shown a real Garmin radar since it was switched on holds
+on to that radar, also after the radar is gone. Switch the plotter off and on
+again with Mayara running.
 
 **The plotter never lists the radar.**
 Check the log for `shown to Garmin chartplotters as a GMR xHD on …`. If it says no
