@@ -16,7 +16,7 @@ plotter.
 | Garmin                | `--emulate garmin`    | GMR 18 xHD      | GPSMAP 723xsv                   |
 | Simrad, B&G, Lowrance | `--emulate navico`    | Broadband 3G    | B&G Vulcan 12                   |
 | Raymarine             | `--emulate raymarine` | Quantum Q24C    | Axiom+ 7 RV, LightHouse 4.11.16 |
-| Furuno, TimeZero      | `--emulate furuno`    | DRS4DL+         | TimeZero Professional           |
+| Furuno, TimeZero      | `--emulate furuno`    | DRS4DL+         | TimeZero Professional, TZMAP9   |
 
 Radars that were shown on a real plotter this way, and what was checked:
 
@@ -31,6 +31,9 @@ Radars that were shown on a real plotter this way, and what was checked:
 | Koden MDS-51R | not tried | picture, controls | picture, controls | not tried |
 
 Any other combination is expected to work and has not been tried.
+
+A Furuno TZMAP9 showed the Navico 4G with its picture and controls. The
+distance of echoes was not measured there.
 
 A radar that warms up is not shown as warming up: a B&G plotter says
 "Detecting scanner" and a Raymarine plotter "Standby" until the radar is
@@ -482,7 +485,9 @@ nav1234: shown to Furuno displays as a DRS4DL+ on 172.31.3.150
 
 The display lists the radar under the host name `MAYARA` and shows it as a
 `DRS4DL`. In TimeZero, choose it under **Options > Radar > Radar Initial
-Setup > Radar Host**.
+Setup > Radar Host**. On a TZtouch or TZMAP display, choose it under
+**Settings > Radar > User Settings > Radar Source**. The display may first
+ask whether the device `DRS4DL` may connect; allow it.
 
 A Furuno display keeps one entry for a host name. Run no second Mayara on
 the same Furuno network while one poses as a radar: it announces itself
