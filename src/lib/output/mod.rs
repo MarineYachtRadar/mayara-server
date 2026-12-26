@@ -27,6 +27,8 @@ use crate::{Brand, network};
 mod garmin_xhd;
 #[cfg(feature = "navico")]
 mod navico;
+#[cfg(feature = "raymarine")]
+mod raymarine;
 mod samples;
 mod stream;
 
@@ -37,6 +39,8 @@ pub enum EmulateBrand {
     Garmin,
     /// A Navico Broadband 3G, for Simrad, B&G and Lowrance plotters
     Navico,
+    /// A Raymarine Quantum, for Axiom plotters
+    Raymarine,
 }
 
 impl EmulateBrand {
@@ -46,6 +50,7 @@ impl EmulateBrand {
         match self {
             Self::Garmin => Brand::Garmin,
             Self::Navico => Brand::Navico,
+            Self::Raymarine => Brand::Raymarine,
         }
     }
 }
@@ -427,6 +432,14 @@ fn spawn(
         EmulateBrand::Navico => {
             let _ = (info, radars, subsys);
             log::error!("--emulate navico: this build has no Navico support");
+            None
+        }
+        #[cfg(feature = "raymarine")]
+        EmulateBrand::Raymarine => raymarine::spawn(info, radars, subsys),
+        #[cfg(not(feature = "raymarine"))]
+        EmulateBrand::Raymarine => {
+            let _ = (info, radars, subsys);
+            log::error!("--emulate raymarine: this build has no Raymarine support");
             None
         }
     }

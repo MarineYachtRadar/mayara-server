@@ -218,3 +218,59 @@ picture's spoke count. The range fields are the inverse of what
 A second mayara started with `--brand navico` finds the emulated radar as a
 "3G" and shows its picture and settings, which makes a quick check without a
 plotter.
+
+# Raymarine: a Quantum Q24C
+
+`src/lib/output/raymarine/` poses as a first-generation Quantum on a cable. A
+Q24C rather than a Quantum 2 or Cyclone because it has one range, no Doppler
+and no target tracking, and sends a spoke to a packet.
+
+| Module       | Direction | Endpoint            | Contents                     |
+| ------------ | --------- | ------------------- | ---------------------------- |
+| `beacon.rs`  | out       | `224.0.0.1:5800`    | six beacons a second         |
+| `report.rs`  | out       | `232.1.<n>.1:2574`  | features, attributes, status |
+| `spokes.rs`  | out       | `232.1.<n>.1:2574`  | one spoke a packet           |
+| `command.rs` | in        | own address, `2575` | commands and heartbeats      |
+
+`<n>` is the last number of mayara's address, as on a real Quantum. Unlike
+the other brands the plotter sends its commands unicast, so the emulation
+needs an address on the plotters' network, `198.18.0.0/21`.
+
+**Beacons.** A Quantum announces two units, the radar and its network
+adapter ("Quantum_W3"), each with an address, an identity and a sidecar
+beacon. They are built field by field and compared with a real Q24C's in a
+test. The four bytes that identify a unit, the link id, are its serial number
+packed with Raymarine's product number:
+
+```text
+bit 31: set   30..22: product (302 Q24C, 303 its adapter)
+21..8: sequence   7..4: month   3..0: last digit of the year
+```
+
+An Axiom unpacks them to name the scanner — "Quantum Radome (-00002)" is the
+product and the last five digits of the serial number — and leaves a radar
+whose id is not a valid serial number out of its scanner list, although it
+does send it heartbeats. The serial number is made from mayara's address.
+
+**Reports.** Features (`0x280007`) and attributes (`0x280001`) say what the
+radar is; status (`0x280002`) is a real Q24C's with the source radar's power,
+range, gain, sea and rain written into it. All three go out once a second and
+the status again right after any command: a Quantum acknowledges a command in
+no other way. The Axiom tried needs none of a Quantum's other reports.
+
+**Commands.** Eight bytes, see `command.rs`. The plotter's one-second
+heartbeat to the command port is what stamps `PlotterWatch`. Power, range and
+the gain, sea and rain commands are passed on; the rest is logged at debug
+level and ignored. The range is a place in the table the status report
+carries, in thousandths of a nautical mile.
+
+**Spokes.** `Encoder` merges the radar's spokes to 250 a turn, keeping the
+strongest sample, and scales each to 252 samples of which 168 lie within the
+range reported in the status. That ratio is the scale a plotter draws by, so
+the range is read from the same place for both. Runs of equal samples are
+shortened as a Quantum does.
+
+A second mayara started with `--brand raymarine` finds the emulated radar as
+a "Quantum Q24C" and shows its picture and settings, which makes a quick
+check without a plotter.
+
