@@ -803,13 +803,6 @@ mod tests {
     /// suite carries a Quantum spoke, so no replay would notice the frame
     /// header drifting.
     #[test]
-    fn spoke_range_scales_by_the_returns_and_refuses_no_scale() {
-        assert_eq!(spoke_range(1852, 252, 504), Some(926));
-        assert_eq!(spoke_range(1852, 252, 0), None);
-        assert_eq!(spoke_range(u32::MAX, u32::MAX, 1), Some(u32::MAX));
-    }
-
-    #[test]
     fn quantum_structs_are_as_long_as_the_code_reads_them() {
         assert!(decode_exact::<FrameHeader>(&[0u8; FRAME_HEADER_LENGTH]).is_ok());
         assert!(decode_head::<FrameHeader>(&[0u8; FRAME_HEADER_LENGTH - 1]).is_err());
@@ -818,6 +811,13 @@ mod tests {
 
         assert!(decode_exact::<StatusReport>(&[0u8; STATUS_REPORT_LENGTH]).is_ok());
         assert!(decode_head::<StatusReport>(&[0u8; STATUS_REPORT_LENGTH - 1]).is_err());
+    }
+
+    #[test]
+    fn spoke_range_scales_by_the_returns_and_refuses_no_scale() {
+        assert_eq!(spoke_range(1852, 252, 504), Some(926));
+        assert_eq!(spoke_range(1852, 252, 0), None);
+        assert_eq!(spoke_range(u32::MAX, u32::MAX, 1), Some(u32::MAX));
     }
 
     /// A target status with these fields set, by offset.
