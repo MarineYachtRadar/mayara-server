@@ -20,7 +20,9 @@ produced the spokes it is converting.
   and logs the ids to choose from: the first radar found differs from one start
   to the next, so it is not a choice to make for the user. A radar of the
   plotter's own brand is never a candidate. The locator keeps looking until the
-  named radar is found (`SharedRadars::keep_looking`), and a radar mayara
+  named radar is found (`SharedRadars::keep_looking`), asking only the brands
+  it has no radar of yet, so a Raymarine radar already found is not sent its
+  wake burst again (`requests_due` in `locator.rs`). A radar mayara
   forgets takes its emulation with it, so it starts afresh when found again.
 - **Whether a plotter listens.** `PlotterWatch` is stamped by whatever the
   brand's module hears from a plotter. `stream.rs` subscribes to the radar's

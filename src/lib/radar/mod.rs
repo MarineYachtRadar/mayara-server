@@ -1493,6 +1493,12 @@ impl SharedRadars {
         !radars.info.is_empty()
     }
 
+    /// The brands a radar has been found of.
+    pub(crate) fn brands(&self) -> HashSet<Brand> {
+        let radars = self.radars.read().unwrap();
+        radars.info.values().map(|info| info.brand).collect()
+    }
+
     /// Whether the locator goes on listening for radars.
     ///
     /// It stops at the first radar found unless told to find them all. A radar

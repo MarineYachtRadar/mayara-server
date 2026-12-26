@@ -92,6 +92,7 @@ impl LocatorAddress {
 /// extracted from [`LocatorAddress`] for the periodic send loop.
 #[derive(Debug)]
 struct BeaconRequests {
+    brand: Brand,
     address: SocketAddr,
     packets: Vec<&'static [u8]>,
     multicast_ttl: Option<u32>,
@@ -105,12 +106,14 @@ fn beacon_requests(listen_addresses: &[LocatorAddress]) -> Vec<BeaconRequests> {
             continue;
         }
         requests.push(BeaconRequests {
+            brand: x.brand,
             address: x.address,
             packets: x.beacon_request_packets.clone(),
             multicast_ttl: x.beacon_multicast_ttl,
         });
         if x.beacon_broadcast {
             requests.push(BeaconRequests {
+                brand: x.brand,
                 address: SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), x.address.port()),
                 packets: x.beacon_request_packets.clone(),
                 multicast_ttl: None,
@@ -118,6 +121,26 @@ fn beacon_requests(listen_addresses: &[LocatorAddress]) -> Vec<BeaconRequests> {
         }
     }
     requests
+}
+
+/// The beacon requests to repeat while radars are still being looked for.
+///
+/// The Raymarine set contains the WOL wake burst, and repeating that would
+/// re-wake a radar the user deliberately powered off from an MFD: an Axiom
+/// sends one burst when "On" is pressed, then stays silent. So a brand that
+/// has a radar is asked no more, unless every radar is wanted. Waking a
+/// radar already found is done on demand from the power command instead.
+/// The other brands are still asked: a Navico radar answers only when it
+/// hears a request, and one named with `--emulate-radar` may start later.
+fn requests_due<'a>(
+    requests: &'a [BeaconRequests],
+    every_radar: bool,
+    found: &HashSet<Brand>,
+) -> Vec<&'a BeaconRequests> {
+    requests
+        .iter()
+        .filter(|r| every_radar || !found.contains(&r.brand))
+        .collect()
 }
 
 struct LocatorSocket {
@@ -295,22 +318,14 @@ impl Locator {
                                         break;
                                     }
                                     RadarError::Timeout => {
-                                        // Only ask for radars while we are still hunting for
-                                        // them. The Raymarine beacon set contains the WOL wake
-                                        // burst, and repeating that every cycle would re-wake a
-                                        // radar the user deliberately powered off from an MFD —
-                                        // an Axiom sends one burst when "On" is pressed, then
-                                        // stays silent. Waking an already-discovered radar is
-                                        // done on demand from the power command instead.
-                                        // That holds while waiting for a radar named
-                                        // with --emulate-radar: mayara goes on listening
-                                        // for it, but asks no more once it has a radar.
-                                        if !self.args.is_replay()
-                                            && (self.args.multiple_radar
-                                                || !radars.have_discovered())
+                                        if !self.args.is_replay() && radars.keep_looking(&self.args)
                                         {
                                             let _ = send_beacon_requests(
-                                                &beacon_messages,
+                                                &requests_due(
+                                                    &beacon_messages,
+                                                    self.args.multiple_radar,
+                                                    &radars.brands(),
+                                                ),
                                                 &interface_state.active_nic_addresses,
                                             )
                                             .await;
@@ -762,7 +777,7 @@ fn address_change_outcome(result: Result<(), broadcast::error::RecvError>) -> Ra
 }
 
 async fn send_beacon_requests(
-    beacon_messages: &Vec<BeaconRequests>,
+    beacon_messages: &[&BeaconRequests],
     interface_addresses: &Vec<Ipv4Addr>,
 ) -> io::Result<()> {
     for x in beacon_messages {
@@ -910,6 +925,33 @@ mod tests {
                 "236.6.7.4:6768",
                 "255.255.255.255:6768"
             ]
+        );
+    }
+
+    /// While a radar named with `--emulate-radar` is awaited, the brand of a
+    /// radar already found is asked no more, so a Raymarine radar switched
+    /// off is not woken again, but a Navico radar still hears its request.
+    #[test]
+    fn a_brand_that_has_a_radar_is_asked_no_more() {
+        let request = |brand| BeaconRequests {
+            brand,
+            address: "236.6.7.5:6878".parse().unwrap(),
+            packets: Vec::new(),
+            multicast_ttl: None,
+        };
+        let requests = [request(Brand::Raymarine), request(Brand::Navico)];
+        let asked = |every_radar, found: &[Brand]| -> Vec<Brand> {
+            requests_due(&requests, every_radar, &found.iter().copied().collect())
+                .iter()
+                .map(|r| r.brand)
+                .collect()
+        };
+
+        assert_eq!(asked(false, &[]), [Brand::Raymarine, Brand::Navico]);
+        assert_eq!(asked(false, &[Brand::Raymarine]), [Brand::Navico]);
+        assert_eq!(
+            asked(true, &[Brand::Raymarine]),
+            [Brand::Raymarine, Brand::Navico]
         );
     }
 
