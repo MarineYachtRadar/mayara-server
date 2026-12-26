@@ -469,6 +469,7 @@ impl TrackerManager {
             max_target_speed_ms: ctx.max_target_speed_ms,
             position_covariance: blob_to_covariance(&msg.blob, ctx),
             source,
+            has_doppler: msg.blob.has_doppler,
         };
 
         // Get tracker and process
@@ -681,6 +682,7 @@ impl TrackerManager {
             // bearing of its own, so it starts as a circle.
             position_covariance: PositionCovariance::isotropic(MARPA_CLICK_VARIANCE),
             source: CandidateSource::GuardZone(0), // 0 = manual/MARPA
+            has_doppler: false,
         };
 
         let tracker = self.get_or_create_tracker(&request.radar_key);
@@ -1576,6 +1578,7 @@ mod tests {
             max_target_speed_ms: max_speed,
             position_covariance: TEST_COV,
             source: CandidateSource::GuardZone(1),
+            has_doppler: false,
         };
 
         let mut tracker = super::super::tracker::TargetTracker::new_merged();
@@ -1591,6 +1594,7 @@ mod tests {
                 max_target_speed_ms: max_speed,
                 position_covariance: TEST_COV,
                 source: CandidateSource::GuardZone(1),
+                has_doppler: false,
             };
             tracker.process_candidate(c);
         }
@@ -2446,6 +2450,7 @@ mod tests {
                 max_target_speed_ms: max_speed,
                 position_covariance: TEST_COV,
                 source: CandidateSource::GuardZone(1),
+                has_doppler: false,
             });
         }
 
@@ -2465,6 +2470,7 @@ mod tests {
             max_target_speed_ms: max_speed,
             position_covariance: TEST_COV,
             source: CandidateSource::GuardZone(1),
+            has_doppler: false,
         });
 
         let target = tracker.get_active_targets().next().unwrap();

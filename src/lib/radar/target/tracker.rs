@@ -64,6 +64,17 @@ pub(super) const MIN_UPDATES_FOR_TRACKING: u32 = 6;
 /// starts to delay real vessels.
 const MAX_MISFIT_SIGMAS: f64 = 0.9;
 
+/// The share of a Doppler-acquired target's last
+/// [`MIN_UPDATES_FOR_TRACKING`] fixes that the radar must have marked as
+/// approaching or receding before the target is confirmed.
+///
+/// A buoy, a beacon or a moored boat is marked in a sweep now and then, and
+/// one such sweep starts a target on it that would then follow its echo for
+/// as long as it stands there. A vessel under way is marked in most sweeps.
+/// On the Lauwersoog recordings in `tests/arpa` four tracks in five were of
+/// the first kind.
+const MIN_DOPPLER_FIX_SHARE: f64 = 0.5;
+
 /// Minimum number of updates before a target can be considered stationary.
 ///
 /// One update past [`MIN_UPDATES_FOR_TRACKING`]: a stationary
@@ -201,6 +212,9 @@ pub struct TargetCandidate {
     pub position_covariance: PositionCovariance,
     /// How this candidate was detected
     pub source: CandidateSource,
+    /// Whether enough of the echo approaches or recedes for the radar to
+    /// have marked it
+    pub has_doppler: bool,
 }
 
 /// One measured position of a target
@@ -208,6 +222,7 @@ struct Fix {
     time: u64,
     position: GeoPosition,
     covariance: PositionCovariance,
+    has_doppler: bool,
 }
 
 impl Fix {
@@ -216,6 +231,7 @@ impl Fix {
             time: candidate.time,
             position: candidate.position,
             covariance: candidate.position_covariance,
+            has_doppler: candidate.has_doppler,
         }
     }
 }
@@ -317,6 +333,9 @@ pub struct ActiveTarget {
     pub zone_alarm_radar: Option<String>,
     /// Reached Tracking at least once: confirmed, whatever its status now
     pub confirmed: bool,
+    /// Acquired because its echo approached or receded, not by a guard zone
+    /// or by hand
+    by_doppler: bool,
     /// Key of radar that last updated this target (for Signal K broadcast path)
     pub last_radar_key: String,
     /// Position of radar that last updated this target (for bearing/distance calculation)
@@ -363,6 +382,7 @@ impl ActiveTarget {
             awaiting_click_echo: is_manual,
             zone_alarm_radar: None,
             confirmed: false,
+            by_doppler: candidate.source == CandidateSource::Doppler,
             last_radar_key: candidate.radar_key.clone(),
             last_radar_position: candidate.radar_position,
         }
@@ -459,7 +479,16 @@ impl ActiveTarget {
     /// Whether the target moves like one object. A confirmed target has shown
     /// that it does, and may turn; a manual one is the user's own choice.
     fn moves_steadily(&self) -> bool {
-        self.confirmed || self.is_manual || steady_motion_misfit(&self.fixes) <= MAX_MISFIT_SIGMAS
+        self.confirmed
+            || self.is_manual
+            || (steady_motion_misfit(&self.fixes) <= MAX_MISFIT_SIGMAS && self.keeps_its_doppler())
+    }
+
+    /// Whether a target that Doppler acquired went on approaching or
+    /// receding; see [`MIN_DOPPLER_FIX_SHARE`].
+    fn keeps_its_doppler(&self) -> bool {
+        let marked = self.fixes.iter().filter(|f| f.has_doppler).count();
+        !self.by_doppler || marked as f64 >= MIN_DOPPLER_FIX_SHARE * self.fixes.len() as f64
     }
 
     /// Predict position at given time using motion model
@@ -1105,6 +1134,7 @@ mod tests {
             max_target_speed_ms: TEST_MAX_SPEED_MS,
             position_covariance: TEST_COV,
             source,
+            has_doppler: source == CandidateSource::Doppler,
         }
     }
 
@@ -1256,11 +1286,43 @@ mod tests {
                         4.0,
                     ),
                     covariance: if i == 5 { last } else { sigma(5.0) },
+                    has_doppler: false,
                 })
                 .collect()
         };
         assert!(steady_motion_misfit(&fixes(sigma(100.0))) < 1.0);
         assert!(steady_motion_misfit(&fixes(sigma(5.0))) > MAX_MISFIT_SIGMAS);
+    }
+
+    /// Feeds a tracker one Doppler-acquired echo standing still, marked by
+    /// the radar in the sweeps `marked` names, and returns its target.
+    fn doppler_target_marked_in(marked: &[u64]) -> ActiveTarget {
+        let mut tracker = TargetTracker::new_merged();
+        for i in 0..MIN_UPDATES_FOR_TRACKING as u64 + 2 {
+            let mut candidate = make_candidate_with_source(
+                52.01,
+                4.0,
+                i * 2500,
+                if i == 0 {
+                    CandidateSource::Doppler
+                } else {
+                    CandidateSource::Anywhere
+                },
+            );
+            candidate.has_doppler = marked.contains(&i);
+            tracker.process_candidate(candidate);
+        }
+        tracker.active_targets.into_values().next().unwrap()
+    }
+
+    #[test]
+    fn a_buoy_marked_by_doppler_once_is_not_confirmed() {
+        assert!(!doppler_target_marked_in(&[0]).confirmed);
+    }
+
+    #[test]
+    fn a_target_marked_by_doppler_in_most_sweeps_is_confirmed() {
+        assert!(doppler_target_marked_in(&[0, 1, 3, 4, 5, 7]).confirmed);
     }
 
     #[test]
@@ -2240,6 +2302,7 @@ mod tests {
             max_target_speed_ms: max_speed_ms,
             position_covariance: TEST_COV,
             source: CandidateSource::GuardZone(1),
+            has_doppler: false,
         }
     }
 
@@ -2464,6 +2527,7 @@ mod tests {
                 max_target_speed_ms: max_speed_ms,
                 position_covariance: TEST_COV,
                 source: CandidateSource::GuardZone(1),
+                has_doppler: false,
             });
         }
 
@@ -2480,6 +2544,7 @@ mod tests {
                 max_target_speed_ms: max_speed_ms,
                 position_covariance: TEST_COV,
                 source: CandidateSource::GuardZone(1),
+                has_doppler: false,
             });
         }
 
@@ -2538,6 +2603,7 @@ mod tests {
                 max_target_speed_ms: max_speed_ms,
                 position_covariance: TEST_COV,
                 source: CandidateSource::GuardZone(1),
+                has_doppler: false,
             });
         }
         let target = tracker.get_active_targets().next().unwrap();
@@ -2562,6 +2628,7 @@ mod tests {
             max_target_speed_ms: max_speed_ms,
             position_covariance: TEST_COV,
             source: CandidateSource::GuardZone(1),
+            has_doppler: false,
         };
         // The mature track rejects the bogus update; because the candidate
         // comes from a guard zone, a fresh acquiring target is created
