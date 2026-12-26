@@ -30,8 +30,9 @@ The other radars stay available through Mayara's own GUI and the Signal K API
 as usual.
 
 Without `--multiple-radar` Mayara stops looking once it has found a radar, so
-it never sees a second one and shows the first. Naming a radar keeps it
-looking until that one is found.
+it does not see a second antenna and shows the first; the two ranges of a dual
+range radar are found together and still need one to be named. Naming a radar
+keeps Mayara looking until that one is found.
 
 A radar of the plotter's own brand is never emulated: the plotter shows it as
 it is.
