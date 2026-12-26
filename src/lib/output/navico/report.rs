@@ -202,6 +202,7 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::brand::navico::power_of_status;
     use crate::output::navico::tests::{controls, controls_with_rain_switch};
 
     #[test]
@@ -229,6 +230,11 @@ mod tests {
         let warming = state_mode(&shared);
         assert_eq!(warming[STATE_MODE_STATUS], STATUS_WARMING_UP);
         assert_eq!(warming[STATE_MODE_WARMUP..][..4], 90u32.to_le_bytes());
+        // Mayara reading this report sees a radar that is not ready yet.
+        assert_eq!(
+            power_of_status(warming[STATE_MODE_STATUS]),
+            Some(Power::Preparing)
+        );
 
         // Left over from the warm-up, the time says nothing once it is over.
         set(ControlId::Power, Power::Standby as i32 as f64);

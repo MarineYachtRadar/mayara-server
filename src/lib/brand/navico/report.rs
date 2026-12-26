@@ -1529,7 +1529,7 @@ fn error_name(code: u32) -> Option<&'static str> {
 const STATUS_WARMING_UP: u8 = 3;
 const STATUS_DETECTING_SCANNER: u8 = 5;
 
-fn power_of_status(status: u8) -> Option<Power> {
+pub(crate) fn power_of_status(status: u8) -> Option<Power> {
     match status {
         0 => Some(Power::Off),
         1 => Some(Power::Standby),
