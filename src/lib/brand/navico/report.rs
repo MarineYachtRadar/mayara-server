@@ -1390,6 +1390,11 @@ impl NavicoReportReceiver {
         }
     }
 
+    /// The distance a 3G+ spoke covers, from its two range fields. With the
+    /// divisor at 512 (a quarter meter per unit of `small_range`) every echo
+    /// sat 2.4% too close: a fixed echo that a Garmin radar and plotter put at
+    /// 1125 m was drawn at 1133 m by a B&G plotter from a 4G's spokes, and
+    /// read as 1107 m from the same spokes here.
     fn validate_4g_header(header: &Gen3PlusHeader) -> Option<(u32, SpokeBearing, Option<u16>)> {
         if header.header_len != (RADAR_LINE_HEADER_LENGTH as u8) {
             log::warn!(
@@ -1409,14 +1414,10 @@ impl NavicoReportReceiver {
         let heading = header.heading;
         let angle = header.angle / 2;
 
-        let range = if header.large_range == 0x80 {
-            if header.small_range == 0xffff {
-                0
-            } else {
-                (header.small_range as u32) / 4
-            }
+        let range = if header.large_range == SMALL_RANGE_ONLY && header.small_range == NO_RANGE {
+            0
         } else {
-            ((header.large_range as u32) * (header.small_range as u32)) / 512
+            (header.large_range as u32) * (header.small_range as u32) / SPOKE_RANGE_DIVISOR
         };
 
         // Navico encodes heading in SPOKES_RAW (4096) units; halve to bring it
@@ -1455,6 +1456,13 @@ impl NavicoReportReceiver {
         Some((range, angle, heading))
     }
 }
+
+/// `large_range` of a spoke whose range needs `small_range` alone.
+const SMALL_RANGE_ONLY: u16 = 0x80;
+/// `small_range` of a spoke that has no range.
+const NO_RANGE: u16 = 0xffff;
+/// A 3G+ spoke covers `large_range * small_range / 500` meters.
+const SPOKE_RANGE_DIVISOR: u32 = 500;
 
 /// Parse the body of a 0xC611 active-error list report into the set of active
 /// NRP `eRadarErrorType` codes. Layout:
@@ -1796,21 +1804,21 @@ mod tests {
                 0x18, 0x02, 0x98, 0x06, 0x00, 0x44, 0x80, 0x00, 0x2c, 0x0d, 0x00, 0x80, 0x84, 0x03,
                 0xb6, 0x83, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0xa0,
             ],
-            225,
+            230,
         ),
         (
             [
                 0x18, 0x02, 0xe7, 0x08, 0x00, 0x44, 0x80, 0x00, 0x71, 0x0c, 0x00, 0x80, 0x0c, 0x07,
                 0x08, 0xa2, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0xa0,
             ],
-            451,
+            461,
         ),
         (
             [
                 0x18, 0x02, 0xff, 0x0e, 0x00, 0x44, 0x80, 0x00, 0xa1, 0x08, 0x00, 0x80, 0xa0, 0x0c,
                 0x05, 0xa7, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0xa0,
             ],
-            808,
+            827,
         ),
     ];
 
@@ -1834,6 +1842,18 @@ mod tests {
                 "header {header:02x?}"
             );
         }
+    }
+
+    /// Beyond what `small_range` holds, `large_range` scales it up: twice the
+    /// `large_range` is twice the distance.
+    #[test]
+    fn large_range_scales_the_spoke_range() {
+        let (mut header, range) = GEN3_SPOKE_HEADERS[0];
+        header[6..8].copy_from_slice(&(2 * super::SMALL_RANGE_ONLY).to_le_bytes());
+        let (doubled, _, _) =
+            NavicoReportReceiver::validate_header(Model::Gen3, &header, 0).unwrap();
+        assert_eq!(doubled, 460);
+        assert_eq!(doubled / 2, range);
     }
 
     /// A 3G must not be decoded with the BR24 layout: that reads `small_range`
