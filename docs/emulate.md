@@ -335,6 +335,12 @@ that had another radar before keeps that one selected and shows it as
 "Off/Not connected". Choose the new one on the plotter: in the radar app, tap
 **Change scanner** and pick the `Quantum Radome`.
 
+## With a real Quantum on the network
+
+Do not use `--emulate raymarine` on a boat that also has a real Quantum on
+the same network. It was tried only with the real Quantum switched off; a
+plotter is expected to cope with one Quantum at a time.
+
 ## What the plotter shows
 
 | Control      | Effect on the source radar                                    |
