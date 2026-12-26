@@ -35,10 +35,6 @@ Any other combination is expected to work and has not been tried.
 A Furuno TZMAP9 showed the Navico 4G with its picture and controls. The
 distance of echoes was not measured there.
 
-A radar that warms up is not shown as warming up: a B&G plotter says
-"Detecting scanner" and a Raymarine plotter "Standby" until the radar is
-ready. Transmit pressed before that does nothing.
-
 ## Which radar is shown
 
 A plotter gets one emulated radar. When Mayara finds a single radar, that is
