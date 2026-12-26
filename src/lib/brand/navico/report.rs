@@ -855,14 +855,8 @@ impl NavicoReportReceiver {
     }
 
     fn set_status(&mut self, status: u8) -> Result<(), Error> {
-        let power = match status {
-            0 => Power::Off,
-            1 => Power::Standby,
-            2 => Power::Transmit,
-            5 => Power::Preparing,
-            _ => {
-                bail!("{}: Unknown radar status {}", self.common.key, status);
-            }
+        let Some(power) = power_of_status(status) else {
+            bail!("{}: Unknown radar status {}", self.common.key, status);
         };
         self.reported_power = power;
         self.publish_power();
@@ -1531,14 +1525,29 @@ fn error_name(code: u32) -> Option<&'static str> {
     })
 }
 
+/// A radar says 3 while it warms up and 5 while it looks for its scanner.
+const STATUS_WARMING_UP: u8 = 3;
+const STATUS_DETECTING_SCANNER: u8 = 5;
+
+fn power_of_status(status: u8) -> Option<Power> {
+    match status {
+        0 => Some(Power::Off),
+        1 => Some(Power::Standby),
+        2 => Some(Power::Transmit),
+        STATUS_WARMING_UP | STATUS_DETECTING_SCANNER => Some(Power::Preparing),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        LookupDoppler, Model, NavicoReportReceiver, StateConfig, StateMode, StateProperties,
-        StateSetup, error_name, parse_radar_errors, sea_state_of, set_reported_sectors,
-        wire_to_legend,
+        LookupDoppler, Model, NavicoReportReceiver, STATUS_DETECTING_SCANNER, STATUS_WARMING_UP,
+        StateConfig, StateMode, StateProperties, StateSetup, error_name, parse_radar_errors,
+        power_of_status, sea_state_of, set_reported_sectors, wire_to_legend,
     };
     use crate::radar::Legend;
+    use crate::radar::Power;
     use crate::radar::settings::{ControlId, new_sector};
     use crate::radar::units::Units;
     use crate::util::{c_wide_string, decode_exact};
@@ -1548,6 +1557,17 @@ mod tests {
         bytes[0] = sub_opcode;
         bytes[1] = 0xc4;
         bytes
+    }
+
+    #[test]
+    fn a_radar_that_warms_up_or_looks_for_its_scanner_is_preparing() {
+        assert_eq!(power_of_status(STATUS_WARMING_UP), Some(Power::Preparing));
+        assert_eq!(
+            power_of_status(STATUS_DETECTING_SCANNER),
+            Some(Power::Preparing)
+        );
+        assert_eq!(power_of_status(2), Some(Power::Transmit));
+        assert_eq!(power_of_status(4), None);
     }
 
     #[test]
