@@ -23,6 +23,8 @@ mod report;
 mod settings;
 
 #[cfg(test)]
+pub(crate) use report::power_of_status;
+#[cfg(test)]
 pub(crate) use settings::controls_for_every_model;
 
 use protocol::{

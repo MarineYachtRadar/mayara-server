@@ -203,6 +203,11 @@ second, and the two state reports again right after any command or query, so
 the plotter sees its change confirmed. `PendingRange` covers the time the
 radar needs to take a new range.
 
+A radar that warms up is status 3 in `0xC401`, with the seconds left as a
+32-bit number at byte 10, which a plotter reads in that status only. Both are
+from the plotter's own code, and a Vulcan 12 counts down by them. Status 5
+is "detecting scanner" on the plotter, not warming up.
+
 **Commands.** A plotter showing a radar sends `0xC1A0` pings and `0xC2xx`
 queries to the command group several times a second. That is what stamps
 `PlotterWatch`: the discovery query cannot be used, because mayara's own

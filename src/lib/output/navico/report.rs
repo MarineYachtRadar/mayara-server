@@ -24,10 +24,12 @@ const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 /// `0xC401` status values.
 const STATUS_STANDBY: u8 = 1;
 const STATUS_TRANSMIT: u8 = 2;
-const STATUS_PREPARING: u8 = 5;
+const STATUS_WARMING_UP: u8 = 3;
 
 const STATE_MODE_LENGTH: usize = 18;
 const STATE_MODE_STATUS: usize = 2;
+/// Seconds of warm-up left, which a plotter reads while the radar warms up.
+const STATE_MODE_WARMUP: usize = 10;
 
 /// Offsets into `0xC402`, see `brand::navico::report::StateSetup`.
 const SETUP_RANGE: usize = 2;
@@ -112,11 +114,16 @@ fn state_mode(shared: &Shared) -> Vec<u8> {
     report[1] = CATEGORY_STATE;
     report[STATE_MODE_STATUS] = match power {
         Power::Transmit => STATUS_TRANSMIT,
-        Power::Preparing => STATUS_PREPARING,
+        Power::Preparing => STATUS_WARMING_UP,
         // A radar that is off or faulted cannot be reached through the
         // plotter either way; the picture stopping says the rest.
         _ => STATUS_STANDBY,
     };
+    if power == Power::Preparing {
+        let seconds = shared.control(ControlId::WarmupTime).unwrap_or_default();
+        let seconds = seconds.max(0.) as u32;
+        report[STATE_MODE_WARMUP..][..4].copy_from_slice(&seconds.to_le_bytes());
+    }
     report
 }
 
@@ -195,6 +202,7 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::brand::navico::power_of_status;
     use crate::output::navico::tests::{controls, controls_with_rain_switch};
 
     #[test]
@@ -210,6 +218,27 @@ mod tests {
             .set(&ControlId::Power, Power::Transmit as i32 as f64, None)
             .unwrap();
         assert_eq!(state_mode(&shared)[STATE_MODE_STATUS], STATUS_TRANSMIT);
+    }
+
+    #[test]
+    fn a_warming_up_radar_is_reported_with_the_time_it_still_needs() {
+        let shared = Shared::new(controls());
+        let set = |id, value| shared.controls.set(&id, value, None).unwrap();
+        set(ControlId::WarmupTime, 90.);
+
+        set(ControlId::Power, Power::Preparing as i32 as f64);
+        let warming = state_mode(&shared);
+        assert_eq!(warming[STATE_MODE_STATUS], STATUS_WARMING_UP);
+        assert_eq!(warming[STATE_MODE_WARMUP..][..4], 90u32.to_le_bytes());
+        // Mayara reading this report sees a radar that is not ready yet.
+        assert_eq!(
+            power_of_status(warming[STATE_MODE_STATUS]),
+            Some(Power::Preparing)
+        );
+
+        // Left over from the warm-up, the time says nothing once it is over.
+        set(ControlId::Power, Power::Standby as i32 as f64);
+        assert_eq!(state_mode(&shared)[STATE_MODE_WARMUP..][..4], [0; 4]);
     }
 
     #[test]

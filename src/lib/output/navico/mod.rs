@@ -234,6 +234,7 @@ mod tests {
 
         let mut controls = HashMap::new();
         new_numeric(ControlId::Range, 0., 100_000.).build(&mut controls);
+        new_numeric(ControlId::WarmupTime, 0., 255.).build(&mut controls);
         for id in [ControlId::Gain, ControlId::Sea, ControlId::Rain] {
             new_auto(id, 0., 100., HAS_AUTO_NOT_ADJUSTABLE).build(&mut controls);
         }

@@ -117,9 +117,10 @@ const OFF: u8 = 0;
 const NO_BEARING_OFFSET: u32 = 0;
 const NO_TIME: u16 = 0;
 
-/// Milliseconds until the scanner state changes again. The emulated radar
-/// never warms up or spins down on a timer, so its state is always settled.
+/// Milliseconds until the scanner state changes again, for a radar that is
+/// not warming up: its state is settled.
 const NO_STATE_CHANGE_PENDING: u32 = 0;
+const MILLISECONDS_PER_SECOND: u32 = 1000;
 
 /// The range B fields still have to carry something in single-range mode;
 /// 1/2 NM is what the captured radar reports.
@@ -171,6 +172,14 @@ fn reports(shared: &Shared) -> Vec<Vec<u8>> {
         // standby over this protocol; the picture stopping says the rest.
         _ => STATE_STANDBY,
     } as u8;
+    // A plotter counts down to the end of the warm-up from this.
+    let state_change = match power {
+        Power::Preparing => {
+            let seconds = shared.control(ControlId::WarmupTime).unwrap_or_default();
+            (seconds.max(0.) as u32).saturating_mul(MILLISECONDS_PER_SECOND)
+        }
+        _ => NO_STATE_CHANGE_PENDING,
+    };
 
     let gain_auto = shared.control_auto(ControlId::Gain);
     let gain = percent_to_wire(shared.control(ControlId::Gain));
@@ -192,7 +201,7 @@ fn reports(shared: &Shared) -> Vec<Vec<u8>> {
 
     vec![
         packet_u8(MSG_SCANNER_STATE, scanner_state),
-        packet_u32(MSG_STATE_CHANGE, NO_STATE_CHANGE_PENDING),
+        packet_u32(MSG_STATE_CHANGE, state_change),
         packet_u8(MSG_TRANSMIT_MODE, u8::from(transmitting)),
         packet_u8(MSG_TRANSMIT_MODE_CURRENT, u8::from(transmitting)),
         packet_u8(MSG_SCAN_TYPE, SCAN_TYPE_SINGLE),
@@ -341,6 +350,32 @@ mod tests {
             .find(|r| u32::from_le_bytes(r[0..4].try_into().unwrap()) == message_id)
             .unwrap_or_else(|| panic!("no report 0x{message_id:04x}"))[GMN_HEADER_LEN..]
             .to_vec()
+    }
+
+    #[test]
+    fn a_warming_up_radar_is_reported_with_the_time_it_still_needs() {
+        use crate::output::garmin_xhd::tests::controls_with;
+
+        let controls = controls_with(&[ControlId::Range, ControlId::WarmupTime], &[]);
+        let (shared, _echo_rx) = Shared::new(controls);
+        let set = |id, value| shared.controls.set(&id, value, None).unwrap();
+        set(ControlId::WarmupTime, 90.);
+
+        set(ControlId::Power, Power::Preparing as u32 as f64);
+        let reports = super::reports(&shared);
+        assert_eq!(
+            report_of(&reports, MSG_SCANNER_STATE),
+            [STATE_WARMING_UP as u8]
+        );
+        assert_eq!(
+            report_of(&reports, MSG_STATE_CHANGE),
+            90_000u32.to_le_bytes()
+        );
+
+        // Left over from the warm-up, the time says nothing once it is over.
+        set(ControlId::Power, Power::Standby as u32 as f64);
+        let reports = super::reports(&shared);
+        assert_eq!(report_of(&reports, MSG_STATE_CHANGE), 0u32.to_le_bytes());
     }
 
     #[test]
