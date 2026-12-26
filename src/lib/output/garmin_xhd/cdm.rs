@@ -5,7 +5,7 @@
 //! announces itself as a GMR xHD, quickly at first so it shows up on a plotter
 //! that was already switched on, then at the leisurely rate a real one uses.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -89,18 +89,7 @@ fn heartbeat(sequence: u32) -> Vec<u8> {
     super::packet(MSG_CDM_HEARTBEAT, &body)
 }
 
-pub(super) async fn run(
-    local_addr: Ipv4Addr,
-    subsys: &mut SubsystemHandle,
-) -> Result<(), RadarError> {
-    let socket = match multicast_send(&CDM_HEARTBEAT_ADDRESS, local_addr) {
-        Ok(socket) => socket,
-        Err(e) => {
-            log::error!("Garmin xHD heartbeat: cannot open socket: {e}");
-            return Ok(());
-        }
-    };
-
+pub(super) async fn run(socket: UdpSocket, subsys: &mut SubsystemHandle) -> Result<(), RadarError> {
     let mut sequence: u32 = 0;
     loop {
         if let Err(e) = socket.send(&heartbeat(sequence)).await {
@@ -169,25 +158,23 @@ fn reply(request: &[u8]) -> Option<Vec<u8>> {
     (message_id == MSG_CDM_PRODUCT_DATA_REQUEST).then(product_data)
 }
 
+/// The sockets the heartbeat goes out on and identity requests come in on.
+pub(super) fn open(local_addr: Ipv4Addr) -> std::io::Result<(UdpSocket, UdpSocket)> {
+    let heartbeat = multicast_send(&CDM_HEARTBEAT_ADDRESS, local_addr)?;
+    let identity = crate::network::new_socket()?;
+    identity.bind(&SocketAddr::from((local_addr, CDM_CONTROL_PORT)).into())?;
+    Ok((heartbeat, UdpSocket::from_std(identity.into())?))
+}
+
 /// Answer what a plotter asks the emulated radar on the CDM control port.
 ///
 /// A plotter that has heard the heartbeat asks who sent it, and goes on asking
 /// with every heartbeat. That makes the requests the sign a plotter is there.
 pub(super) async fn run_control(
-    local_addr: Ipv4Addr,
+    socket: UdpSocket,
     plotter: Arc<PlotterWatch>,
     subsys: &mut SubsystemHandle,
 ) -> Result<(), RadarError> {
-    let socket = match UdpSocket::bind((local_addr, CDM_CONTROL_PORT)).await {
-        Ok(socket) => socket,
-        Err(e) => {
-            log::error!(
-                "Garmin xHD identity: cannot listen on {local_addr}:{CDM_CONTROL_PORT}: {e}"
-            );
-            return Ok(());
-        }
-    };
-
     let mut buffer = [0u8; REQUEST_BUFFER];
     loop {
         tokio::select! {

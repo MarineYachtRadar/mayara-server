@@ -266,15 +266,19 @@ pub(super) fn spawn(
             spokes,
             multicast_send(&REPORT_ADDRESS, local_addr)?,
             command::listen(local_addr)?,
+            cdm::open(local_addr)?,
         ))
     });
-    let (spoke_socket, report_socket, command_socket) = match sockets {
-        Ok(sockets) => sockets,
-        Err(e) => {
-            log::error!("{key}: --emulate garmin: cannot open its sockets on {local_addr}: {e}");
-            return None;
-        }
-    };
+    let (spoke_socket, report_socket, command_socket, (heartbeat_socket, identity_socket)) =
+        match sockets {
+            Ok(sockets) => sockets,
+            Err(e) => {
+                log::error!(
+                    "{key}: --emulate garmin: cannot open its sockets on {local_addr}: {e}"
+                );
+                return None;
+            }
+        };
 
     log::info!("{key}: shown to Garmin chartplotters as a GMR xHD on {local_addr}");
 
@@ -288,13 +292,15 @@ pub(super) fn spawn(
         async move |s: &mut SubsystemHandle| {
             s.start(SubsystemBuilder::new(
                 "Heartbeat",
-                async move |s: &mut SubsystemHandle| cdm::run(local_addr, s).await,
+                async move |s: &mut SubsystemHandle| cdm::run(heartbeat_socket, s).await,
             ));
 
             let plotter = shared.plotter.clone();
             s.start(SubsystemBuilder::new(
                 "Identity",
-                async move |s: &mut SubsystemHandle| cdm::run_control(local_addr, plotter, s).await,
+                async move |s: &mut SubsystemHandle| {
+                    cdm::run_control(identity_socket, plotter, s).await
+                },
             ));
 
             let status_shared = shared.clone();

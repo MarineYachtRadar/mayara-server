@@ -151,8 +151,12 @@ fn handle(datagram: &[u8], shared: &Shared, reply_tx: &tokio::sync::mpsc::Sender
                 ..manual(ControlId::Rain, percent)
             }
         }),
+        // The plotter offers the level only while rain filtering is on, so a
+        // level says the switch is on too. Reading the switch from the radar
+        // instead would switch it off again when the level follows the
+        // switch command faster than the radar reports back.
         MSG_RANGE_A_RAIN_GAIN => percent().map(|p| ControlValue {
-            enabled: shared.control_enabled(ControlId::Rain),
+            enabled: shared.control_enabled(ControlId::Rain).map(|_| true),
             ..manual(ControlId::Rain, p)
         }),
 
@@ -339,14 +343,11 @@ mod tests {
         assert_eq!(on.enabled, Some(true));
         assert_eq!(on.as_f64().unwrap(), 30.0);
 
-        rain(30., true);
+        // The radar has not reported the switch on yet: the level must not
+        // switch it off again.
         let level =
             command(&shared, &packet_u16(MSG_RANGE_A_RAIN_GAIN, 6000)).expect("control change");
-        assert_eq!(
-            level.enabled,
-            Some(true),
-            "the level leaves the switch alone"
-        );
+        assert_eq!(level.enabled, Some(true));
         assert_eq!(level.as_f64().unwrap(), 60.0);
 
         let off = command(&shared, &packet_u8(MSG_RANGE_A_RAIN_MODE, 0)).expect("control change");

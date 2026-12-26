@@ -173,7 +173,14 @@ pub(crate) fn start(info: &RadarInfo, radars: &SharedRadars, subsys: &SubsystemH
     let state = state.get_or_insert_with(State::default);
     match state.selection.offer(&key, info.emulate_radar.as_deref()) {
         Verdict::Pass => {}
-        Verdict::Show => state.running = spawn(brand, info, radars, subsys),
+        Verdict::Show => {
+            state.running = spawn(brand, info, radars, subsys);
+            if state.running.is_none() {
+                // Not shown after all, so it is tried again when the radar
+                // is next found rather than passed over as already shown.
+                state.selection.shown = None;
+            }
+        }
         Verdict::Ambiguous(found) => {
             if let Some(running) = state.running.take() {
                 running.tasks.initiate_shutdown();
@@ -268,6 +275,20 @@ mod tests {
         assert_eq!(named.offer("fur2", Some("fur2")), Verdict::Pass);
         assert!(named.forget("fur2"));
         assert_eq!(named.offer("fur2", Some("fur2")), Verdict::Show);
+    }
+
+    #[test]
+    fn a_radar_whose_emulation_did_not_start_is_tried_again() {
+        let mut selection = Selection::default();
+        assert_eq!(selection.offer("nav1", None), Verdict::Show);
+        selection.shown = None;
+        assert_eq!(selection.offer("nav1", None), Verdict::Show);
+        // It still counts as a radar found: a second one is a choice to make.
+        selection.shown = None;
+        assert!(matches!(
+            selection.offer("fur2", None),
+            Verdict::Ambiguous(_)
+        ));
     }
 
     #[test]

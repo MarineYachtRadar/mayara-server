@@ -1493,7 +1493,7 @@ impl SharedRadars {
         !radars.info.is_empty()
     }
 
-    /// Whether the locator goes on looking for radars.
+    /// Whether the locator goes on listening for radars.
     ///
     /// It stops at the first radar found unless told to find them all. A radar
     /// named with `--emulate-radar` is one the user is waiting for, so finding

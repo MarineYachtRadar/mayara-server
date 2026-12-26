@@ -302,7 +302,12 @@ impl Locator {
                                         // an Axiom sends one burst when "On" is pressed, then
                                         // stays silent. Waking an already-discovered radar is
                                         // done on demand from the power command instead.
-                                        if !self.args.is_replay() && radars.keep_looking(&self.args)
+                                        // That holds while waiting for a radar named
+                                        // with --emulate-radar: mayara goes on listening
+                                        // for it, but asks no more once it has a radar.
+                                        if !self.args.is_replay()
+                                            && (self.args.multiple_radar
+                                                || !radars.have_discovered())
                                         {
                                             let _ = send_beacon_requests(
                                                 &beacon_messages,
