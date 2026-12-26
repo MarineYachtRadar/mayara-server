@@ -71,7 +71,7 @@ const MAX_MISFIT_SIGMAS: f64 = 0.9;
 /// A buoy, a beacon or a moored boat is marked in a sweep now and then, and
 /// one such sweep starts a target on it that would then follow its echo for
 /// as long as it stands there. A vessel under way is marked in most sweeps.
-/// On the Lauwersoog recordings in `tests/arpa` four tracks in five were of
+/// On the Lauwersoog recordings in `tests/arpa` three tracks in four were of
 /// the first kind.
 const MIN_DOPPLER_FIX_SHARE: f64 = 0.5;
 
