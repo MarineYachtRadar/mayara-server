@@ -12,6 +12,7 @@ use crate::radar::{RadarInfo, SharedRadars};
 use crate::util::decode_head;
 use crate::{Brand, Cli};
 
+mod boat_data;
 // `capabilities::cap` is shared with the Garmin xHD output bridge, which
 // builds the bitmap it reports from the same bit numbers.
 pub(crate) mod capabilities;
@@ -196,6 +197,21 @@ impl GarminLocator {
 
             let report_name = info.key();
             radars.update(&mut info);
+
+            // Boat data is for the Doppler processing, and a recording cannot
+            // receive any.
+            if info.doppler && !self.args.is_replay() {
+                let sender = boat_data::BoatDataSender::new(
+                    report_name.clone(),
+                    *info.addr.ip(),
+                    info.nic_addr,
+                );
+                let boat_data = subsys.start(SubsystemBuilder::new(
+                    format!("{}-boat-data", report_name),
+                    async move |s: &mut SubsystemHandle| sender.run(s).await,
+                ));
+                radars.track_task(&report_name, boat_data);
+            }
 
             let mut report_receiver =
                 report::GarminReportReceiver::new(&self.args, info, radars.clone());
