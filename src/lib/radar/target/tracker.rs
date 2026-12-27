@@ -162,6 +162,26 @@ const MIN_TURN_LEG_SIGMAS: f64 = 2.0;
 /// filter to have a speed.
 const MIN_UPDATES_FOR_OWN_SPEED: u32 = 3;
 
+/// How far in range (metres) and bearing (degrees) from a confirmed target
+/// an echo is taken for that target's own, received through a side lobe of
+/// the antenna, and starts no target.
+///
+/// A strong echo is also received, weaker, when the antenna points a few
+/// degrees past the vessel: a second echo at the very same range, to one
+/// side. On the Lauwersoog departure recording the ferry had one in three
+/// sweeps of four, 3.5-5.4 degrees off and within 20 m of her own echo's
+/// range, and it was tracked beside her for ten minutes. The range margin
+/// is wider than that because a target's position is the middle of an echo
+/// that may be 200 m deep.
+///
+/// The cost: a second vessel is not acquired for as long as it stays at
+/// the range of a confirmed one and this close in bearing. A target that
+/// exists is not affected, whatever it passes.
+const SIDE_LOBE_RANGE_M: f64 = 60.0;
+
+/// See [`SIDE_LOBE_RANGE_M`].
+const SIDE_LOBE_BEARING_DEG: f64 = 7.0;
+
 /// Maximum COG difference (radians) for two close-by candidate targets
 /// to be treated as duplicates. Two real vessels close together (a tug
 /// and tow within 100 m, a row of moored boats) can sit inside the
@@ -1169,6 +1189,10 @@ impl TargetTracker {
             }
         }
 
+        if self.is_side_lobe_echo(&candidate) {
+            return ProcessResult::Ignored;
+        }
+
         // 2. Only create new targets from GuardZone and Doppler candidates
         // "Anywhere" candidates are only for updating existing targets
         match candidate.source {
@@ -1182,6 +1206,24 @@ impl TargetTracker {
                 ProcessResult::Ignored
             }
         }
+    }
+
+    /// Whether `candidate` lies beside a confirmed target that its radar is
+    /// tracking, at that target's range; see [`SIDE_LOBE_RANGE_M`].
+    fn is_side_lobe_echo(&self, candidate: &TargetCandidate) -> bool {
+        let Some(radar) = candidate.radar_position else {
+            return false;
+        };
+        let range = calculate_distance(&radar, &candidate.position);
+        let bearing = calculate_bearing(&radar, &candidate.position);
+        self.active_targets.values().any(|target| {
+            let off = (calculate_bearing(&radar, &target.position) - bearing).rem_euclid(TAU);
+            target.confirmed
+                && target.status == TargetStatus::Tracking
+                && target.last_radar_key == candidate.radar_key
+                && (calculate_distance(&radar, &target.position) - range).abs() < SIDE_LOBE_RANGE_M
+                && off.min(TAU - off).to_degrees() < SIDE_LOBE_BEARING_DEG
+        })
     }
 
     /// Find the target `candidate` is an echo of.
@@ -1690,6 +1732,53 @@ mod tests {
         let far_lon = 4.0 + 400.0 / meters_per_degree_longitude(&52.0);
         let result = tracker.process_candidate(make_candidate(52.0, far_lon, 12_580));
         assert!(matches!(result, ProcessResult::NewAcquiring(_)));
+    }
+
+    /// A tracker with a confirmed target standing 3 km north of the radar,
+    /// and what it makes of an echo `range` metres from the radar at
+    /// `bearing_deg`, one sweep later.
+    fn echo_beside_a_confirmed_target(range: f64, bearing_deg: f64) -> ProcessResult {
+        let mut tracker = TargetTracker::new_merged();
+        let lat_of = |range: f64, bearing: f64| {
+            52.0 + range * bearing.to_radians().cos() / METERS_PER_DEGREE_LATITUDE
+        };
+        let lon_of = |range: f64, bearing: f64| {
+            4.0 + range * bearing.to_radians().sin() / meters_per_degree_longitude(&52.0)
+        };
+        let sweeps = u64::from(MIN_UPDATES_FOR_TRACKING);
+        for i in 0..sweeps {
+            tracker.process_candidate(make_candidate(lat_of(3000.0, 0.0), 4.0, i * 2500));
+        }
+        assert!(tracker.get_active_targets().next().unwrap().confirmed);
+        tracker.process_candidate(make_candidate(
+            lat_of(range, bearing_deg),
+            lon_of(range, bearing_deg),
+            sweeps * 2500,
+        ))
+    }
+
+    #[test]
+    fn an_echo_at_a_targets_range_a_few_degrees_aside_starts_no_target() {
+        assert!(matches!(
+            echo_beside_a_confirmed_target(3000.0, 4.0),
+            ProcessResult::Ignored
+        ));
+        assert!(matches!(
+            echo_beside_a_confirmed_target(3000.0, -4.0),
+            ProcessResult::Ignored
+        ));
+    }
+
+    #[test]
+    fn an_echo_well_aside_of_a_target_or_at_another_range_starts_its_own() {
+        assert!(matches!(
+            echo_beside_a_confirmed_target(3000.0, 10.0),
+            ProcessResult::NewAcquiring(_)
+        ));
+        assert!(matches!(
+            echo_beside_a_confirmed_target(3150.0, 4.0),
+            ProcessResult::NewAcquiring(_)
+        ));
     }
 
     #[test]
