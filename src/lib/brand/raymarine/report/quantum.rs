@@ -280,6 +280,25 @@ fn status_to_power(status: u8, key: &str) -> Power {
     }
 }
 
+/// The mode a Quantum reports in `0x280005`, once a second, while it sleeps.
+/// It then sends no status report, so this is all that tells it is off.
+/// Seen on a Q24C and two Quantum 2 radars, and only while they slept.
+const MODE_SLEEPING: u32 = 5;
+
+/// Whether a radar mode report (`0x280005`) says the radar is asleep.
+fn mode_report_says_asleep(data: &[u8]) -> bool {
+    data.get(4..8) == Some(MODE_SLEEPING.to_le_bytes().as_slice())
+}
+
+pub(super) fn process_mode_report(receiver: &mut RaymarineReportReceiver, data: &[u8]) {
+    log::trace!("{}: Quantum radar mode report", receiver.common.key);
+    if mode_report_says_asleep(data) {
+        receiver
+            .common
+            .set_value(&ControlId::Power, Power::Off as i32 as f64);
+    }
+}
+
 pub(super) fn process_status_report(receiver: &mut RaymarineReportReceiver, data: &[u8]) {
     if receiver.model.is_none() {
         return;
