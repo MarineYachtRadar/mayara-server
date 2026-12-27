@@ -787,6 +787,7 @@ impl RadarInfo {
         for task in self.tasks.0.lock().unwrap().drain(..) {
             task.initiate_shutdown();
         }
+        self.controls.clear_radar_error_notifications();
         crate::output::forget(&self.key);
     }
 
@@ -3664,6 +3665,26 @@ mod tests {
             SharedRadars::new().listen_for_at(&args, NOW),
             ListenFor::Every
         );
+    }
+
+    /// A radar forgotten while it reports an error leaves no receiver to
+    /// clear the alarm, so forgetting it must (#1006).
+    #[test]
+    fn forgetting_a_radar_clears_its_error_alarms() {
+        let radars = SharedRadars::new();
+        let radar = radars
+            .add(test_helpers::radar_info(&radars, "1006", None))
+            .unwrap();
+        radar
+            .controls
+            .send_radar_error_notification(0x12, None, true);
+        let mut deltas = radars.new_sk_client_subscription();
+
+        radars.remove(&radar.key());
+
+        let delta = serde_json::to_string(&deltas.try_recv().unwrap()).unwrap();
+        assert!(delta.contains(".error.0x12"), "{delta}");
+        assert!(delta.contains(r#""state":"normal""#), "{delta}");
     }
 
     #[test]

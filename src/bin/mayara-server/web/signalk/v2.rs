@@ -1798,6 +1798,13 @@ async fn ws_signalk_delta(
 
     sk_delta.add_settings_warning(&radars.settings_storage());
 
+    // An error is announced when it appears, so a client that connects
+    // while one stands is told here. Like the settings warning, this goes
+    // out whatever the client subscribed to.
+    for radar in radars.get_active() {
+        radar.controls.add_active_error_notifications(&mut sk_delta);
+    }
+
     if let Some(sk_delta) = sk_delta.build() {
         send_message(socket, sk_delta).await?;
     }
