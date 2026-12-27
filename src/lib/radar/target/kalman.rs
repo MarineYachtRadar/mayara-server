@@ -41,6 +41,7 @@ fn measurement_noise(covariance: PositionCovariance) -> Matrix2x2 {
 /// - x[1]: longitude offset (meters)
 /// - x[2]: latitude velocity (m/s)
 /// - x[3]: longitude velocity (m/s)
+#[derive(Clone)]
 pub struct KalmanFilter {
     /// State vector [lat_m, lon_m, vlat_m/s, vlon_m/s]
     state: Vector4,
