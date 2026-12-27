@@ -30,7 +30,8 @@ use crate::radar::settings::{
     RANGE_UNITS_NAUTICAL, RANGE_UNITS_STATUTE,
 };
 use crate::radar::{
-    DUAL_RANGE_A, DUAL_RANGE_B, Power, RadarError, RadarInfo, transmit_claim_after_request,
+    CommandOutcome, DUAL_RANGE_A, DUAL_RANGE_B, Power, RadarError, RadarInfo,
+    transmit_claim_after_request,
 };
 use crate::replay::RadarSocket;
 use crate::util::{PrintableSpoke, decode_head};
@@ -498,8 +499,10 @@ impl FurunoReportReceiver {
                                 cs.dual_range_id = DUAL_RANGE_A;
                             }
                             let claim = transmit_claim_after_request(self.transmit_is_ours, DUAL_RANGE_A, &cv.control_value);
-                            self.common.process_control_update( cv, &mut self.command_sender).await?;
-                            self.transmit_is_ours = claim;
+                            let outcome = self.common.process_control_update( cv, &mut self.command_sender).await?;
+                            if outcome == CommandOutcome::Done {
+                                self.transmit_is_ours = claim;
+                            }
                         },
                     }
                 },
@@ -529,11 +532,16 @@ impl FurunoReportReceiver {
                             );
                             let a_is_ours = self.transmit_is_ours == Some(DUAL_RANGE_A)
                                 || (self.transmit_is_ours == Some(DUAL_RANGE_B) && !self.range_a_is_theirs);
+                            let Some(ref mut cb) = self.common_b else {
+                                continue;
+                            };
+                            let outcome = cb.process_control_update(cv, &mut self.command_sender).await?;
+                            if outcome == CommandOutcome::Refused {
+                                // Range B did not change, so neither does
+                                // who transmits, nor range A.
+                                continue;
+                            }
                             self.range_a_is_theirs = range_a_is_theirs(self.transmit_is_ours, claim, self.range_a_is_theirs, a_transmits);
-                            if let Some(ref mut cb) = self.common_b
-                                && let Err(e) = cb.process_control_update(cv, &mut self.command_sender).await {
-                                    return Err(e);
-                                }
                             self.transmit_is_ours = claim;
                             if restore_a {
                                 self.switch_range_a_back_on().await?;

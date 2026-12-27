@@ -21,8 +21,9 @@ use crate::network;
 use crate::radar::settings::{ControlId, ControlValue};
 use crate::radar::spoke::GenericSpoke;
 use crate::radar::{
-    BYTE_LOOKUP_LENGTH, CommonRadar, DUAL_RANGE_A, DUAL_RANGE_B, DopplerMode, Legend, Power,
-    RadarError, RadarInfo, SharedRadars, transmit_claim_after_report, transmit_claim_after_request,
+    BYTE_LOOKUP_LENGTH, CommandOutcome, CommonRadar, DUAL_RANGE_A, DUAL_RANGE_B, DopplerMode,
+    Legend, Power, RadarError, RadarInfo, SharedRadars, transmit_claim_after_report,
+    transmit_claim_after_request,
 };
 use crate::replay::RadarSocket;
 use crate::util::{c_string, decode_head};
@@ -674,7 +675,8 @@ impl GarminReportReceiver {
                         Err(_) => {},
                         Ok(cv) => {
                             let claim = transmit_claim_after_request(self.transmit_is_ours, DUAL_RANGE_A, &cv.control_value);
-                            if self.common.process_control_update(cv, &mut self.command_sender).await.is_ok() {
+                            let outcome = self.common.process_control_update(cv, &mut self.command_sender).await;
+                            if matches!(outcome, Ok(CommandOutcome::Done)) {
                                 self.transmit_is_ours = claim;
                             }
                         },
@@ -685,9 +687,11 @@ impl GarminReportReceiver {
                         Err(_) => {},
                         Ok(cv) => {
                             let claim = transmit_claim_after_request(self.transmit_is_ours, DUAL_RANGE_B, &cv.control_value);
-                            if let Some(ref mut cb) = self.common_b
-                                && cb.process_control_update(cv, &mut self.command_sender_b).await.is_ok() {
-                                self.transmit_is_ours = claim;
+                            if let Some(ref mut cb) = self.common_b {
+                                let outcome = cb.process_control_update(cv, &mut self.command_sender_b).await;
+                                if matches!(outcome, Ok(CommandOutcome::Done)) {
+                                    self.transmit_is_ours = claim;
+                                }
                             }
                         },
                     }

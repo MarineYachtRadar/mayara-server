@@ -209,7 +209,7 @@ impl KodenReportReceiver {
                     match r {
                         Err(_) => {},
                         Ok(cv) => {
-                            self.common.process_control_update(cv, &mut self.command_sender).await?
+                            self.common.process_control_update(cv, &mut self.command_sender).await?;
                         },
                     }
                 }
