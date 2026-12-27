@@ -4155,6 +4155,9 @@ pub struct AutomaticValue {
     pub(crate) auto_adjust_max_value: Option<f64>,
 }
 
+/// The longest warm-up [`ControlId::WarmupTime`] can show, in seconds.
+pub(crate) const WARMUP_TIME_MAX: f64 = 255.;
+
 pub(crate) const HAS_AUTO_NOT_ADJUSTABLE: AutomaticValue = AutomaticValue {
     has_auto: true,
     has_auto_adjustable: false,
