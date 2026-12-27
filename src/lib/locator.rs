@@ -20,7 +20,7 @@ use tokio_graceful_shutdown::SubsystemHandle;
 
 use crate::brand::{LocatorId, RadarLocator, create_brand_listeners};
 use crate::network::LinkKind;
-use crate::radar::{RadarError, SharedRadars};
+use crate::radar::{ListenFor, RadarError, SharedRadars};
 use crate::{Brand, Cli, InterfaceApi, InterfaceId, InterfaceStatus, RadarInterfaceApi, network};
 
 // Long enough for any locator packet, with headroom for unrelated traffic
@@ -224,24 +224,27 @@ impl Locator {
             let mut set = JoinSet::new();
             let cancellation_token = cancellation_token.clone();
 
-            if radars.keep_looking(&self.args) {
-                // actively listening for new radars
-                // create a list of sockets for all listen addresses
-                for socket in
-                    match self.create_listen_sockets(&listen_addresses, &mut interface_state) {
-                        Err(e) => {
-                            if self.args.interface.is_some() {
-                                return Err(e);
-                            }
-                            log::debug!("No NIC addresses found");
-                            // Still enter the main loop so we listen to subsys requests. The main
-                            // loop will time out in 2 or 20 secs. We will get here again when the
-                            // IP address change message causes the main loop to break.
-                            Vec::new()
+            let listen_for = radars.listen_for(&self.args);
+            if listen_for.any() {
+                // actively listening for new radars, or for a silent one
+                // that may have come back at another address
+                for socket in match self.create_listen_sockets(
+                    &listen_addresses,
+                    &listen_for,
+                    &mut interface_state,
+                ) {
+                    Err(e) => {
+                        if self.args.interface.is_some() {
+                            return Err(e);
                         }
-                        Ok(sockets) => sockets,
+                        log::debug!("No NIC addresses found");
+                        // Still enter the main loop so we listen to subsys requests. The main
+                        // loop will time out in 2 or 20 secs. We will get here again when the
+                        // IP address change message causes the main loop to break.
+                        Vec::new()
                     }
-                {
+                    Ok(sockets) => sockets,
+                } {
                     spawn_receive(&mut set, socket);
                 }
             }
@@ -288,15 +291,15 @@ impl Locator {
                                         subsys,
                                     );
                                 }
-                                if radars.keep_looking(&self.args) {
+                                if radars.listen_for(&self.args) == listen_for {
                                     // Respawn this task
                                     spawn_receive(&mut set, locator_socket);
                                 } else {
-                                    // we have found a radar
-                                    if self.args.transmit {
+                                    if !radars.keep_looking(&self.args) && self.args.transmit {
+                                        // we have found a radar
                                         radars.request_transmit_all();
                                     }
-                                    break; // Restart the loop but now without locators
+                                    break; // Restart the loop with the locators now wanted
                                 }
                             }
                             Ok(ResultType::InterfaceRequest(reply_channel)) => {
@@ -341,6 +344,13 @@ impl Locator {
                                         // without any signal at all; searching
                                         // resumes only from the top of the loop.
                                         if self.forget_lost_radars() {
+                                            break;
+                                        }
+
+                                        // A radar that fell silent may have
+                                        // moved, and one heard again has not:
+                                        // either changes what to listen for.
+                                        if radars.listen_for(&self.args) != listen_for {
                                             break;
                                         }
 
@@ -438,6 +448,7 @@ impl Locator {
     fn create_listen_sockets(
         &self,
         listen_addresses: &Vec<LocatorAddress>,
+        listen_for: &ListenFor,
         interface_state: &mut InterfaceState,
     ) -> Result<Vec<LocatorSocket>, RadarError> {
         // In pcap replay mode, skip real NIC enumeration and create a
@@ -511,7 +522,10 @@ impl Locator {
                                         interface_state.lost_nic_names.remove(&itf.name);
                                     }
 
-                                    for radar_listen_address in listen_addresses {
+                                    for radar_listen_address in listen_addresses
+                                        .iter()
+                                        .filter(|a| listen_for.includes(a.brand))
+                                    {
                                         if let SocketAddr::V4(listen_addr) =
                                             radar_listen_address.address
                                         {

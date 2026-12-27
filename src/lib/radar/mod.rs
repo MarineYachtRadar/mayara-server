@@ -1516,6 +1516,37 @@ impl SharedRadars {
                 .is_some_and(|key| self.get_by_key(key).is_none())
     }
 
+    /// The brands whose beacons the locator listens for.
+    ///
+    /// While it keeps looking that is every brand. After that it is only the
+    /// brands with a radar that is kept while silent and is silent now: such a
+    /// radar may have come back at another address, which only its beacon
+    /// tells. A replay's radar is silent whenever the recording is.
+    pub(crate) fn listen_for(&self, args: &Cli) -> ListenFor {
+        self.listen_for_at(args, now_millis())
+    }
+
+    fn listen_for_at(&self, args: &Cli, now: u64) -> ListenFor {
+        if self.keep_looking(args) {
+            return ListenFor::Every;
+        }
+        if args.is_replay() {
+            return ListenFor::Only(HashSet::new());
+        }
+        let radars = self.radars.read().unwrap();
+        ListenFor::Only(
+            radars
+                .info
+                .values()
+                .filter(|info| {
+                    kept_while_silent(&info.brand)
+                        && info.input_silence_at(now) >= Self::RADAR_SILENCE_TIMEOUT
+                })
+                .map(|info| info.brand)
+                .collect(),
+        )
+    }
+
     /// Recompute the `UserName` control for every radar that has reported a name
     /// (see [`RadarInfo::reported_name`]). A radar whose reported name is unique
     /// gets that name verbatim; radars sharing a reported name are disambiguated
@@ -1866,6 +1897,35 @@ fn should_power_off(silence: Duration, current_power: Option<i32>) -> bool {
     silence >= SharedRadars::RADAR_SILENCE_TIMEOUT && current_power != Some(Power::Off as i32)
 }
 
+/// The brands the locator listens for; see [`SharedRadars::listen_for`].
+#[derive(Debug, PartialEq)]
+pub(crate) enum ListenFor {
+    Every,
+    Only(HashSet<Brand>),
+}
+
+impl ListenFor {
+    pub(crate) fn includes(&self, brand: Brand) -> bool {
+        match self {
+            ListenFor::Every => true,
+            ListenFor::Only(brands) => brands.contains(&brand),
+        }
+    }
+
+    pub(crate) fn any(&self) -> bool {
+        match self {
+            ListenFor::Every => true,
+            ListenFor::Only(brands) => !brands.is_empty(),
+        }
+    }
+}
+
+/// Whether a radar of `brand` stays listed however long it is silent; see
+/// [`should_forget`].
+fn kept_while_silent(brand: &Brand) -> bool {
+    *brand == Brand::Raymarine
+}
+
 /// Decide whether an antenna whose ranges have been silent for `silences`
 /// should be forgotten: once every range has been silent for
 /// [`SharedRadars::RADAR_FORGET_TIMEOUT`]. A Raymarine radar is kept: a
@@ -1873,7 +1933,7 @@ fn should_power_off(silence: Duration, current_power: Option<i32>) -> bool {
 /// search for radars that a forgotten one restarts would instead wake it
 /// unasked, undoing an MFD's Off.
 fn should_forget(brand: &Brand, silences: &[Duration]) -> bool {
-    *brand != Brand::Raymarine
+    !kept_while_silent(brand)
         && silences
             .iter()
             .all(|s| *s >= SharedRadars::RADAR_FORGET_TIMEOUT)
@@ -3557,6 +3617,53 @@ mod tests {
 
         assert!(radars.remove_silent_radars_at(NOW).is_empty());
         assert!(radars.get_by_key(&asleep.key()).is_some());
+    }
+
+    /// Once a radar is found the locator used to stop listening for good, so
+    /// a Raymarine that came back at another address was never heard (#1039).
+    #[test]
+    fn a_silent_raymarine_is_listened_for() {
+        use clap::Parser;
+        let args = Cli::parse_from(["mayara-server"]);
+        let radars = SharedRadars::new();
+        let mut radar = test_helpers::radar_info(&radars, "0003", None);
+        radar.brand = Brand::Raymarine;
+        let radar = radars.add(radar).unwrap();
+
+        heard_before_now(&radar, Duration::ZERO);
+        let heard = radars.listen_for_at(&args, NOW);
+        assert!(!heard.any(), "a radar that reports needs no beacon");
+
+        heard_before_now(&radar, SharedRadars::RADAR_SILENCE_TIMEOUT);
+        let silent = radars.listen_for_at(&args, NOW);
+        assert!(silent.includes(Brand::Raymarine));
+        assert!(!silent.includes(Brand::Navico), "no other radar is wanted");
+    }
+
+    #[test]
+    fn a_silent_radar_of_a_brand_that_is_forgotten_is_not_listened_for() {
+        use clap::Parser;
+        let args = Cli::parse_from(["mayara-server"]);
+        let radars = SharedRadars::new();
+        let radar = radars
+            .add(test_helpers::radar_info(&radars, "0003", None))
+            .unwrap();
+        assert_ne!(radar.brand, Brand::Raymarine);
+
+        heard_before_now(&radar, SharedRadars::RADAR_SILENCE_TIMEOUT);
+
+        assert!(!radars.listen_for_at(&args, NOW).any());
+    }
+
+    #[test]
+    fn every_brand_is_listened_for_while_looking() {
+        use clap::Parser;
+        let args = Cli::parse_from(["mayara-server"]);
+
+        assert_eq!(
+            SharedRadars::new().listen_for_at(&args, NOW),
+            ListenFor::Every
+        );
     }
 
     #[test]
