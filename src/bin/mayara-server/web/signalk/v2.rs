@@ -4,10 +4,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use chrono::{DateTime, Utc};
 use futures::SinkExt;
 use http::StatusCode;
 use hyper;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::str::FromStr;
@@ -2370,7 +2370,7 @@ struct SignalKHello {
     #[serde(rename = "self")]
     self_context: String,
     #[serde(serialize_with = "to_rfc3339")]
-    timestamp: DateTime<Utc>,
+    timestamp: Timestamp,
     roles: Vec<&'static str>,
     /// Identifies this run of the server. A client that reconnects and finds a
     /// different one knows the values it cached came from an instance that is
@@ -2389,18 +2389,18 @@ fn server_start_id() -> &'static str {
         format!(
             "{:x}-{:x}",
             std::process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            Timestamp::now().as_nanosecond()
         )
     })
 }
 
 // Milliseconds and a `Z`: the form every other Signal K server sends, and
 // therefore the one every client is known to read.
-fn to_rfc3339<S>(dt: &DateTime<Utc>, serializer: S) -> Result<S::Ok, S::Error>
+fn to_rfc3339<S>(dt: &Timestamp, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
 {
-    serializer.serialize_str(&dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+    serializer.serialize_str(&format!("{dt:.3}"))
 }
 
 async fn send_hello(socket: &mut WebSocket) -> Result<(), Error> {
@@ -2408,7 +2408,7 @@ async fn send_hello(socket: &mut WebSocket) -> Result<(), Error> {
         name: PROVIDER,
         version: VERSION,
         self_context: navdata::get_own_ship_context().unwrap_or_else(|| "vessels.self".to_string()),
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         // Not "main": that is the vessel's primary server, and mayara is a
         // radar source that normally sits behind one.
         roles: vec!["master"],

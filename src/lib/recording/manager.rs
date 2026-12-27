@@ -347,9 +347,9 @@ impl RecordingManager {
     }
 
     pub fn generate_filename(&self, prefix: Option<&str>, subdirectory: Option<&str>) -> String {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let prefix = prefix.filter(|p| is_valid_name(p)).unwrap_or("recording");
-        let base_name = format!("{}_{}", prefix, now.format("%Y%m%d_%H%M%S"));
+        let base_name = format!("{}_{}", prefix, now.strftime("%Y%m%d_%H%M%S"));
 
         let dir = match subdirectory {
             Some(sub) => self.base_dir.join(sub),

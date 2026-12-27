@@ -274,9 +274,7 @@ fn samples_from(delta: &Value, radar: &str, out: &mut Vec<Sample>) {
             }
             out.push(Sample {
                 id: id.parse().unwrap(),
-                t: chrono::DateTime::parse_from_rfc3339(seen)
-                    .unwrap()
-                    .timestamp_millis() as u64,
+                t: seen.parse::<jiff::Timestamp>().unwrap().as_millisecond() as u64,
                 tracking: status == "tracking",
                 lat,
                 lon,

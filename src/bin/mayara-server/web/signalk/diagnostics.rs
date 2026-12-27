@@ -12,9 +12,9 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use chrono::Utc;
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use jiff::Timestamp;
 use mayara::network::devices::{self, Device};
 use mayara::{InterfaceApi, PACKAGE, VERSION};
 use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
@@ -194,7 +194,7 @@ fn build_diagnostics(
 
     json!({
         "schema": "mayara-network-diagnostics-v1",
-        "generated_at": Utc::now().to_rfc3339(),
+        "generated_at": Timestamp::now().to_string(),
         "server": {
             "package": PACKAGE,
             "version": VERSION,
@@ -291,7 +291,7 @@ pub(crate) async fn get_diagnostics(State(state): State<Web>) -> Response {
 
     let filename = format!(
         "mayara-network-diagnostics-{}.json.gz",
-        Utc::now().format("%Y%m%dT%H%M%SZ")
+        Timestamp::now().strftime("%Y%m%dT%H%M%SZ")
     );
 
     Response::builder()

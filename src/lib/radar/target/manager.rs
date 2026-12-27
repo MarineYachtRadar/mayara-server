@@ -4,9 +4,8 @@
 
 use std::collections::HashMap;
 use std::f64::consts::TAU;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
 use tokio::sync::{broadcast, mpsc};
 
 use super::availability::MissingInputs;
@@ -1089,8 +1088,8 @@ fn active_target_to_api(
 
 /// Convert milliseconds since epoch to ISO 8601 timestamp string
 fn millis_to_iso8601(millis: u64) -> String {
-    let datetime: DateTime<Utc> = (UNIX_EPOCH + Duration::from_millis(millis)).into();
-    datetime.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    let timestamp = jiff::Timestamp::from_millisecond(millis as i64).unwrap_or_default();
+    format!("{timestamp:.3}")
 }
 
 /// Calculate CPA/TCPA danger assessment for a target.
@@ -1150,6 +1149,16 @@ fn compute_danger(
 mod tests {
     use super::*;
     use crate::radar::target::tracker::{LOST_REVOLUTION_COUNT, MIN_UPDATES_FOR_TRACKING};
+
+    /// Clients read these times; they carry milliseconds, always, and `Z`.
+    #[test]
+    fn a_target_time_is_written_with_milliseconds_in_utc() {
+        assert_eq!(millis_to_iso8601(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(
+            millis_to_iso8601(1_797_872_664_500),
+            "2026-12-21T17:04:24.500Z"
+        );
+    }
 
     /// Isotropic 5 m measurement noise, so these tests exercise tracking
     /// logic rather than the range-dependent noise model.

@@ -4,7 +4,7 @@
 //! and switches Target Analyzer off within seconds when it stops hearing
 //! these.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use std::time::Duration;
 
 use super::protocol::{NMEA_ADDRESS, SENSOR_HEADER_LENGTH};
@@ -25,7 +25,13 @@ pub(super) const RELAY: Relay = Relay {
         // radar correct for motion that has ended.
         let (position, _) = external_own_ship()?;
         let (cog, sog) = external_course_and_speed();
-        Some(own_ship_frame(sequence, &position, cog, sog, Utc::now()))
+        Some(own_ship_frame(
+            sequence,
+            &position,
+            cog,
+            sog,
+            Timestamp::now(),
+        ))
     },
 };
 
@@ -73,7 +79,7 @@ fn own_ship_frame(
     position: &GeoPosition,
     cog: Option<f64>,
     sog: Option<f64>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Vec<u8> {
     let vtg = sog.map(|sog| vtg_sentence(cog, sog)).unwrap_or_default();
     sensor_frame(sequence, &gga_sentence(position, now), &vtg)
@@ -87,11 +93,11 @@ fn sensor_frame(sequence: u8, gga: &str, vtg: &str) -> Vec<u8> {
 
 /// `$IIGGA` for a position. mayara does not know the quality of the fix, so
 /// it reports an ordinary one.
-fn gga_sentence(position: &GeoPosition, now: DateTime<Utc>) -> String {
+fn gga_sentence(position: &GeoPosition, now: Timestamp) -> String {
     nmea_sentence(&format!(
         "IIGGA,{}.{},{},{},1,08,1.0,0.0,M,0.0,M,,",
-        now.format("%H%M%S"),
-        now.timestamp_subsec_millis() / 100,
+        now.strftime("%H%M%S"),
+        now.subsec_millisecond() / 100,
         coordinate(position.lat(), 2, ["N", "S"]),
         coordinate(position.lon(), 3, ["E", "W"]),
     ))
@@ -122,7 +128,6 @@ fn vtg_sentence(cog: Option<f64>, sog: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
     /// TimeZero relaying a position, captured on UDP 10021.
     const CAPTURED: &[u8] = b"\x01\x47\x00\x01\x00\x00\x00\x00\
@@ -143,8 +148,7 @@ mod tests {
 
     #[test]
     fn position_and_time_are_written_as_a_display_writes_them() {
-        let at = Utc.with_ymd_and_hms(2026, 12, 16, 17, 4, 24).unwrap()
-            + chrono::Duration::milliseconds(500);
+        let at: Timestamp = "2026-12-16T17:04:24.5Z".parse().unwrap();
         let fiji = GeoPosition::new(-(17. + 40.2408 / 60.), 177. + 8.0129 / 60.);
         let gga = gga_sentence(&fiji, at);
         assert!(
@@ -211,7 +215,7 @@ mod tests {
 
     #[test]
     fn a_position_without_a_speed_is_sent_alone() {
-        let at = Utc.with_ymd_and_hms(2026, 12, 17, 9, 0, 0).unwrap();
+        let at: Timestamp = "2026-12-17T09:00:00Z".parse().unwrap();
         let here = GeoPosition::new(53.17, 5.41);
         let text =
             |frame: Vec<u8>| String::from_utf8(frame[SENSOR_HEADER_LENGTH..].to_vec()).unwrap();
