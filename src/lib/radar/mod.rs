@@ -1879,6 +1879,16 @@ fn should_forget(brand: &Brand, silences: &[Duration]) -> bool {
             .all(|s| *s >= SharedRadars::RADAR_FORGET_TIMEOUT)
 }
 
+/// What became of a control request; see
+/// [`CommonRadar::process_control_update`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum CommandOutcome {
+    /// The request was carried out, or handed to the radar.
+    Done,
+    /// The request did not reach the radar and the client was told why.
+    Refused,
+}
+
 /// The dual-range ids a transmit claim is keyed on: the primary range and,
 /// on a dual-range radar, the secondary one.
 pub(crate) const DUAL_RANGE_A: i32 = 0;
@@ -2323,11 +2333,13 @@ impl CommonRadar {
     ///
     /// Received a control update from the (web) client over the receiver channel
     ///
+    /// `Err` means the receiver cannot go on. A request the radar did not
+    /// get, with the client told why, is `Ok(CommandOutcome::Refused)`.
     pub async fn process_control_update<T: CommandSender>(
         &mut self,
         control_update: ControlUpdate,
         command_sender: &mut Option<T>,
-    ) -> Result<(), RadarError> {
+    ) -> Result<CommandOutcome, RadarError> {
         let cv = control_update.control_value;
         let reply_tx = control_update.reply_tx;
 
@@ -2438,7 +2450,7 @@ impl CommonRadar {
                                 }
                             }
                         }
-                        return Ok(());
+                        return Ok(CommandOutcome::Done);
                     }
                     ControlId::ArpaDetectMaxSpeed | ControlId::DopplerAutoTrack => {
                         let value = cv.as_value()?;
@@ -2451,7 +2463,7 @@ impl CommonRadar {
                         if result.is_ok() {
                             self.update(); // Persist the change
                         }
-                        return result;
+                        return result.map(|()| CommandOutcome::Done);
                     }
                     ControlId::ExclusionZone1
                     | ControlId::ExclusionZone2
@@ -2462,7 +2474,7 @@ impl CommonRadar {
                     | ControlId::ExclusionRect3
                     | ControlId::ExclusionRect4 => {
                         self.update();
-                        return Ok(());
+                        return Ok(CommandOutcome::Done);
                     }
                     ControlId::ClearTargets => {
                         if let Some(tx) = self.radars.get_tracker_command_tx() {
@@ -2470,21 +2482,22 @@ impl CommonRadar {
                                 radar_key: self.key.clone(),
                             });
                         }
-                        return Ok(());
+                        return Ok(CommandOutcome::Done);
                     }
                     _ => {}
                 }
 
                 match self.trails.set_control_value(&self.info.controls, &cv) {
                     Ok(()) => {
-                        return Ok(());
+                        return Ok(CommandOutcome::Done);
                     }
                     Err(e) => {
                         return self
                             .info
                             .controls
                             .send_error_to_client(reply_tx, &cv, &e)
-                            .await;
+                            .await
+                            .map(|()| CommandOutcome::Refused);
                     }
                 };
             }
@@ -2502,7 +2515,8 @@ impl CommonRadar {
                         .info
                         .controls
                         .send_error_to_client(reply_tx, &cv, &e)
-                        .await;
+                        .await
+                        .map(|()| CommandOutcome::Refused);
                 }
                 if let Some(command_sender) = command_sender {
                     if let Err(e) = command_sender.set_control(&cv, &self.info.controls).await {
@@ -2510,7 +2524,8 @@ impl CommonRadar {
                             .info
                             .controls
                             .send_error_to_client(reply_tx, &cv, &e)
-                            .await;
+                            .await
+                            .map(|()| CommandOutcome::Refused);
                     } else {
                         self.info.controls.set_refresh(&cv.id);
                     }
@@ -2530,12 +2545,13 @@ impl CommonRadar {
                         .info
                         .controls
                         .send_error_to_client(reply_tx, &cv, &RadarError::NotConnected)
-                        .await;
+                        .await
+                        .map(|()| CommandOutcome::Refused);
                 }
             }
         }
 
-        Ok(())
+        Ok(CommandOutcome::Done)
     }
 
     /// Begin (or continue) a spoke-batch. Idempotent: if a batch is already
@@ -3779,6 +3795,86 @@ mod tests {
             assert!(radar.stand_down(), "{cv:?}");
             radars.refresh_stand_down_at(request + PERIOD.as_millis() as u64 - 1);
             assert!(radar.stand_down(), "{cv:?}");
+        }
+    }
+
+    /// A command sender that answers every request the same way.
+    struct FixedSender {
+        accepts: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::brand::CommandSender for FixedSender {
+        async fn set_control(
+            &mut self,
+            _cv: &ControlValue,
+            _controls: &SharedControls,
+        ) -> Result<(), RadarError> {
+            if self.accepts {
+                Ok(())
+            } else {
+                Err(RadarError::NotConnected)
+            }
+        }
+    }
+
+    /// What a Power request for `power` comes to with `sender`.
+    async fn outcome_of_power_request(
+        power: Power,
+        sender: Option<FixedSender>,
+    ) -> Result<CommandOutcome, RadarError> {
+        let radars = SharedRadars::new();
+        let info = test_helpers::radar_info(&radars, "1046", None);
+        let control_update_rx = info.controls.control_update_subscribe();
+        let args = <Cli as clap::Parser>::parse_from(["mayara-server"]);
+        let mut common = CommonRadar::new(
+            &args,
+            info.key(),
+            info,
+            radars,
+            control_update_rx,
+            false,
+            None,
+        );
+        let (reply_tx, _reply_rx) = mpsc::channel(4);
+        let update = ControlUpdate {
+            reply_tx,
+            control_value: ControlValue::new(ControlId::Power, Value::from(power as i32)),
+        };
+        let mut sender = sender;
+        common.process_control_update(update, &mut sender).await
+    }
+
+    /// A command the radar did not get used to come back as `Ok`, the same
+    /// as one it got, once the client had been told. Auto standby then took
+    /// a failed Transmit for its own and forgot one after a failed Standby
+    /// (#1046).
+    #[tokio::test]
+    async fn a_power_request_that_fails_is_refused() {
+        for power in [Power::Transmit, Power::Standby] {
+            let failing = Some(FixedSender { accepts: false });
+            assert_eq!(
+                outcome_of_power_request(power, failing).await.unwrap(),
+                CommandOutcome::Refused,
+                "{power:?}"
+            );
+            assert_eq!(
+                outcome_of_power_request(power, None).await.unwrap(),
+                CommandOutcome::Refused,
+                "{power:?} with no command channel"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_power_request_the_radar_gets_is_done() {
+        for power in [Power::Transmit, Power::Standby] {
+            let accepting = Some(FixedSender { accepts: true });
+            assert_eq!(
+                outcome_of_power_request(power, accepting).await.unwrap(),
+                CommandOutcome::Done,
+                "{power:?}"
+            );
         }
     }
 
