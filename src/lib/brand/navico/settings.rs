@@ -8,7 +8,8 @@ use crate::{
     radar::RadarInfo,
     radar::settings::{
         AutomaticValue, ControlBuilder, ControlId, HAS_AUTO_NOT_ADJUSTABLE, SharedControls,
-        new_auto, new_auto_standby, new_button, new_list, new_numeric, new_sector, new_string,
+        WARMUP_TIME_MAX, new_auto, new_auto_standby, new_button, new_list, new_numeric, new_sector,
+        new_string,
     },
     radar::units::Units,
     stream::SignalKDelta,
@@ -66,6 +67,10 @@ pub(crate) fn new(
     new_numeric(ControlId::TransmitTime, 0., 999999.)
         .read_only(true)
         .wire_units(Units::Hours)
+        .build(&mut controls);
+    new_numeric(ControlId::WarmupTime, 0., WARMUP_TIME_MAX)
+        .has_enabled()
+        .read_only(true)
         .build(&mut controls);
     new_string(ControlId::FirmwareVersion).build(&mut controls);
     new_auto(

@@ -37,7 +37,7 @@ distance of echoes was not measured there.
 
 On a Garmin or Navico plotter a radar that is warming up is shown as warming
 up, with the time it still needs when the radar reports that: Garmin, Koden,
-ONWA and Raymarine magnetron radars do. An ONWA KRA1009 counted down on a
+Navico, ONWA and Raymarine magnetron radars do. An ONWA KRA1009 counted down on a
 GPSMAP 723xsv and a B&G Vulcan 12. A Raymarine plotter shows such a radar as
 in standby until it is ready: the Quantum that Mayara poses as has no warm-up.
 A Furuno display is told that the radar warms up, without the time; that has
