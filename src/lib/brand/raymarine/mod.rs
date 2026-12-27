@@ -703,6 +703,8 @@ impl RaymarineLocator {
             .set_string(&ControlId::UserName, info.key())
             .unwrap();
 
+        forget_if_moved(radars, &info);
+
         if let Some(mut info) = radars.add(info) {
             // It's new, start the RadarProcessor thread
             info.start_outputs(radars, subsys);
@@ -756,6 +758,35 @@ impl RaymarineLocator {
             );
         }
     }
+}
+
+/// Forget the radar `seen` names when it is known at another address, so
+/// that it is registered anew at the address it has now. Returns whether it
+/// was forgotten.
+///
+/// A radar gets a new address when another DHCP server answers it after a
+/// restart. Its receiver, command sender and boat data sender are all bound
+/// to the address it was found at, and a Raymarine radar is never forgotten
+/// for being silent, so they would talk to the old address until mayara
+/// restarts.
+fn forget_if_moved(radars: &SharedRadars, seen: &RadarInfo) -> bool {
+    let key = seen.key();
+    let Some(known) = radars.get_by_key(&key) else {
+        return false;
+    };
+    // Only the command address tells where the radar is. One radar sends
+    // beacons for several report groups, so those differ without a move.
+    if known.send_command_addr == seen.send_command_addr {
+        return false;
+    }
+    log::info!(
+        "{}: radar moved from {} to {}, locating it anew",
+        key,
+        known.send_command_addr,
+        seen.send_command_addr
+    );
+    radars.remove(&key);
+    true
 }
 
 impl RadarLocator for RaymarineLocator {
@@ -1012,7 +1043,7 @@ mod tests {
 
     use super::{
         BaseModel, MAX_REPORTED_UNKNOWN_SUBTYPES, RAYMARINE_BEACON_ADDRESS,
-        RAYMARINE_QUANTUM_WIFI_ADDRESS, RaymarineModel, protocol,
+        RAYMARINE_QUANTUM_WIFI_ADDRESS, RaymarineModel, forget_if_moved, protocol,
     };
     use crate::brand::LocatorId;
     use crate::locator::LocatorAddress;
@@ -1988,6 +2019,82 @@ mod tests {
             radars.get_active().is_empty(),
             "get_active() stays empty until ranges arrive"
         );
+    }
+
+    /// A wired Quantum as its beacons locate it, with its command address
+    /// ending in `host`: the address a DHCP server gave it.
+    fn located_quantum(radars: &SharedRadars, host: u8) -> crate::radar::RadarInfo {
+        const SRC: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 31);
+        const BEACON_56: [u8; 56] = [
+            0x01, 0x00, 0x00, 0x00, 0x66, 0x00, 0x00, 0x00, 0x48, 0x81, 0x81, 0xD6, 0x03, 0x01,
+            0x00, 0x00, 0x13, 0x2B, 0xA8, 0xC0, 0x51, 0x75, 0x61, 0x6E, 0x74, 0x75, 0x6D, 0x52,
+            0x61, 0x64, 0x61, 0x72, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+        ];
+        // report=232.1.19.1:2574, command=198.18.2.<host>:2575
+        let beacon_36: [u8; 36] = [
+            0x00, 0x00, 0x00, 0x00, 0x48, 0x81, 0x81, 0xD6, 0x28, 0x00, 0x00, 0x00, 0x03, 0x00,
+            0x64, 0x00, 0x06, 0x08, 0x10, 0x00, 0x01, 0x13, 0x01, 0xE8, 0x0E, 0x0A, 0x00, 0x20,
+            host, 0x02, 0x12, 0xC6, 0x0F, 0x0A, 0x00, 0x00,
+        ];
+        let radar = Ipv4Addr::new(198, 18, 2, host);
+        let mut locator = RaymarineLocator::new(Cli::parse_from(["mayara-server"]));
+        locator.process_beacon_56_report(&BEACON_56, &SRC).unwrap();
+        let (info, _) = locator
+            .process_beacon_36_report(&beacon_36, &radar, &SRC, radars)
+            .unwrap()
+            .expect("radar should be located");
+        info
+    }
+
+    /// A radar that DHCP gave a new address used to keep its old one until
+    /// mayara restarted, so commands and the wake burst went nowhere (#1039).
+    #[test]
+    fn a_radar_at_a_new_address_is_located_anew() {
+        let radars = &SharedRadars::new();
+        let old = located_quantum(radars, 59);
+        radars.add(old);
+
+        let moved = located_quantum(radars, 60);
+        assert!(forget_if_moved(radars, &moved));
+        let registered = radars.add(moved).expect("the radar is registered anew");
+
+        assert_eq!(
+            registered.send_command_addr,
+            SocketAddrV4::new(Ipv4Addr::new(198, 18, 2, 60), 2575)
+        );
+        assert_eq!(radars.get_discovered().len(), 1);
+    }
+
+    #[test]
+    fn a_radar_at_the_same_address_is_kept() {
+        let radars = &SharedRadars::new();
+        radars.add(located_quantum(radars, 59));
+
+        let again = located_quantum(radars, 59);
+
+        assert!(!forget_if_moved(radars, &again));
+        assert!(radars.add(again).is_none());
+    }
+
+    /// One radar announces several report groups from one address, as in
+    /// the Quantum recordings. That must not restart it at every beacon.
+    #[test]
+    fn a_beacon_for_another_report_group_keeps_the_radar() {
+        let radars = &SharedRadars::new();
+        radars.add(located_quantum(radars, 59));
+
+        let mut other_group = located_quantum(radars, 59);
+        other_group.report_addr = SocketAddrV4::new(Ipv4Addr::new(232, 1, 19, 5), 2574);
+
+        assert!(!forget_if_moved(radars, &other_group));
+    }
+
+    #[test]
+    fn a_radar_not_seen_before_has_nothing_to_forget() {
+        let radars = &SharedRadars::new();
+
+        assert!(!forget_if_moved(radars, &located_quantum(radars, 59)));
     }
 
     #[test]
