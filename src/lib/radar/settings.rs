@@ -6,6 +6,7 @@ use serde_json::{Number, Value};
 use std::cell::RefCell;
 use std::{
     borrow::Cow,
+    collections::BTreeMap,
     collections::{HashMap, HashSet},
     convert::From,
     fmt::{self, Display},
@@ -666,6 +667,18 @@ pub struct Controls {
     /// reachable.
     #[serde(skip)]
     replay_local: HashSet<ControlId>,
+
+    /// The errors the radar reports right now, by code, each with its name
+    /// when the code is recognised. Kept so that a client that connects
+    /// later can be told, and so that they can be cleared with the radar.
+    #[serde(skip)]
+    active_errors: BTreeMap<u32, Option<String>>,
+
+    /// True once the radar is forgotten and its alarms are cleared. Its
+    /// receiver may still be handling a report then, and an error from that
+    /// report would raise an alarm that nothing clears.
+    #[serde(skip)]
+    errors_retired: bool,
 }
 
 impl Controls {
@@ -821,7 +834,31 @@ impl Controls {
             control_update_tx,
             command_reachable: true,
             replay_local: HashSet::new(),
+            active_errors: BTreeMap::new(),
+            errors_retired: false,
         }
+    }
+}
+
+fn radar_error_path(radar_id: &str, code: u32) -> String {
+    format!("notifications.radar.{}.error.{:#x}", radar_id, code)
+}
+
+fn radar_error_notification(code: u32, name: Option<&str>, active: bool) -> NotificationValue {
+    if !active {
+        return NotificationValue {
+            state: NotificationState::Normal,
+            method: Vec::new(),
+            message: format!("Radar error {:#x} cleared", code),
+        };
+    }
+    NotificationValue {
+        state: NotificationState::Alarm,
+        method: vec![NotificationMethod::Visual, NotificationMethod::Sound],
+        message: match name {
+            Some(name) => format!("Radar error: {}", name),
+            None => format!("Radar error code {:#x}", code),
+        },
     }
 }
 
@@ -1414,32 +1451,58 @@ impl SharedControls {
         name: Option<&str>,
         active: bool,
     ) {
-        let locked = self.controls.read().unwrap();
-        let path = format!("notifications.radar.{}.error.{:#x}", locked.radar_id, code);
-        let (state, method, message) = if active {
-            let message = match name {
-                Some(name) => format!("Radar error: {}", name),
-                None => format!("Radar error code {:#x}", code),
-            };
-            (
-                NotificationState::Alarm,
-                vec![NotificationMethod::Visual, NotificationMethod::Sound],
-                message,
-            )
+        let mut locked = self.controls.write().unwrap();
+        if locked.errors_retired {
+            return;
+        }
+        if active {
+            locked.active_errors.insert(code, name.map(str::to_string));
         } else {
-            (
-                NotificationState::Normal,
-                Vec::new(),
-                format!("Radar error {:#x} cleared", code),
-            )
-        };
-        let value = NotificationValue {
-            state,
-            method,
-            message,
-        };
+            locked.active_errors.remove(&code);
+        }
         let mut delta = SignalKDelta::new();
-        delta.add_notification_update(&path, value, "mayara");
+        delta.add_notification_update(
+            &radar_error_path(&locked.radar_id, code),
+            radar_error_notification(code, name, active),
+            "mayara",
+        );
+        if let Err(e) = locked.sk_client_tx.send(delta) {
+            log::trace!("Failed to broadcast radar error notification: {}", e);
+        }
+    }
+
+    /// Add the alarm of every error this radar reports right now to `delta`,
+    /// for a client that connects while they stand: an error is announced
+    /// only when it appears.
+    pub fn add_active_error_notifications(&self, delta: &mut SignalKDelta) {
+        let locked = self.controls.read().unwrap();
+        for (code, name) in &locked.active_errors {
+            delta.add_notification_update(
+                &radar_error_path(&locked.radar_id, *code),
+                radar_error_notification(*code, name.as_deref(), true),
+                "mayara",
+            );
+        }
+    }
+
+    /// Clear the alarm of every error this radar reports, and raise no more.
+    /// For a radar that is forgotten: its receiver stops and will never clear
+    /// them itself. A radar found again has controls of its own.
+    pub(crate) fn retire_radar_error_notifications(&self) {
+        let mut locked = self.controls.write().unwrap();
+        locked.errors_retired = true;
+        let codes = std::mem::take(&mut locked.active_errors);
+        if codes.is_empty() {
+            return;
+        }
+        let mut delta = SignalKDelta::new();
+        for code in codes.into_keys() {
+            delta.add_notification_update(
+                &radar_error_path(&locked.radar_id, code),
+                radar_error_notification(code, None, false),
+                "mayara",
+            );
+        }
         if let Err(e) = locked.sk_client_tx.send(delta) {
             log::trace!("Failed to broadcast radar error notification: {}", e);
         }
@@ -4709,6 +4772,102 @@ mod test {
             HashMap::new(),
         );
         (controls, sk_rx)
+    }
+
+    /// The `notifications.*` (path, state) pairs in `delta`, as a Signal K
+    /// client sees them.
+    fn notification_states(delta: &SignalKDelta) -> Vec<(String, String)> {
+        let json = serde_json::to_value(delta).unwrap();
+        let mut states = Vec::new();
+        for update in json["updates"].as_array().into_iter().flatten() {
+            for value in update["values"].as_array().into_iter().flatten() {
+                states.push((
+                    value["path"].as_str().unwrap().to_string(),
+                    value["value"]["state"].as_str().unwrap().to_string(),
+                ));
+            }
+        }
+        states
+    }
+
+    fn pair(path: &str, state: &str) -> (String, String) {
+        (path.to_string(), state.to_string())
+    }
+
+    /// An error was announced once, when it appeared, so a client that
+    /// connected later never saw it (#1006).
+    #[test]
+    fn a_client_that_connects_later_is_told_of_the_errors_that_stand() {
+        let (controls, _sk_rx) = test_controls_with_deltas();
+        controls.send_radar_error_notification(0x12, Some("Zero bearing fault"), true);
+        controls.send_radar_error_notification(0x34, None, true);
+        controls.send_radar_error_notification(0x56, None, true);
+        controls.send_radar_error_notification(0x34, None, false);
+
+        let mut delta = SignalKDelta::new();
+        controls.add_active_error_notifications(&mut delta);
+
+        assert_eq!(
+            notification_states(&delta),
+            vec![
+                pair("notifications.radar.test.error.0x12", "alarm"),
+                pair("notifications.radar.test.error.0x56", "alarm"),
+            ]
+        );
+        let json = serde_json::to_string(&delta).unwrap();
+        assert!(json.contains("Radar error: Zero bearing fault"), "{json}");
+    }
+
+    #[test]
+    fn a_client_is_told_nothing_when_no_error_stands() {
+        let (controls, _sk_rx) = test_controls_with_deltas();
+
+        let mut delta = SignalKDelta::new();
+        controls.add_active_error_notifications(&mut delta);
+
+        assert!(notification_states(&delta).is_empty());
+    }
+
+    /// The alarm of a radar that was forgotten while it reported an error
+    /// used to stay raised: nothing was left to clear it (#1006).
+    #[test]
+    fn retiring_lowers_every_alarm_that_stands() {
+        let (controls, mut sk_rx) = test_controls_with_deltas();
+        controls.send_radar_error_notification(0x12, None, true);
+        controls.send_radar_error_notification(0x56, None, true);
+        while sk_rx.try_recv().is_ok() {}
+
+        controls.retire_radar_error_notifications();
+
+        let mut cleared = Vec::new();
+        while let Ok(delta) = sk_rx.try_recv() {
+            cleared.extend(notification_states(&delta));
+        }
+        assert_eq!(
+            cleared,
+            vec![
+                pair("notifications.radar.test.error.0x12", "normal"),
+                pair("notifications.radar.test.error.0x56", "normal"),
+            ]
+        );
+        let mut delta = SignalKDelta::new();
+        controls.add_active_error_notifications(&mut delta);
+        assert!(notification_states(&delta).is_empty());
+    }
+
+    /// The receiver of a forgotten radar may still be handling a report.
+    /// An error from it would raise an alarm that nothing clears.
+    #[test]
+    fn a_retired_radar_raises_no_alarm() {
+        let (controls, mut sk_rx) = test_controls_with_deltas();
+        controls.retire_radar_error_notifications();
+
+        controls.send_radar_error_notification(0x12, None, true);
+
+        assert!(sk_rx.try_recv().is_err());
+        let mut delta = SignalKDelta::new();
+        controls.add_active_error_notifications(&mut delta);
+        assert!(notification_states(&delta).is_empty());
     }
 
     /// A client asking for a range the radar does not offer gets the

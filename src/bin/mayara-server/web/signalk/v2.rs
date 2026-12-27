@@ -1801,6 +1801,7 @@ async fn ws_signalk_delta(
     if let Some(sk_delta) = sk_delta.build() {
         send_message(socket, sk_delta).await?;
     }
+    send_standing_error_alarms(socket, &radars, &mut subscriptions).await?;
 
     // A fresh `sleep` per iteration would be cancelled and restarted by every
     // other branch, so on a busy radar the periodic delivery would starve and
@@ -2204,6 +2205,7 @@ async fn handle_subscription(
 ) -> Result<(), RadarError> {
     let ais_subscribed = subscriptions.subscribe(subscription)?;
     send_all_subscribed(socket, radars, subscriptions, meta_sent).await?;
+    send_standing_error_alarms(socket, radars, subscriptions).await?;
 
     // If AIS was just subscribed, send all known AIS vessels
     if ais_subscribed {
@@ -2286,6 +2288,25 @@ async fn send_periodic(
 ) -> Result<(), RadarError> {
     send_all_subscribed(socket, radars, subscriptions, meta_sent).await?;
     send_navigation(socket, subscriptions, ActiveSubscriptions::is_due_periodic).await
+}
+
+/// Tell the client of the radar errors that stand, as far as it subscribed
+/// to them.
+///
+/// An error is announced when it appears, so a client that connects or
+/// subscribes while one stands is told here. Only what it subscribed to:
+/// the notification that clears the alarm reaches it on the same terms, and
+/// an alarm it is never told the end of would stay raised. A radar need not
+/// have reported its ranges to have reported an error.
+async fn send_standing_error_alarms(
+    socket: &mut WebSocket,
+    radars: &SharedRadars,
+    subscriptions: &mut ActiveSubscriptions,
+) -> Result<(), RadarError> {
+    if let Some(delta) = radars.standing_error_alarms(subscriptions) {
+        send_message(socket, delta).await?;
+    }
+    Ok(())
 }
 
 async fn send_all_subscribed(

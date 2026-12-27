@@ -49,7 +49,7 @@ use crate::radar::target::{
     has_true_heading,
 };
 use crate::radar::trail::TrailBuffer;
-use crate::stream::SignalKDelta;
+use crate::stream::{ActiveSubscriptions, SignalKDelta};
 use crate::{Brand, Cli, EmulateBrand, TargetMode};
 use range::Ranges;
 
@@ -1516,6 +1516,22 @@ impl SharedRadars {
                 .is_some_and(|key| self.get_by_key(key).is_none())
     }
 
+    /// The alarms of the errors that radars report right now, as far as
+    /// `subscriptions` asks for them: what a client that connects or
+    /// subscribes while they stand has missed. A radar that has not
+    /// reported its ranges yet may already have reported an error.
+    pub fn standing_error_alarms(
+        &self,
+        subscriptions: &mut ActiveSubscriptions,
+    ) -> Option<SignalKDelta> {
+        let mut delta = SignalKDelta::new();
+        for radar in self.get_discovered() {
+            radar.controls.add_active_error_notifications(&mut delta);
+        }
+        delta.apply_subscriptions(subscriptions);
+        delta.build()
+    }
+
     /// The brands whose beacons the locator listens for.
     ///
     /// While it keeps looking that is every brand. After that it is only the
@@ -1613,7 +1629,7 @@ impl SharedRadars {
     }
 
     pub fn remove(&self, key: &str) {
-        let removed = self.radars.write().unwrap().info.remove(key);
+        let removed = self.radars.write().unwrap().forget(key);
         if let Some(info) = removed {
             info.stop_tasks();
         }
@@ -1647,9 +1663,7 @@ impl SharedRadars {
                 .filter(|info| !host_has(&info.nic_addr))
                 .map(|info| info.key.clone())
                 .collect();
-            keys.iter()
-                .filter_map(|key| radars.info.remove(key))
-                .collect()
+            keys.iter().filter_map(|key| radars.forget(key)).collect()
         };
         lost.into_iter()
             .map(|info| {
@@ -1683,9 +1697,7 @@ impl SharedRadars {
                 .flatten()
                 .map(|info| info.key.clone())
                 .collect();
-            keys.iter()
-                .filter_map(|key| radars.info.remove(key))
-                .collect()
+            keys.iter().filter_map(|key| radars.forget(key)).collect()
         };
         gone.into_iter()
             .map(|info| {
@@ -1815,6 +1827,17 @@ struct Radars {
     sk_client_tx: tokio::sync::broadcast::Sender<SignalKDelta>,
     arpa_tx: Option<mpsc::Sender<TrackerInput>>,
     tracker_command_tx: Option<mpsc::Sender<TrackerCommand>>,
+}
+
+impl Radars {
+    /// Take the radar `key` out of the registry and clear its error alarms.
+    /// The caller holds the registry lock, so the clears go out before the
+    /// same radar can be found again and raise an alarm of its own.
+    fn forget(&mut self, key: &str) -> Option<RadarInfo> {
+        let info = self.info.remove(key)?;
+        info.controls.retire_radar_error_notifications();
+        Some(info)
+    }
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -3664,6 +3687,88 @@ mod tests {
             SharedRadars::new().listen_for_at(&args, NOW),
             ListenFor::Every
         );
+    }
+
+    use crate::stream::Subscribe;
+
+    /// A radar with an error standing, which has not reported its ranges.
+    fn radars_with_a_standing_error() -> SharedRadars {
+        let radars = SharedRadars::new();
+        let radar = radars
+            .add(test_helpers::radar_info(&radars, "1006", None))
+            .unwrap();
+        assert!(radars.get_active().is_empty());
+        radar
+            .controls
+            .send_radar_error_notification(0x12, None, true);
+        radars
+    }
+
+    fn subscribed_to(mode: Subscribe, paths: &[&str]) -> ActiveSubscriptions {
+        use crate::stream::Subscription;
+        let mut subscriptions = ActiveSubscriptions::new(mode);
+        if !paths.is_empty() {
+            let paths: Vec<Value> = paths
+                .iter()
+                .map(|path| serde_json::json!({ "path": path }))
+                .collect();
+            let subscription: Subscription =
+                serde_json::from_value(serde_json::json!({ "subscribe": paths })).unwrap();
+            subscriptions.subscribe(subscription).unwrap();
+        }
+        subscriptions
+    }
+
+    /// An error was announced once, when it appeared, so a client that
+    /// connected later never saw it (#1006).
+    #[test]
+    fn a_client_is_told_of_the_errors_that_stand() {
+        let radars = radars_with_a_standing_error();
+
+        for mut subscriptions in [
+            subscribed_to(Subscribe::All, &[]),
+            subscribed_to(Subscribe::SelfOnly, &[]),
+            subscribed_to(Subscribe::None, &["notifications.radar.*"]),
+        ] {
+            let delta = radars.standing_error_alarms(&mut subscriptions).unwrap();
+            let delta = serde_json::to_string(&delta).unwrap();
+            assert!(delta.contains(".error.0x12"), "{delta}");
+            assert!(delta.contains(r#""state":"alarm""#), "{delta}");
+        }
+    }
+
+    /// The notification that clears an alarm reaches only a client that
+    /// subscribed to it, so no other client may be told of the alarm.
+    #[test]
+    fn a_client_that_did_not_ask_is_not_told_of_an_error() {
+        let radars = radars_with_a_standing_error();
+
+        for mut subscriptions in [
+            subscribed_to(Subscribe::None, &[]),
+            subscribed_to(Subscribe::None, &["radars.*"]),
+        ] {
+            assert!(radars.standing_error_alarms(&mut subscriptions).is_none());
+        }
+    }
+
+    /// A radar forgotten while it reports an error leaves no receiver to
+    /// clear the alarm, so forgetting it must (#1006).
+    #[test]
+    fn forgetting_a_radar_clears_its_error_alarms() {
+        let radars = SharedRadars::new();
+        let radar = radars
+            .add(test_helpers::radar_info(&radars, "1006", None))
+            .unwrap();
+        radar
+            .controls
+            .send_radar_error_notification(0x12, None, true);
+        let mut deltas = radars.new_sk_client_subscription();
+
+        radars.remove(&radar.key());
+
+        let delta = serde_json::to_string(&deltas.try_recv().unwrap()).unwrap();
+        assert!(delta.contains(".error.0x12"), "{delta}");
+        assert!(delta.contains(r#""state":"normal""#), "{delta}");
     }
 
     #[test]
