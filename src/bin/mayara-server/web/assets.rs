@@ -47,15 +47,17 @@ fn entity_tag(file: &EmbeddedFile) -> String {
     format!("\"{hash}\"")
 }
 
+/// Whether the browser says it holds the file as it is now: one of the
+/// entity tags it names is the file's, or it names `*` for any copy at all.
 fn has_current_copy(headers: &HeaderMap, entity_tag: &str) -> bool {
+    const ANY_COPY: &str = "*";
     headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            value
-                .split(',')
-                .any(|tag| tag.trim().trim_start_matches("W/") == entity_tag)
-        })
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .any(|tag| tag == ANY_COPY || tag.trim_start_matches("W/") == entity_tag)
 }
 
 /// Serve the file embedded in `E` that the request names.
@@ -174,6 +176,24 @@ mod tests {
         let response = get("/gui/api.js", headers).await;
 
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// A browser may name the copies it holds in several header lines, or
+    /// say `*` for whichever copy it has.
+    #[tokio::test]
+    async fn a_current_copy_is_found_in_any_header_line_and_as_a_wildcard() {
+        let current = get("/gui/api.js", HeaderMap::new()).await.headers()[header::ETAG].clone();
+        let mut in_second_line = HeaderMap::new();
+        in_second_line.append(header::IF_NONE_MATCH, "\"old\"".parse().unwrap());
+        in_second_line.append(header::IF_NONE_MATCH, current);
+        let mut wildcard = HeaderMap::new();
+        wildcard.insert(header::IF_NONE_MATCH, "*".parse().unwrap());
+
+        for headers in [in_second_line, wildcard] {
+            let response = get("/gui/api.js", headers).await;
+
+            assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        }
     }
 
     #[tokio::test]
