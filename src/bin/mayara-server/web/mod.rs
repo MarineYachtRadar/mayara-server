@@ -1,11 +1,9 @@
 use axum::{
     Json, Router, debug_handler,
     extract::{Path, State},
-    http::{HeaderValue, header},
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
-use axum_embed::ServeEmbed;
 use http::Uri;
 use log::{debug, trace};
 use miette::Result;
@@ -25,11 +23,10 @@ use tokio::{
 };
 use tokio_graceful_shutdown::SubsystemHandle;
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
-use tower::ServiceBuilder;
-use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
 use utoipa::ToSchema;
 
+mod assets;
 #[allow(dead_code)]
 mod axum_extract_ws; // Our own WebSocketUpgrade that supports compression and other features we need
 use axum_extract_ws::Message;
@@ -231,18 +228,6 @@ impl Web {
             _ => None,
         };
 
-        // Wrap the embedded GUI in `Cache-Control: no-cache` so a fresh
-        // mayara image's `web/gui/*` is picked up on the next normal F5
-        // (browser revalidates via the ETags axum-embed already emits).
-        // Without this header, the browser's heuristic cache holds onto
-        // viewer.js/layout.css across mayara updates and the user has
-        // to hard-refresh (Ctrl+Shift+R) to see new GUI features.
-        let serve_assets = ServiceBuilder::new()
-            .layer(SetResponseHeaderLayer::overriding(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("no-cache"),
-            ))
-            .service(ServeEmbed::<Assets>::new());
         let mut shutdown_rx = self.shutdown_tx.subscribe();
         let shutdown_tx = self.shutdown_tx.clone();
 
@@ -260,7 +245,7 @@ impl Web {
         );
 
         let router = router
-            .fallback_service(serve_assets)
+            .fallback(assets::serve::<Assets>)
             .layer(TraceLayer::new_for_http())
             .with_state(self);
 
