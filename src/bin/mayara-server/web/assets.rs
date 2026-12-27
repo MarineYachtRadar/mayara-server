@@ -70,6 +70,7 @@ pub(super) async fn serve<E: RustEmbed>(method: Method, uri: Uri, headers: Heade
         return (
             StatusCode::METHOD_NOT_ALLOWED,
             no_cache,
+            [(header::ALLOW, "GET, HEAD")],
             "Method not allowed",
         )
             .into_response();
@@ -192,5 +193,6 @@ mod tests {
         .await;
 
         assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(response.headers()[header::ALLOW], "GET, HEAD");
     }
 }
