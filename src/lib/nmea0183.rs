@@ -184,6 +184,7 @@ impl Parser {
         const SEQUENCE: usize = 3;
         const CHANNEL: usize = 4;
         const PAYLOAD: usize = 5;
+        const FILL_BITS: usize = 6;
 
         let count: u8 = required_number(fields, COUNT)?;
         let number: u8 = required_number(fields, NUMBER)?;
@@ -194,7 +195,7 @@ impl Parser {
         }
         let payload = field(fields, PAYLOAD);
         if count == 1 {
-            return ais_message(payload, own_vessel);
+            return ais_message(payload, fill_bits(fields, FILL_BITS)?, own_vessel);
         }
 
         let key = AisPartsKey {
@@ -235,8 +236,20 @@ impl Parser {
             return Ok(Sentence::AisPart);
         }
         let complete = self.ais_parts.remove(waiting).expect("found above");
-        ais_message(&complete.payload, own_vessel)
+        ais_message(&complete.payload, fill_bits(fields, FILL_BITS)?, own_vessel)
     }
+}
+
+/// How many bits at the end of a payload only fill up its last character.
+/// An empty field means none.
+fn fill_bits(fields: &[&str], index: usize) -> Result<usize, Error> {
+    let fill = number::<usize>(fields, index)?.unwrap_or(0);
+    if fill >= AisBits::BITS_PER_CHARACTER {
+        return Err(Error::Invalid(format!(
+            "an AIS payload cannot end in {fill} fill bits"
+        )));
+    }
+    Ok(fill)
 }
 
 /// The sentence without its checksum, and whether it had one that matched.
@@ -298,8 +311,12 @@ fn required_number<T: std::str::FromStr>(fields: &[&str], index: usize) -> Resul
 }
 
 /// A latitude or longitude written as degrees and minutes run together
-/// (`ddmm.mmm`), in degrees; negative in the `negative` hemisphere.
-fn coordinate(fields: &[&str], index: usize, negative: &str) -> Result<Option<f64>, Error> {
+/// (`ddmm.mmm`), in degrees; negative in the second of the two hemispheres.
+fn coordinate(
+    fields: &[&str],
+    index: usize,
+    [positive, negative]: [&str; 2],
+) -> Result<Option<f64>, Error> {
     const MINUTES_PER_DEGREE: f64 = 60.0;
     // The whole degrees are what stands before the two digits of minutes.
     const DEGREES_DIVISOR: f64 = 100.0;
@@ -308,20 +325,23 @@ fn coordinate(fields: &[&str], index: usize, negative: &str) -> Result<Option<f6
     };
     let degrees = (value / DEGREES_DIVISOR).floor();
     let minutes = value - degrees * DEGREES_DIVISOR;
+    if !(0.0..MINUTES_PER_DEGREE).contains(&minutes) {
+        return Err(Error::Invalid(format!("{value} holds {minutes} minutes")));
+    }
     let value = degrees + minutes / MINUTES_PER_DEGREE;
-    Ok(Some(if field(fields, index + 1) == negative {
-        -value
-    } else {
-        value
-    }))
+    match field(fields, index + 1) {
+        hemisphere if hemisphere == positive => Ok(Some(value)),
+        hemisphere if hemisphere == negative => Ok(Some(-value)),
+        other => Err(Error::Invalid(format!("{other} is no hemisphere"))),
+    }
 }
 
 fn latitude(fields: &[&str], index: usize) -> Result<Option<f64>, Error> {
-    coordinate(fields, index, "S")
+    coordinate(fields, index, ["N", "S"])
 }
 
 fn longitude(fields: &[&str], index: usize) -> Result<Option<f64>, Error> {
-    coordinate(fields, index, "W")
+    coordinate(fields, index, ["E", "W"])
 }
 
 fn rmc(fields: &[&str]) -> Result<Rmc, Error> {
@@ -376,6 +396,16 @@ fn gga(fields: &[&str]) -> Result<Gga, Error> {
 
 fn hdt(fields: &[&str]) -> Result<Hdt, Error> {
     const HEADING: usize = 1;
+    const REFERENCE: usize = 2;
+    const TRUE: &str = "T";
+    // A sender that leaves the reference out is believed; one that names
+    // another reference is not giving a true heading.
+    let reference = field(fields, REFERENCE);
+    if !reference.is_empty() && reference != TRUE {
+        return Err(Error::Invalid(format!(
+            "heading is relative to {reference}, not true north"
+        )));
+    }
     Ok(Hdt {
         heading_true: number(fields, HEADING)?,
     })
@@ -415,8 +445,9 @@ impl AisBits {
     const BITS_PER_CHARACTER: usize = 6;
 
     /// Undo the armouring that packs six bits into each printable character
-    /// of the payload.
-    fn from_payload(payload: &str) -> Result<Self, Error> {
+    /// of the payload, and leave off the `fill` bits that only complete its
+    /// last character.
+    fn from_payload(payload: &str, fill: usize) -> Result<Self, Error> {
         let mut bits = Vec::with_capacity(payload.len() * Self::BITS_PER_CHARACTER);
         for character in payload.bytes() {
             let value = match character {
@@ -434,6 +465,7 @@ impl AisBits {
                     .map(|bit| value >> bit & 1 == 1),
             );
         }
+        bits.truncate(bits.len().saturating_sub(fill));
         Ok(Self(bits))
     }
 
@@ -525,8 +557,8 @@ const MMSI_START: usize = 8;
 const MMSI_BITS: usize = 30;
 const NAME_CHARACTERS: usize = 20;
 
-fn ais_message(payload: &str, own_vessel: bool) -> Result<Sentence, Error> {
-    let bits = AisBits::from_payload(payload)?;
+fn ais_message(payload: &str, fill: usize, own_vessel: bool) -> Result<Sentence, Error> {
+    let bits = AisBits::from_payload(payload, fill)?;
     bits.require(MMSI_START + MMSI_BITS)?;
     let mmsi = bits.unsigned(MMSI_START, MMSI_BITS);
     let (position, particulars) = match bits.unsigned(0, MESSAGE_TYPE_BITS) {
@@ -544,16 +576,6 @@ fn ais_message(payload: &str, own_vessel: bool) -> Result<Sentence, Error> {
         }
         // Class B position report.
         18 => (ais_position(&bits, &CLASS_B_POSITION)?, None),
-        // Class B extended position report: position and static data in one.
-        19 => {
-            const NAME: usize = 143;
-            const DIMENSIONS: DimensionsLayout = DimensionsLayout(271);
-            bits.require(DIMENSIONS.end())?;
-            (
-                ais_position(&bits, &CLASS_B_POSITION)?,
-                Some(ais_particulars(&bits, Some(NAME), Some(&DIMENSIONS))),
-            )
-        }
         // Class B static data, sent as two messages: the name, and the rest.
         24 => (None, Some(ais_class_b_static(&bits, mmsi)?)),
         _ => return Err(Error::Unsupported),
@@ -576,9 +598,9 @@ fn ais_position(bits: &AisBits, layout: &PositionLayout) -> Result<Option<AisPos
     const POSITION_UNITS_PER_DEGREE: f64 = 600_000.0;
     /// Speed and course are sent in tenths, of a knot and of a degree.
     const TENTHS: f64 = 0.1;
-    /// Values from here up mean "not available"; for speed, also "102.2
-    /// knots or more".
-    const NO_SPEED: u32 = 1022;
+    /// Values from here up mean "not available". The speed just below it
+    /// means "102.2 knots or more".
+    const NO_SPEED: u32 = 1023;
     const NO_COURSE: u32 = 3600;
     const NO_HEADING: u32 = 360;
     const MAX_LATITUDE: f64 = 90.0;
@@ -842,6 +864,8 @@ mod tests {
             "$GPGSV,3,1,11,03,03,111,00,04,15,270,00,06,01,010,00,13,06,292,00*74",
             // An AIS base station report.
             "!AIVDM,1,1,,A,403OviQuMGCqWrRO9>E6fE700@GO,0*4D",
+            // An extended class B position report.
+            "!AIVDM,1,1,,B,C5N3SRgPEnJGEBT>NhWAwwo862PaLELTBJ:V00000000S0D:R220,0*0B",
             // A long-range AIS report: its position is too coarse to place a
             // vessel on a radar picture.
             "!AIVDM,1,1,,B,KC5E2b@U19PFdLbMuc5=ROv62<7m,0*16",
@@ -885,26 +909,6 @@ mod tests {
         assert_eq!(position.heading_true, None);
     }
 
-    #[test]
-    fn an_extended_class_b_report_places_and_names_a_vessel() {
-        let report = ais("!AIVDM,1,1,,B,C5N3SRgPEnJGEBT>NhWAwwo862PaLELTBJ:V00000000S0D:R220,0*0B");
-
-        assert_eq!(report.mmsi, 367_059_850);
-        let position = report.position.unwrap();
-        assert!(close(position.latitude, 29.543695), "{position:?}");
-        assert!(close(position.longitude, -88.810392), "{position:?}");
-        assert!(close(position.sog_knots.unwrap(), 8.7));
-        assert_eq!(
-            report.particulars,
-            Some(AisParticulars {
-                name: Some("CAPT.J.RIMES".to_string()),
-                length: Some(26.0),
-                beam: Some(8.0),
-            })
-        );
-    }
-
-    /// Latitude 91 and longitude 181 mean "not available".
     #[test]
     fn a_report_that_says_it_has_no_position_has_none() {
         let report = ais("!AIVDM,1,1,,A,1819@f@P0jdtSF0l4Q@3Q?v00000,0*2C");
@@ -1011,6 +1015,79 @@ mod tests {
         );
     }
 
+    /// A class A position report as `CLASS_A_POSITION_REPORT`, but with the
+    /// given raw speed.
+    fn report_at_speed(raw: u32) -> AisReport {
+        const SPEED_BITS: std::ops::Range<usize> = 50..60;
+        const PAYLOAD: usize = 5;
+        let mut fields: Vec<&str> = CLASS_A_POSITION_REPORT
+            .split('*')
+            .next()
+            .unwrap()
+            .split(',')
+            .collect();
+        let mut bits = AisBits::from_payload(fields[PAYLOAD], 0).unwrap().0;
+        for (place, bit) in SPEED_BITS.rev().enumerate() {
+            bits[bit] = raw >> place & 1 == 1;
+        }
+        let payload: String = bits
+            .chunks(AisBits::BITS_PER_CHARACTER)
+            .map(|character| {
+                let value = character
+                    .iter()
+                    .fold(0, |value, &bit| value << 1 | u8::from(bit));
+                char::from(if value < 40 {
+                    value + b'0'
+                } else {
+                    value - 40 + b'`'
+                })
+            })
+            .collect();
+        fields[PAYLOAD] = &payload;
+        ais(&fields.join(","))
+    }
+
+    /// The highest speed a report can hold stands for that speed or more;
+    /// only the value above it says the speed is not known.
+    #[test]
+    fn the_highest_ais_speed_is_a_speed() {
+        let speed = |raw| report_at_speed(raw).position.unwrap().sog_knots;
+
+        assert!(close(speed(1021).unwrap(), 102.1));
+        assert!(close(speed(1022).unwrap(), 102.2));
+        assert_eq!(speed(1023), None);
+    }
+
+    #[test]
+    fn a_position_that_cannot_be_is_invalid() {
+        for sentence in [
+            // 67 minutes in a degree.
+            "$GPGLL,4867.038,N,01131.000,E,123519,A",
+            "$GPGLL,4807.038,N,01160.000,E,123519,A",
+            // No hemisphere, or one that does not exist.
+            "$GPGLL,4807.038,X,01131.000,E,123519,A",
+            "$GPGLL,4807.038,N,01131.000,,123519,A",
+        ] {
+            assert!(
+                matches!(parse(sentence), Err(Error::Invalid(_))),
+                "{sentence}"
+            );
+        }
+    }
+
+    /// HDT is for a true heading; a magnetic one in it is not taken for
+    /// true. A sender that leaves the reference out is believed.
+    #[test]
+    fn a_heading_that_is_not_true_is_invalid() {
+        assert!(matches!(parse("$GPHDT,224.19,M"), Err(Error::Invalid(_))));
+        assert_eq!(
+            parse("$GPHDT,224.19"),
+            Ok(Sentence::Hdt(Hdt {
+                heading_true: Some(224.19)
+            }))
+        );
+    }
+
     #[test]
     fn a_broken_ais_message_is_invalid() {
         for sentence in [
@@ -1021,6 +1098,11 @@ mod tests {
             "!AIVDM,1,1,,B,,0",
             // Part 3 of 2.
             "!AIVDM,2,3,1,A,88888888880,2",
+            // Without the five bits that only fill up its last character,
+            // too short to hold a heading.
+            "!AIVDM,1,1,,B,177KQJ5000G?tO`K>RA1wUP,5",
+            // A character holds six bits, so six of them cannot be fill.
+            "!AIVDM,1,1,,B,177KQJ5000G?tO`K>RA1wUbN0TKH,6",
             "!AIVDM,x,1,,B,177KQJ5000G?tO`K>RA1wUbN0TKH,0",
         ] {
             assert!(
