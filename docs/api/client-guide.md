@@ -186,7 +186,8 @@ Everything else can use a generic widget.
 
 `/signalk/v1/stream` carries Signal K deltas. By default (`subscribe=self`) you get all own-ship
 data, with current control values at connect. Use `subscribe=none` and then subscribe to what you
-need, or `subscribe=all` to add AIS vessels. `sendCachedValues=false` skips the initial values. See
+need, or `subscribe=all` to add AIS vessels. `sendCachedValues=false` skips the initial control values; radar
+error alarms that stand are sent either way, as far as you subscribed to them. See
 [WebSocket Protocol](README.md#websocket-protocol).
 
 Control definitions and values arrive like this:
