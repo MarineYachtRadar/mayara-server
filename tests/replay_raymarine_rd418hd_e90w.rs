@@ -106,6 +106,12 @@ async fn replay_raymarine_rd418hd_e90w() {
                             // identity beacon (0xb9402e20)
                             assert_eq!(key, "ray2e20");
                             assert_eq!(info.brand, mayara::Brand::Raymarine);
+                            // The radar's own settings, from the block of the
+                            // range in use in the HD status report.
+                            let gain = info.controls.get(&ControlId::Gain).expect("gain");
+                            assert_eq!((gain.value, gain.auto), (Some(28.), Some(true)));
+                            let sea = info.controls.get(&ControlId::Sea).expect("sea");
+                            assert_eq!((sea.value, sea.auto), (Some(10.), Some(false)));
                             assert_eq!(info.serial_no.as_deref(), Some("7164511"));
                             assert_eq!(info.spokes_per_revolution, 2048);
                             assert_eq!(info.max_spoke_len, 1024);
