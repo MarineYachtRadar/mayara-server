@@ -125,6 +125,12 @@ const MAX_MATCH_COAST_S: f64 = 10.0;
 /// [`MAX_MATCH_COAST_S`] in milliseconds, the unit target timestamps use.
 const MAX_MATCH_COAST_MS: u64 = (MAX_MATCH_COAST_S * 1000.0) as u64;
 
+/// Two echoes one radar gives a target within this time are of one sweep, and
+/// the target takes only the one that fits it best. Under half a turn of the
+/// fastest antenna, 60 rpm, and far longer than the antenna takes to sweep a
+/// gate.
+const SAME_SWEEP_MS: u64 = 500;
+
 /// Maximum COG difference (radians) for two close-by candidate targets
 /// to be treated as duplicates. Two real vessels close together (a tug
 /// and tow within 100 m, a row of moored boats) can sit inside the
@@ -218,6 +224,7 @@ pub struct TargetCandidate {
 }
 
 /// One measured position of a target
+#[derive(Clone)]
 struct Fix {
     time: u64,
     position: GeoPosition,
@@ -281,6 +288,43 @@ fn steady_motion_misfit(fixes: &VecDeque<Fix>) -> f64 {
     (chi_squared / degrees_of_freedom).sqrt()
 }
 
+/// What an echo changes in a target when it updates it
+struct Motion {
+    position: GeoPosition,
+    prev_position: Option<GeoPosition>,
+    fixes: VecDeque<Fix>,
+    size_meters: f64,
+    sog: Option<f64>,
+    cog: Option<f64>,
+    motion_model: Box<dyn MotionModel>,
+    last_update: u64,
+    update_count: u32,
+    status: TargetStatus,
+    confirmed: bool,
+    last_radar_key: String,
+    last_radar_position: Option<GeoPosition>,
+}
+
+impl Clone for Motion {
+    fn clone(&self) -> Self {
+        Motion {
+            fixes: self.fixes.clone(),
+            motion_model: self.motion_model.clone_box(),
+            last_radar_key: self.last_radar_key.clone(),
+            ..*self
+        }
+    }
+}
+
+/// The echo a target was last given
+struct TakenEcho {
+    /// Where the echo lay in the target's gate; see [`gate_position`]
+    fit: f64,
+    /// The target as it was before the echo, `None` for the echo that
+    /// created it
+    before: Option<Motion>,
+}
+
 /// A confirmed target being actively tracked
 pub struct ActiveTarget {
     /// Unique target ID
@@ -336,6 +380,9 @@ pub struct ActiveTarget {
     /// Acquired because its echo approached or receded, not by a guard zone
     /// or by hand
     by_doppler: bool,
+    /// The echo that made `last_update`, which a better one of the same
+    /// sweep may still replace
+    taken: Option<TakenEcho>,
     /// Key of radar that last updated this target (for Signal K broadcast path)
     pub last_radar_key: String,
     /// Position of radar that last updated this target (for bearing/distance calculation)
@@ -383,9 +430,99 @@ impl ActiveTarget {
             zone_alarm_radar: None,
             confirmed: false,
             by_doppler: candidate.source == CandidateSource::Doppler,
+            taken: Some(TakenEcho {
+                fit: 0.0,
+                before: None,
+            }),
             last_radar_key: candidate.radar_key.clone(),
             last_radar_position: candidate.radar_position,
         }
+    }
+
+    fn motion(&self) -> Motion {
+        Motion {
+            position: self.position,
+            prev_position: self.prev_position,
+            fixes: self.fixes.clone(),
+            size_meters: self.size_meters,
+            sog: self.sog,
+            cog: self.cog,
+            motion_model: self.motion_model.clone_box(),
+            last_update: self.last_update,
+            update_count: self.update_count,
+            status: self.status,
+            confirmed: self.confirmed,
+            last_radar_key: self.last_radar_key.clone(),
+            last_radar_position: self.last_radar_position,
+        }
+    }
+
+    fn set_motion(&mut self, motion: Motion) {
+        self.position = motion.position;
+        self.prev_position = motion.prev_position;
+        self.fixes = motion.fixes;
+        self.size_meters = motion.size_meters;
+        self.sog = motion.sog;
+        self.cog = motion.cog;
+        self.motion_model = motion.motion_model;
+        self.last_update = motion.last_update;
+        self.update_count = motion.update_count;
+        self.status = motion.status;
+        self.confirmed = motion.confirmed;
+        self.last_radar_key = motion.last_radar_key;
+        self.last_radar_position = motion.last_radar_position;
+    }
+
+    /// The echo this target took earlier in the sweep `candidate` belongs
+    /// to, if it took one.
+    fn taken_in_sweep_of(&self, candidate: &TargetCandidate) -> Option<&TakenEcho> {
+        self.taken.as_ref().filter(|_| {
+            candidate.radar_key == self.last_radar_key
+                && candidate.time.abs_diff(self.last_update) < SAME_SWEEP_MS
+        })
+    }
+
+    /// Update the target with `candidate`, which lies at `fit` in its gate.
+    /// If the target already took an echo of this sweep, `candidate` takes
+    /// its place: the caller has found it the better fit. Returns false if
+    /// the update is rejected, which leaves the target as it was.
+    fn take(&mut self, candidate: &TargetCandidate, fit: f64) -> bool {
+        let replaced = self
+            .taken_in_sweep_of(candidate)
+            .is_some_and(|taken| taken.before.is_some());
+        let before = if replaced {
+            let taken = self.taken.take().expect("an echo to replace");
+            let before = taken.before.expect("the target before that echo");
+            let with_first_echo = self.motion();
+            let first_echo_confirmed = self.confirmed && !before.confirmed;
+            self.set_motion(before.clone());
+            if !self.update(candidate) {
+                self.set_motion(with_first_echo);
+                self.taken = Some(TakenEcho {
+                    fit: taken.fit,
+                    before: Some(before),
+                });
+                return false;
+            }
+            // Clients were told of a target the first echo confirmed
+            if first_echo_confirmed && !self.confirmed {
+                self.status = TargetStatus::Tracking;
+                self.confirmed = true;
+                self.fixes.clear();
+            }
+            before
+        } else {
+            let before = self.motion();
+            if !self.update(candidate) {
+                return false;
+            }
+            before
+        };
+        self.taken = Some(TakenEcho {
+            fit,
+            before: Some(before),
+        });
+        true
     }
 
     /// Update target with new candidate position.
@@ -515,6 +652,102 @@ impl ActiveTarget {
     /// Update the revolution count when target was last seen
     fn set_last_update_revolution(&mut self, revolution: u64) {
         self.last_update_revolution = revolution;
+    }
+}
+
+/// What [`TargetTracker::match_active_target`] found a candidate to be
+enum Association {
+    /// The echo of this target, at this position in its gate
+    Target(u64, f64),
+    /// A second echo of a target that already has a better one this sweep
+    Covered,
+    /// No target's echo
+    None,
+}
+
+/// Where `candidate` lies in the gate of a target last updated at
+/// `last_update`: 0 at the position `model` predicts, 1 on the gate. `sog` is
+/// the speed of a confirmed target, `None` while it is still acquiring.
+fn gate_position(
+    candidate: &TargetCandidate,
+    sight: Option<f64>,
+    model: &dyn MotionModel,
+    last_update: u64,
+    sog: Option<f64>,
+) -> f64 {
+    // Stop coasting the association at MAX_MATCH_COAST_S: both the
+    // dead-reckoned position the gate is centred on and the gate's
+    // own radius. Capping only the radius would leave a mature
+    // track predicting kilometres down its old course, where it
+    // would happily adopt whatever vessel it landed on.
+    let match_time = candidate.time.min(last_update + MAX_MATCH_COAST_MS);
+    let predicted_pos = model.predict(match_time);
+    let delta_time_s = (match_time.saturating_sub(last_update)) as f64 / 1000.0;
+
+    // How far the target itself could have travelled since it was
+    // last seen: a confirmed target not much faster than its own
+    // estimate, one still acquiring at up to ARPA Max Speed. The 1.5
+    // multiplier covers prediction error while it manoeuvres. This
+    // term is the same in every direction.
+    //
+    // An echo that may be own ship's must fit the target's own motion
+    // as it is: with no speed it might have gained, and without the
+    // floor that lets a slow track's echo wander. Either would let it
+    // pull a boat moored 40 m off onto own ship, the gain only after
+    // a missed sweep. A vessel coming alongside carries its own speed
+    // and still fits.
+    let own_ship = candidate.source == CandidateSource::OwnShip;
+    let speed = if own_ship {
+        sog.unwrap_or(0.0).min(candidate.max_target_speed_ms)
+    } else {
+        match sog {
+            Some(sog) => (sog + MAX_SPEED_GAIN_MS).min(candidate.max_target_speed_ms),
+            None => candidate.max_target_speed_ms,
+        }
+    };
+    let floor = if own_ship { 0.0 } else { MIN_MATCH_DISTANCE_M };
+    let travel = speed * delta_time_s * MATCH_DISTANCE_SPEED_MULTIPLIER;
+
+    match sight {
+        Some(bearing) => {
+            // ...plus how far the measurement itself could be out,
+            // which is a different distance along the beam than
+            // across it. Beyond a few hundred metres the cross-range
+            // term dominates: at 5 km a beam width is around 450 m,
+            // while the range is still good to a few metres. A
+            // circle wide enough for the one is far too loose for
+            // the other.
+            let radial =
+                travel + GATE_SIGMAS * candidate.position_covariance.variance_along(bearing).sqrt();
+            let cross = travel
+                + GATE_SIGMAS
+                    * candidate
+                        .position_covariance
+                        .variance_along(bearing + FRAC_PI_2)
+                        .sqrt();
+            let (offset_radial, offset_cross) =
+                resolve_offset(&predicted_pos, &candidate.position, bearing);
+
+            ellipse_position(
+                offset_radial,
+                offset_cross,
+                radial.max(floor),
+                cross.max(floor),
+            )
+        }
+        None => {
+            // No radar position, so no line of sight to orient the
+            // ellipse on. Fall back to a circle sized by the largest
+            // axis of the measurement error.
+            let sigma = candidate
+                .position_covariance
+                .nn
+                .max(candidate.position_covariance.ee)
+                .sqrt();
+            let radius = (travel + GATE_SIGMAS * sigma).max(floor);
+            let distance = calculate_distance(&predicted_pos, &candidate.position);
+            (distance / radius).powi(2)
+        }
     }
 }
 
@@ -820,13 +1053,17 @@ impl TargetTracker {
         self.stats.candidates_processed += 1;
 
         // 1. Try to match against active targets (including those in Acquiring status)
-        if let Some(target_id) = self.match_active_target(&candidate)
+        let association = self.match_active_target(&candidate);
+        if let Association::Covered = association {
+            return ProcessResult::Ignored;
+        }
+        if let Association::Target(target_id, fit) = association
             && let Some(target) = self.active_targets.get_mut(&target_id)
         {
             let was_confirmed = target.confirmed;
 
             // Update may return false if the maneuver is rejected as implausible
-            if !target.update(&candidate) {
+            if !target.take(&candidate, fit) {
                 // Rejected - don't count as match, let it potentially create new target
                 log::debug!(
                     "Update rejected for target {} - maneuver implausible",
@@ -879,10 +1116,15 @@ impl TargetTracker {
         }
     }
 
-    /// Try to match candidate against active targets.
-    /// Returns the ID of the target the candidate fits best, if any.
-    fn match_active_target(&self, candidate: &TargetCandidate) -> Option<u64> {
+    /// Find the target `candidate` is an echo of.
+    ///
+    /// A target takes one echo per sweep, the one that fits it best. An echo
+    /// in the gate of a target that already has a better one is another part
+    /// of that vessel, or a reflection beside it: it updates nothing, and
+    /// starts no target of its own.
+    fn match_active_target(&self, candidate: &TargetCandidate) -> Association {
         let mut best_match: Option<(u64, f64)> = None;
+        let mut covered = false;
 
         // The gate is an ellipse aligned with the radar's line of sight, so
         // resolve every offset along and across that line.
@@ -894,107 +1136,55 @@ impl TargetTracker {
             if candidate.source == CandidateSource::OwnShip && !target.confirmed {
                 continue;
             }
-            // Stop coasting the association at MAX_MATCH_COAST_S: both the
-            // dead-reckoned position the gate is centred on and the gate's
-            // own radius. Capping only the radius would leave a mature
-            // track predicting kilometres down its old course, where it
-            // would happily adopt whatever vessel it landed on.
-            let match_time = candidate.time.min(target.last_update + MAX_MATCH_COAST_MS);
-            let predicted_pos = target.predict_position(match_time);
-            let delta_time_s = (match_time.saturating_sub(target.last_update)) as f64 / 1000.0;
-
-            // How far the target itself could have travelled since it was
-            // last seen: a confirmed target not much faster than its own
-            // estimate, one still acquiring at up to ARPA Max Speed. The 1.5
-            // multiplier covers prediction error while it manoeuvres. This
-            // term is the same in every direction.
-            //
-            // An echo that may be own ship's must fit the target's own motion
-            // as it is: with no speed it might have gained, and without the
-            // floor that lets a slow track's echo wander. Either would let it
-            // pull a boat moored 40 m off onto own ship, the gain only after
-            // a missed sweep. A vessel coming alongside carries its own speed
-            // and still fits.
-            let own_ship = candidate.source == CandidateSource::OwnShip;
-            let speed = if own_ship {
-                target.sog.unwrap_or(0.0).min(candidate.max_target_speed_ms)
-            } else {
-                match target.sog {
-                    Some(sog) if target.confirmed => {
-                        (sog + MAX_SPEED_GAIN_MS).min(candidate.max_target_speed_ms)
-                    }
-                    _ => candidate.max_target_speed_ms,
-                }
-            };
-            let floor = if own_ship { 0.0 } else { MIN_MATCH_DISTANCE_M };
-            let travel = speed * delta_time_s * MATCH_DISTANCE_SPEED_MULTIPLIER;
-
-            let normalized = match sight {
-                Some(bearing) => {
-                    // ...plus how far the measurement itself could be out,
-                    // which is a different distance along the beam than
-                    // across it. Beyond a few hundred metres the cross-range
-                    // term dominates: at 5 km a beam width is around 450 m,
-                    // while the range is still good to a few metres. A
-                    // circle wide enough for the one is far too loose for
-                    // the other.
-                    let radial = travel
-                        + GATE_SIGMAS
-                            * candidate.position_covariance.variance_along(bearing).sqrt();
-                    let cross = travel
-                        + GATE_SIGMAS
-                            * candidate
-                                .position_covariance
-                                .variance_along(bearing + FRAC_PI_2)
-                                .sqrt();
-                    let (offset_radial, offset_cross) =
-                        resolve_offset(&predicted_pos, &candidate.position, bearing);
-
-                    ellipse_position(
-                        offset_radial,
-                        offset_cross,
-                        radial.max(floor),
-                        cross.max(floor),
-                    )
-                }
-                None => {
-                    // No radar position, so no line of sight to orient the
-                    // ellipse on. Fall back to a circle sized by the largest
-                    // axis of the measurement error.
-                    let sigma = candidate
-                        .position_covariance
-                        .nn
-                        .max(candidate.position_covariance.ee)
-                        .sqrt();
-                    let radius = (travel + GATE_SIGMAS * sigma).max(floor);
-                    let distance = calculate_distance(&predicted_pos, &candidate.position);
-                    (distance / radius).powi(2)
-                }
+            // A target that took an echo of this sweep is matched as it was
+            // before that echo, to see which of the two fits it better.
+            let taken = target.taken_in_sweep_of(candidate);
+            let fit = match taken.and_then(|taken| taken.before.as_ref()) {
+                Some(before) => gate_position(
+                    candidate,
+                    sight,
+                    before.motion_model.as_ref(),
+                    before.last_update,
+                    before.sog.filter(|_| before.confirmed),
+                ),
+                None => gate_position(
+                    candidate,
+                    sight,
+                    target.motion_model.as_ref(),
+                    target.last_update,
+                    target.sog.filter(|_| target.confirmed),
+                ),
             };
 
             log::debug!(
-                "Match check: target {} predicted ({:.6}, {:.6}), candidate ({:.6}, {:.6}), distance={:.1}m, gate position={:.2} (1.0 = on the gate)",
+                "Match check: target {}, candidate ({:.6}, {:.6}), gate position={:.2} (1.0 = on the gate)",
                 id,
-                predicted_pos.lat(),
-                predicted_pos.lon(),
                 candidate.position.lat(),
                 candidate.position.lon(),
-                calculate_distance(&predicted_pos, &candidate.position),
-                normalized
+                fit
             );
 
-            if normalized < 1.0 {
-                // Keep whichever target the candidate fits best, measured in
-                // gate widths rather than metres: an echo one beam width off
-                // in bearing is a better fit than one the same distance out
-                // in range, where the radar is far more precise.
-                if best_match.is_none_or(|(_, best)| normalized < best) {
-                    best_match = Some((*id, normalized));
-                }
+            if fit >= 1.0 {
+                continue;
+            }
+            if taken.is_some_and(|taken| taken.before.is_none() || fit >= taken.fit) {
+                covered = true;
+                continue;
+            }
+            // Keep whichever target the candidate fits best, measured in
+            // gate widths rather than metres: an echo one beam width off
+            // in bearing is a better fit than one the same distance out
+            // in range, where the radar is far more precise.
+            if best_match.is_none_or(|(_, best)| fit < best) {
+                best_match = Some((*id, fit));
             }
         }
 
-        best_match.map(|(id, _)| id)
+        match best_match {
+            Some((id, fit)) => Association::Target(id, fit),
+            None if covered => Association::Covered,
+            None => Association::None,
+        }
     }
 
     /// Create a new active target in Acquiring status
@@ -1339,6 +1529,59 @@ mod tests {
             tracker.get_target(1).unwrap().status,
             TargetStatus::Tracking
         );
+    }
+
+    /// Feeds a tracker five sweeps of a vessel making 10 m/s north, then a
+    /// sixth sweep with two echoes: hers, and a stray 60 m east of her. The
+    /// stray comes `stray_first` or last. Returns the tracker and what it
+    /// made of the sixth sweep's two echoes.
+    fn vessel_with_a_stray_echo(stray_first: bool) -> (TargetTracker, [ProcessResult; 2]) {
+        let lat_at = |sweep: u64| 52.0 + sweep as f64 * 25.0 / METERS_PER_DEGREE_LATITUDE;
+        let mut tracker = TargetTracker::new_merged();
+        for sweep in 0..5 {
+            tracker.process_candidate(make_candidate(lat_at(sweep), 4.0, sweep * 2500));
+        }
+        let stray_lon = 4.0 + 60.0 / meters_per_degree_longitude(&52.0);
+        let mut echoes = [(4.0, 12_500), (stray_lon, 12_540)];
+        if stray_first {
+            echoes = [(stray_lon, 12_500), (4.0, 12_540)];
+        }
+        let results = echoes
+            .map(|(lon, time)| tracker.process_candidate(make_candidate(lat_at(5), lon, time)));
+        (tracker, results)
+    }
+
+    #[test]
+    fn a_target_takes_the_echo_of_a_sweep_that_fits_it_best() {
+        for stray_first in [true, false] {
+            let (tracker, _) = vessel_with_a_stray_echo(stray_first);
+            let target = tracker.get_target(1).unwrap();
+            assert!(
+                (target.position.lon() - 4.0).abs() < 1e-9,
+                "the target is on the stray echo when it comes {}",
+                if stray_first { "first" } else { "last" }
+            );
+            assert_eq!(target.update_count, 6, "one update for each sweep");
+        }
+    }
+
+    #[test]
+    fn a_second_echo_in_a_targets_gate_starts_no_target() {
+        for stray_first in [true, false] {
+            let (tracker, results) = vessel_with_a_stray_echo(stray_first);
+            assert_eq!(tracker.active_count(), 1);
+            // The stray updates the target until the better echo arrives
+            let stray = &results[if stray_first { 0 } else { 1 }];
+            assert_eq!(matches!(stray, ProcessResult::Ignored), !stray_first);
+        }
+    }
+
+    #[test]
+    fn an_echo_outside_a_targets_gate_still_starts_its_own() {
+        let (mut tracker, _) = vessel_with_a_stray_echo(false);
+        let far_lon = 4.0 + 400.0 / meters_per_degree_longitude(&52.0);
+        let result = tracker.process_candidate(make_candidate(52.0, far_lon, 12_580));
+        assert!(matches!(result, ProcessResult::NewAcquiring(_)));
     }
 
     #[test]
