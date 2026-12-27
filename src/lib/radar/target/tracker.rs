@@ -73,7 +73,26 @@ const MAX_MISFIT_SIGMAS: f64 = 0.9;
 /// as long as it stands there. A vessel under way is marked in most sweeps.
 /// On the Lauwersoog recordings in `tests/arpa` three tracks in four were of
 /// the first kind.
-const MIN_DOPPLER_FIX_SHARE: f64 = 0.5;
+///
+/// Breaking waves are marked more often than a buoy, in one to four sweeps
+/// in ten on those recordings, where the vessels were marked in every sweep
+/// while they were acquired. At a half, a target on waves was confirmed as
+/// soon as three of six sweeps happened to be marked; this asks for five.
+const MIN_DOPPLER_FIX_SHARE: f64 = 0.8;
+
+/// Echoes after which a Doppler-acquired target that is still not confirmed
+/// is given up, if the radar marked fewer than
+/// [`MIN_DOPPLER_SHARE_TO_GO_ON`] of them all as approaching or receding.
+///
+/// Such a target is on something that mostly stands still. Left alone it
+/// follows that echo for as long as it is there, minutes on the Lauwersoog
+/// recordings, waiting for a run of marked sweeps to confirm it. Given up,
+/// the next marked echo starts a new target, which a vessel that then gets
+/// under way confirms at once.
+const UPDATES_TO_JUDGE_DOPPLER: u32 = 8;
+
+/// See [`UPDATES_TO_JUDGE_DOPPLER`].
+const MIN_DOPPLER_SHARE_TO_GO_ON: f64 = 0.5;
 
 /// Minimum number of updates before a target can be considered stationary.
 ///
@@ -311,6 +330,7 @@ struct Motion {
     motion_model: Box<dyn MotionModel>,
     last_update: u64,
     update_count: u32,
+    doppler_updates: u32,
     status: TargetStatus,
     confirmed: bool,
     last_radar_key: String,
@@ -392,6 +412,9 @@ pub struct ActiveTarget {
     /// Acquired because its echo approached or receded, not by a guard zone
     /// or by hand
     by_doppler: bool,
+    /// How many of the `update_count` echoes the radar marked as approaching
+    /// or receding
+    doppler_updates: u32,
     /// The echo that made `last_update`, which a better one of the same
     /// sweep may still replace
     taken: Option<TakenEcho>,
@@ -433,6 +456,7 @@ impl ActiveTarget {
             last_update_revolution: 0, // Will be set by tracker on first update
             lost_revolution: u64::MAX,
             update_count: 1,
+            doppler_updates: u32::from(candidate.has_doppler),
             status: TargetStatus::Acquiring,
             is_manual,
             source_zone,
@@ -462,6 +486,7 @@ impl ActiveTarget {
             motion_model: self.motion_model.clone_box(),
             last_update: self.last_update,
             update_count: self.update_count,
+            doppler_updates: self.doppler_updates,
             status: self.status,
             confirmed: self.confirmed,
             last_radar_key: self.last_radar_key.clone(),
@@ -479,6 +504,7 @@ impl ActiveTarget {
         self.motion_model = motion.motion_model;
         self.last_update = motion.last_update;
         self.update_count = motion.update_count;
+        self.doppler_updates = motion.doppler_updates;
         self.status = motion.status;
         self.confirmed = motion.confirmed;
         self.last_radar_key = motion.last_radar_key;
@@ -612,6 +638,7 @@ impl ActiveTarget {
         self.size_meters = candidate.size_meters;
         self.last_update = candidate.time;
         self.update_count += 1;
+        self.doppler_updates += u32::from(candidate.has_doppler);
         self.last_radar_key = candidate.radar_key.clone();
         self.last_radar_position = candidate.radar_position;
 
@@ -646,6 +673,17 @@ impl ActiveTarget {
     fn keeps_its_doppler(&self) -> bool {
         let marked = self.fixes.iter().filter(|f| f.has_doppler).count();
         !self.by_doppler || marked as f64 >= MIN_DOPPLER_FIX_SHARE * self.fixes.len() as f64
+    }
+
+    /// Whether a target that Doppler acquired has been followed long enough
+    /// without being confirmed, on echoes that mostly stood still, to be
+    /// given up; see [`UPDATES_TO_JUDGE_DOPPLER`].
+    fn has_lost_its_doppler(&self) -> bool {
+        self.by_doppler
+            && !self.confirmed
+            && !self.is_manual
+            && self.update_count >= UPDATES_TO_JUDGE_DOPPLER
+            && (self.doppler_updates as f64) < MIN_DOPPLER_SHARE_TO_GO_ON * self.update_count as f64
     }
 
     /// Predict position at given time using motion model
@@ -881,6 +919,10 @@ impl TargetTracker {
 
         // Merge duplicate targets before logging final counts
         self.deduplicate_targets();
+
+        // Nobody was told of these: they were never confirmed
+        self.active_targets
+            .retain(|_, target| !target.has_lost_its_doppler());
 
         // Log statistics
         log::info!(
@@ -1539,6 +1581,46 @@ mod tests {
     #[test]
     fn a_target_marked_by_doppler_in_most_sweeps_is_confirmed() {
         assert!(doppler_target_marked_in(&[0, 1, 3, 4, 5, 7]).confirmed);
+    }
+
+    #[test]
+    fn a_target_marked_by_doppler_in_half_its_sweeps_is_not_confirmed() {
+        assert!(!doppler_target_marked_in(&[0, 2, 4, 6]).confirmed);
+    }
+
+    /// Feeds a tracker a Doppler-acquired echo standing still for `sweeps`
+    /// sweeps, marked by the radar in the first only, and returns how many
+    /// targets it then holds.
+    fn targets_after_unmarked_sweeps(sweeps: u64) -> usize {
+        let mut tracker = TargetTracker::new_merged();
+        for i in 0..sweeps {
+            let mut candidate = make_candidate_with_source(
+                52.01,
+                4.0,
+                i * 2500,
+                if i == 0 {
+                    CandidateSource::Doppler
+                } else {
+                    CandidateSource::Anywhere
+                },
+            );
+            candidate.has_doppler = i == 0;
+            tracker.process_candidate(candidate);
+            tracker.complete_revolution();
+        }
+        tracker.active_targets.len()
+    }
+
+    #[test]
+    fn a_target_doppler_marked_once_is_given_up_after_eight_echoes() {
+        assert_eq!(
+            targets_after_unmarked_sweeps(UPDATES_TO_JUDGE_DOPPLER as u64 - 1),
+            1
+        );
+        assert_eq!(
+            targets_after_unmarked_sweeps(UPDATES_TO_JUDGE_DOPPLER as u64),
+            0
+        );
     }
 
     #[test]
