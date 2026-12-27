@@ -703,7 +703,14 @@ impl RaymarineLocator {
             .set_string(&ControlId::UserName, info.key())
             .unwrap();
 
-        forget_if_moved(radars, &info);
+        // While the locator listens only for a silent radar that may have
+        // moved, another radar it hears is not one to add.
+        if !forget_if_moved(radars, &info)
+            && !radars.keep_looking(&self.args)
+            && radars.get_by_key(&info.key()).is_none()
+        {
+            return;
+        }
 
         if let Some(mut info) = radars.add(info) {
             // It's new, start the RadarProcessor thread
