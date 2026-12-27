@@ -1444,11 +1444,11 @@ impl NavigationData {
         subsys: &mut SubsystemHandle,
         rx_ip_change: Receiver<()>,
     ) -> Result<(), Error> {
-        // In NND replay mode, consume NMEA sentences from the replay channel
-        // instead of connecting to a live TCP/UDP source.
-        #[cfg(all(feature = "pcap-replay", feature = "furuno"))]
+        // During a replay, take NMEA sentences from the recording, if it
+        // holds any, and never from a live TCP/UDP source.
+        #[cfg(feature = "pcap-replay")]
         if crate::replay::is_active()
-            && let Some(mut rx) = crate::replay::create_listen(&crate::nnd::NMEA_REPLAY_ADDRESS)
+            && let Some(mut rx) = crate::replay::create_listen(&crate::replay::NMEA_REPLAY_ADDRESS)
         {
             // Ensure we have an NMEA parser even if --nmea0183 wasn't passed
             if self.nmea_parser.is_none() {
