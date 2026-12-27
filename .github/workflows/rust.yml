@@ -58,6 +58,10 @@ jobs:
       run: cargo clippy --no-deps --all-targets -- -D warnings
     - name: cargo clippy (--features pcap-replay)
       run: cargo clippy --no-deps --all-targets --features pcap-replay -- -D warnings
+    # A build may leave radar brands out. Only that it compiles is checked:
+    # code that only the brands left out use still warns as unused.
+    - name: cargo check (one brand, with replay)
+      run: cargo check --no-default-features --features navico,emulator,pcap-replay
 
   # The Windows modules are behind cfg(target_os), so the Linux clippy never
   # sees them. ring, libz-sys and network-interface compile C for the target
