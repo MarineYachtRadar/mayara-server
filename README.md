@@ -45,9 +45,11 @@ Implemented but awaiting real-hardware validation:
 
 If your radar is not on the fully supported list, contact us to help with testing!
 
-Mayara can also work the other way around: with `--emulate garmin` it
-[poses as a Garmin radar](docs/emulate.md), so a Garmin chartplotter can
-display the picture of a radar of any other supported brand.
+Mayara can also work the other way around: with `--emulate garmin`,
+`navico`, `raymarine` or `furuno` it
+[poses as a radar of that brand](docs/emulate.md), so a Garmin, Simrad, B&G,
+Lowrance, Raymarine or Furuno chartplotter, or TimeZero, can display the
+picture of a radar of any other supported brand.
 
 ## End users
 
