@@ -397,10 +397,11 @@ impl RadarModel {
         !matches!(self, RadarModel::DRS4W | RadarModel::Unknown)
     }
 
-    /// Whether this is a low-power radar (DRS4W 2.2 kW, DRS) that needs
-    /// an aggressive gamma curve for the echo palette mapping.
+    /// Whether this is the low-power DRS4W (2.2 kW), whose echoes use only
+    /// the bottom of the wire range. Furuno's own plotters boost this radar
+    /// alone; they show a classic DRS as they show an NXT.
     pub(crate) fn is_low_power(&self) -> bool {
-        matches!(self, RadarModel::DRS4W | RadarModel::DRS)
+        matches!(self, RadarModel::DRS4W)
     }
 
     /// Whether this model belongs to the DRS-NXT family and supports the
@@ -887,6 +888,14 @@ pub(crate) const SPOKE_ALIGNMENT_MASK: usize = !3;
 /// Minimum palette index for non-zero echo values. Skips the dimmest
 /// indices so weak returns are visually distinct from transparent black.
 pub(crate) const ECHO_FLOOR: u16 = 10;
+
+/// How Furuno's own DRS4W plotter (GP-1871F/1971F) ranks the weakest echo
+/// levels at its lowest contrast setting, out of `LOW_POWER_CONTRAST_TOP`.
+/// The index is the 6-bit echo level, the wire byte divided by
+/// `LOW_POWER_LEVEL_STEP`; every level past the table is the strongest.
+pub(crate) const LOW_POWER_CONTRAST: [u16; 10] = [0, 2, 4, 6, 8, 13, 18, 23, 28, 31];
+pub(crate) const LOW_POWER_CONTRAST_TOP: u16 = 31;
+pub(crate) const LOW_POWER_LEVEL_STEP: u16 = 4;
 
 // =============================================================================
 // Tile echo format (NXT only)

@@ -263,12 +263,10 @@ a suggested `color` (`#rrggbbaa`).
 
 - Entries of type `normal` are echo strength. Index 0 is no echo, and `pixelColors` is the number of
   such entries.
-- The index is linear in echo strength, so you can map it to your own palette.
-- **Known exception:** on a Furuno DRS4W or classic DRS, weak echoes are raised so much that almost
-  all echoes land near the top of the scale. Don't rely on echo strength with these two radars, and
-  don't build a correction for them into your client: the exception goes away once
-  [#970](https://github.com/MarineYachtRadar/mayara-server/issues/970) is fixed, and a correction
-  would then distort the picture.
+- A higher index is a stronger echo, and the scale is used in full, so you can map it to your own
+  palette. A Furuno DRS4W sends mostly weak echoes; mayara ranks them as Furuno's own plotter
+  does, with all but the weakest at the top of the scale, so don't correct for this radar in your
+  client.
 - `lowReturn`, `mediumReturn` and `strongReturn` are the indices where those strengths begin.
 - Higher indices are **categories**, not stronger echoes. Never compare them with a strength
   threshold.

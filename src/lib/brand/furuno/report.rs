@@ -13,10 +13,10 @@ use super::command::Command;
 use super::protocol::{
     CommandId, DATA_BROADCAST_ADDRESS, ECHO_FLOOR, ENCODING_1_REPEAT_DEFAULT,
     ENCODING_3_REPEAT_DEFAULT, FurunoImoFrameHeader, FurunoTileFrameHeader,
-    HEADING_ADJUST_FULL_TURN, HEADING_STATE_VALID, KEEP_ALIVE, PIXEL_VALUES, RadarModel,
-    SPOKE_ALIGNMENT_MASK, SPOKE_ANGLE_HIGH_MASK, SPOKE_LEN, TILE_MAGIC, TILE_REPEAT_DEFAULT,
-    TILE_SCALE, TX_CHANNEL_AUTO, WIRE_UNIT_KM, WIRE_UNIT_KYD, WIRE_UNIT_SM,
-    wire_index_to_meters_for_unit,
+    HEADING_ADJUST_FULL_TURN, HEADING_STATE_VALID, KEEP_ALIVE, LOW_POWER_CONTRAST,
+    LOW_POWER_CONTRAST_TOP, LOW_POWER_LEVEL_STEP, PIXEL_VALUES, RadarModel, SPOKE_ALIGNMENT_MASK,
+    SPOKE_ANGLE_HIGH_MASK, SPOKE_LEN, TILE_MAGIC, TILE_REPEAT_DEFAULT, TILE_SCALE, TX_CHANNEL_AUTO,
+    WIRE_UNIT_KM, WIRE_UNIT_KYD, WIRE_UNIT_SM, wire_index_to_meters_for_unit,
 };
 use super::settings;
 use crate::Cli;
@@ -2090,11 +2090,11 @@ impl FurunoReportReceiver {
     /// Build the raw-byte → legend-index lookup table.
     ///
     /// With `doppler_mode == Off` each wire byte is a plain intensity in
-    /// `0..=PIXEL_VALUES`. Low-power radars (DRS4W, DRS) have a bottom-heavy
-    /// echo distribution where 95% of returns are below raw value 64; an
-    /// 18th-root (gamma 0.056) curve aggressively compresses the range so
-    /// that even weak returns reach red, matching the Furuno iOS app's vivid
-    /// visual output. Full-power models (NXT, FAR) use a linear mapping.
+    /// `0..=PIXEL_VALUES`, mapped linearly. The low-power DRS4W sends
+    /// mostly weak echoes, so its echoes are ranked as Furuno's own plotter
+    /// ranks them (`LOW_POWER_CONTRAST`): the weakest levels climb steeply
+    /// and the rest are full strength. That is done in the spoke itself,
+    /// for the picture and for target detection alike.
     ///
     /// With `doppler_mode == On` (NXT Target Analyzer active) each byte is
     /// `[dopplerClass:2 | intensity:4 | 00:2]`. The top two bits select the
@@ -2120,8 +2120,12 @@ impl FurunoReportReceiver {
         let mut lut = [0u8; 256];
         for raw in 1u16..256 {
             let mapped = if low_power {
-                let normalized = raw as f64 / PIXEL_VALUES as f64;
-                ECHO_FLOOR + (normalized.powf(1.0 / 18.0) * usable as f64) as u16
+                let level = (raw / LOW_POWER_LEVEL_STEP) as usize;
+                let rank = LOW_POWER_CONTRAST
+                    .get(level)
+                    .copied()
+                    .unwrap_or(LOW_POWER_CONTRAST_TOP);
+                ECHO_FLOOR + rank * usable / LOW_POWER_CONTRAST_TOP
             } else {
                 ECHO_FLOOR + raw * usable / PIXEL_VALUES as u16
             };
@@ -3584,12 +3588,32 @@ mod tests {
     }
 
     #[test]
-    fn wire_to_legend_off_drs4w_is_nonlinear() {
+    fn a_low_power_radar_shows_all_but_its_weakest_echoes_at_full_strength() {
         let legend = nxt_ta_legend();
-        let lut_linear = FurunoReportReceiver::wire_to_legend(&legend, DopplerWireMode::Off, false);
-        let lut_gamma = FurunoReportReceiver::wire_to_legend(&legend, DopplerWireMode::Off, true);
-        // 18th-root curve must lift low raw values above the linear mapping.
-        assert!(lut_gamma[4] > lut_linear[4]);
+        let lut = FurunoReportReceiver::wire_to_legend(&legend, DopplerWireMode::Off, true);
+        let top = legend.pixel_colors - 1;
+
+        assert_eq!(lut[0], 0, "no echo stays transparent");
+        assert!(lut[32] < top);
+        for raw in [36, 108, 255] {
+            assert_eq!(lut[raw], top, "raw {raw}");
+        }
+    }
+
+    /// An 18th-root curve put the weakest echo at four fifths of the scale,
+    /// so every echo looked full strength (#970).
+    #[test]
+    fn a_low_power_radar_keeps_weak_and_strong_echoes_apart() {
+        let legend = nxt_ta_legend();
+        let lut = FurunoReportReceiver::wire_to_legend(&legend, DopplerWireMode::Off, true);
+        let top = (legend.pixel_colors - 1) as u16;
+        let levels: Vec<u16> = (4..=36).step_by(4).map(|raw| lut[raw] as u16).collect();
+
+        assert!(levels[0] < top / 5, "weakest echo at {}", levels[0]);
+        assert!(
+            levels.windows(2).all(|pair| pair[0] < pair[1]),
+            "{levels:?}"
+        );
     }
 
     #[test]
