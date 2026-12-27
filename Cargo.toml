@@ -65,7 +65,6 @@ hyper = "1.10.1"
 # aws-lc-rs, not ring: only it has post-quantum key exchange, which rustls
 # prefers, and rustls deprecates ring for its lack.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "logging", "std", "tls12"] }
-rustls-pemfile = "2"
 hyper-util = "0.1.20"
 libc = "0.2.186"
 log = "0.4.30"
