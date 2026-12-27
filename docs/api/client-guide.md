@@ -264,8 +264,9 @@ a suggested `color` (`#rrggbbaa`).
 - Entries of type `normal` are echo strength. Index 0 is no echo, and `pixelColors` is the number of
   such entries.
 - A higher index is a stronger echo, and the scale is used in full, so you can map it to your own
-  palette. A Furuno DRS4W sends mostly weak echoes; mayara spreads those over the scale before
-  they reach you, so don't correct for this radar in your client.
+  palette. A Furuno DRS4W sends mostly weak echoes; mayara ranks them as Furuno's own plotter
+  does, with all but the weakest at the top of the scale, so don't correct for this radar in your
+  client.
 - `lowReturn`, `mediumReturn` and `strongReturn` are the indices where those strengths begin.
 - Higher indices are **categories**, not stronger echoes. Never compare them with a strength
   threshold.
