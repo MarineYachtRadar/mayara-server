@@ -844,13 +844,33 @@ fn radar_error_path(radar_id: &str, code: u32) -> String {
     format!("notifications.radar.{}.error.{:#x}", radar_id, code)
 }
 
+/// Whether `path` is the alarm of an error some radar reports.
+pub(crate) fn is_radar_error_path(path: &str) -> bool {
+    let mut parts = path.split('.');
+    parts.next() == Some("notifications")
+        && parts.next() == Some("radar")
+        && parts.next().is_some()
+        && parts.next() == Some("error")
+        && parts.next().is_some()
+        && parts.next().is_none()
+}
+
+/// The notification that ends the alarm at `path`, a radar error path.
+pub(crate) fn radar_error_cleared(path: &str) -> NotificationValue {
+    error_cleared(path.rsplit('.').next().unwrap_or_default())
+}
+
+fn error_cleared(code: &str) -> NotificationValue {
+    NotificationValue {
+        state: NotificationState::Normal,
+        method: Vec::new(),
+        message: format!("Radar error {code} cleared"),
+    }
+}
+
 fn radar_error_notification(code: u32, name: Option<&str>, active: bool) -> NotificationValue {
     if !active {
-        return NotificationValue {
-            state: NotificationState::Normal,
-            method: Vec::new(),
-            message: format!("Radar error {:#x} cleared", code),
-        };
+        return error_cleared(&format!("{code:#x}"));
     }
     NotificationValue {
         state: NotificationState::Alarm,
@@ -4830,6 +4850,16 @@ mod test {
 
     /// The alarm of a radar that was forgotten while it reported an error
     /// used to stay raised: nothing was left to clear it (#1006).
+    #[test]
+    fn only_the_alarm_of_a_radar_error_is_a_radar_error_path() {
+        assert!(is_radar_error_path(&radar_error_path("nav1034A", 0x12)));
+        assert!(!is_radar_error_path(
+            "notifications.radar.nav1034A.guardZone.1"
+        ));
+        assert!(!is_radar_error_path("notifications.radar.nav1034A.error"));
+        assert!(!is_radar_error_path("radars.nav1034A.error.0x12"));
+    }
+
     #[test]
     fn retiring_lowers_every_alarm_that_stands() {
         let (controls, mut sk_rx) = test_controls_with_deltas();
