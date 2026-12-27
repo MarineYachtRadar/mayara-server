@@ -374,14 +374,121 @@ struct StatusReport {
 
 const STATUS_REPORT_LENGTH: usize = 245;
 
-/// Offset of the power-state byte in the HD (0x018801) status report. The
-/// D/analog (0x010001) report carries it at `StatusReport::status` (180),
-/// where the HD variant holds a constant 1. Wire-observed on an E92142
-/// RD418HD: byte 124 flips 0 -> 1 as the MFD switches it to transmit.
-const HD_STATUS_POWER_OFFSET: usize = 124;
+/// Length of the HD (0x018801) status report; the MFD takes no other.
+const HD_STATUS_REPORT_LENGTH: usize = 408;
 
-/// Offset of the range-index byte in the HD (0x018801) status report.
-const HD_STATUS_RANGE_OFFSET: usize = 296;
+/// Where [`HdStatus`] starts in the HD status report. What precedes it is
+/// the range table, which [`StatusReport`] reads, and the guard zones.
+const HD_STATUS_OFFSET: usize = 124;
+
+/// The settings in the HD (0x018801) status report, as an Axiom reads them:
+/// every field is 32 bits wide, and those of a range sit in a block of their
+/// own. The report carries that block twice; the first copy, for a second
+/// range, holds stale values on an RD418HD and is skipped here.
+#[derive(DekuRead, Debug, Clone, Copy)]
+#[deku(endian = "little")]
+struct HdStatus {
+    status: u32,                 // 124, as `StatusReport::status`
+    _u00: [u32; 2],              // 128
+    warmup_time: u32,            // 136
+    signal_strength: u32,        // 140
+    _u01: [u32; 5],              // 144, timed transmit and dual range
+    auto_tune: u32,              // 164
+    tune: u32,                   // 168, fine in the low byte, coarse above
+    bearing_offset: i16,         // 172
+    _u02: u16,                   // 174
+    interference_rejection: u32, // 176
+    _u03: [u32; 29],             // 180, among it the second range's block
+    range_id: u32,               // 296
+    auto_gain: u32,              // 300
+    gain: u32,                   // 304
+    _u04: [u32; 2],              // 308, colour gain
+    auto_sea: u32,               // 316
+    sea: u32,                    // 320
+    rain_enabled: u32,           // 324
+    rain: u32,                   // 328
+    ftc_enabled: u32,            // 332
+    ftc: u32,                    // 336
+    _u05: [u32; 2],              // 340
+    target_expansion: u32,       // 348
+    _u06: u32,                   // 352
+    mbs_enabled: u32,            // 356
+}
+
+/// The settings both layouts of the status report carry, each at its own
+/// place.
+#[derive(Debug, PartialEq)]
+struct Settings {
+    status: u8,
+    range_id: u8,
+    auto_gain: u8,
+    gain: u32,
+    auto_sea: u8,
+    sea: u8,
+    rain_enabled: u8,
+    rain: u8,
+    ftc_enabled: u8,
+    ftc: u8,
+    auto_tune: u8,
+    tune: u8,
+    bearing_offset: i16,
+    interference_rejection: u8,
+    target_expansion: u8,
+    mbs_enabled: u8,
+    warmup_time: u8,
+    signal_strength: u8,
+}
+
+impl From<&StatusReport> for Settings {
+    fn from(r: &StatusReport) -> Self {
+        Settings {
+            status: r.status,
+            range_id: r.range_id,
+            auto_gain: r.auto_gain,
+            gain: r.gain,
+            auto_sea: r.auto_sea,
+            sea: r.sea,
+            rain_enabled: r.rain_enabled,
+            rain: r.rain,
+            ftc_enabled: r.ftc_enabled,
+            ftc: r.ftc,
+            auto_tune: r.auto_tune,
+            tune: r.tune,
+            bearing_offset: r.bearing_offset,
+            interference_rejection: r.interference_rejection,
+            target_expansion: r.target_expansion,
+            mbs_enabled: r.mbs_enabled,
+            warmup_time: r.warmup_time,
+            signal_strength: r.signal_strength,
+        }
+    }
+}
+
+impl From<&HdStatus> for Settings {
+    /// The MFD keeps the low byte of each of these fields, as is done here.
+    fn from(r: &HdStatus) -> Self {
+        Settings {
+            status: r.status as u8,
+            range_id: r.range_id as u8,
+            auto_gain: r.auto_gain as u8,
+            gain: r.gain & 0xff,
+            auto_sea: r.auto_sea as u8,
+            sea: r.sea as u8,
+            rain_enabled: r.rain_enabled as u8,
+            rain: r.rain as u8,
+            ftc_enabled: r.ftc_enabled as u8,
+            ftc: r.ftc as u8,
+            auto_tune: r.auto_tune as u8,
+            tune: r.tune as u8,
+            bearing_offset: r.bearing_offset,
+            interference_rejection: r.interference_rejection as u8,
+            target_expansion: r.target_expansion as u8,
+            mbs_enabled: r.mbs_enabled as u8,
+            warmup_time: r.warmup_time as u8,
+            signal_strength: r.signal_strength as u8,
+        }
+    }
+}
 
 pub(super) fn process_status_report(receiver: &mut RaymarineReportReceiver, data: &[u8]) {
     if receiver.state < ReceiverState::FixedRequestReceived {
@@ -434,29 +541,32 @@ pub(super) fn process_status_report(receiver: &mut RaymarineReportReceiver, data
 
     let hd = report.field01 == 0x00018801;
 
-    // The HD report reads bytes beyond STATUS_REPORT_LENGTH; a truncated
-    // datagram must not panic the receiver.
-    if hd && data.len() <= HD_STATUS_RANGE_OFFSET {
-        log::warn!(
-            "{}: Invalid data length for HD status report: {}",
-            receiver.common.key,
-            data.len()
-        );
-        return;
-    }
-
-    let power_byte = if hd {
-        data[HD_STATUS_POWER_OFFSET]
+    let settings = if hd {
+        let Some(Ok(hd_status)) = (data.len() == HD_STATUS_REPORT_LENGTH)
+            .then(|| decode_head::<HdStatus>(&data[HD_STATUS_OFFSET..]))
+        else {
+            log::warn!(
+                "{}: Invalid data length for HD status report: {}",
+                receiver.common.key,
+                data.len()
+            );
+            return;
+        };
+        Settings::from(&hd_status)
     } else {
-        report.status
+        Settings::from(&report)
     };
-    let status = match power_byte {
+    let status = match settings.status {
         0x00 => Power::Standby,
         0x01 => Power::Transmit,
         0x02 => Power::Preparing,
         0x03 => Power::Off,
         _ => {
-            log::warn!("{}: Unknown status {}", receiver.common.key, power_byte);
+            log::warn!(
+                "{}: Unknown status {}",
+                receiver.common.key,
+                settings.status
+            );
             Power::Standby // Default to Standby if unknown
         }
     };
@@ -480,11 +590,7 @@ pub(super) fn process_status_report(receiver: &mut RaymarineReportReceiver, data
             receiver.common.info.ranges
         );
     }
-    let range_index = if hd {
-        data[HD_STATUS_RANGE_OFFSET]
-    } else {
-        report.range_id
-    } as usize;
+    let range_index = settings.range_id as usize;
     let range_meters = receiver.common.info.ranges.get_distance(range_index);
     receiver.range_meters = range_meters as u32;
     log::debug!("{}: range_meters={}", receiver.common.key, range_meters);
@@ -493,51 +599,43 @@ pub(super) fn process_status_report(receiver: &mut RaymarineReportReceiver, data
         .common
         .set_value(&ControlId::Range, range_meters as f64);
 
-    // The remaining StatusReport offsets only hold data in the D/analog
-    // (0x010001) layout. In the HD (0x018801) report they land on constant
-    // zeros and a bogus bearing offset (wire-observed on an E92142), so
-    // leave those controls untouched until their HD offsets are mapped.
-    if hd {
-        return;
-    }
+    receiver
+        .common
+        .set_value_auto(&ControlId::Gain, settings.gain as f64, settings.auto_gain);
 
     receiver
         .common
-        .set_value_auto(&ControlId::Gain, report.gain as f64, report.auto_gain);
-
+        .set_value_auto(&ControlId::Sea, settings.sea, settings.auto_sea);
     receiver
         .common
-        .set_value_auto(&ControlId::Sea, report.sea, report.auto_sea);
+        .set_value_enabled(&ControlId::Rain, settings.rain, settings.rain_enabled);
     receiver
         .common
-        .set_value_enabled(&ControlId::Rain, report.rain, report.rain_enabled);
+        .set_value_enabled(&ControlId::Ftc, settings.ftc, settings.ftc_enabled);
     receiver
         .common
-        .set_value_enabled(&ControlId::Ftc, report.ftc, report.ftc_enabled);
+        .set_value_auto(&ControlId::Tune, settings.tune, settings.auto_tune);
     receiver
         .common
-        .set_value_auto(&ControlId::Tune, report.tune, report.auto_tune);
-    receiver
-        .common
-        .set_value(&ControlId::TargetExpansion, report.target_expansion);
+        .set_value(&ControlId::TargetExpansion, settings.target_expansion);
     receiver.common.set_value(
         &ControlId::InterferenceRejection,
-        report.interference_rejection,
+        settings.interference_rejection,
     );
     receiver
         .common
-        .set_value(&ControlId::BearingAlignment, report.bearing_offset);
+        .set_value(&ControlId::BearingAlignment, settings.bearing_offset);
     receiver
         .common
-        .set_value(&ControlId::MainBangSuppression, report.mbs_enabled);
+        .set_value(&ControlId::MainBangSuppression, settings.mbs_enabled);
     receiver.common.set_value_enabled(
         &ControlId::WarmupTime,
-        report.warmup_time,
-        report.warmup_time,
+        settings.warmup_time,
+        settings.warmup_time,
     );
     receiver
         .common
-        .set_value(&ControlId::SignalStrength, report.signal_strength);
+        .set_value(&ControlId::SignalStrength, settings.signal_strength);
 }
 
 #[derive(DekuRead, Debug, Clone, Copy)]
@@ -827,12 +925,87 @@ pub(super) fn process_hd_info_report(receiver: &mut RaymarineReportReceiver, dat
 #[cfg(test)]
 mod tests {
     use super::{
-        FIXED_REPORT_LENGTH, FRAME_HEADER_LENGTH, FixedReport, FrameHeader, SPOKE_DATA_LENGTH,
-        SPOKE_HEADER_1_LENGTH, SPOKE_HEADER_2_LENGTH, STATUS_REPORT_LENGTH, SpokeHeader1,
-        SpokeHeader2, SpokeHeader3, StatusReport, hd_info_string, model_from_info_field,
-        model_from_serial, process_spoke,
+        FIXED_REPORT_LENGTH, FRAME_HEADER_LENGTH, FixedReport, FrameHeader, HD_STATUS_OFFSET,
+        HD_STATUS_REPORT_LENGTH, HdStatus, SPOKE_DATA_LENGTH, SPOKE_HEADER_1_LENGTH,
+        SPOKE_HEADER_2_LENGTH, STATUS_REPORT_LENGTH, Settings, SpokeHeader1, SpokeHeader2,
+        SpokeHeader3, StatusReport, hd_info_string, model_from_info_field, model_from_serial,
+        process_spoke,
     };
     use crate::util::{decode_exact, decode_head};
+
+    /// The first status report in testdata/pcap/raymarine-rd418hd.pcap.gz,
+    /// from an RD418HD in standby: manual gain at 24, automatic sea clutter.
+    const HD_STATUS_REPORT: [u8; HD_STATUS_REPORT_LENGTH] = [
+        0x01, 0x88, 0x01, 0x00, 0x7d, 0x00, 0x00, 0x00, 0xfa, 0x00, 0x00, 0x00, 0xf4, 0x01, 0x00,
+        0x00, 0xee, 0x02, 0x00, 0x00, 0xdc, 0x05, 0x00, 0x00, 0xb8, 0x0b, 0x00, 0x00, 0x70, 0x17,
+        0x00, 0x00, 0xe0, 0x2e, 0x00, 0x00, 0xc0, 0x5d, 0x00, 0x00, 0x80, 0xbb, 0x00, 0x00, 0x40,
+        0x19, 0x01, 0x00, 0x7d, 0x00, 0x00, 0x00, 0x7d, 0x00, 0x00, 0x00, 0x7d, 0x00, 0x00, 0x00,
+        0x7d, 0x00, 0x00, 0x00, 0x7d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x94, 0x11, 0x00, 0x00, 0x70, 0x17, 0x00, 0x00, 0xb2, 0x0c,
+        0x00, 0x00, 0x5e, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x58, 0x02, 0x00, 0x00, 0x34, 0x08, 0x00, 0x00, 0x08, 0x07, 0x00, 0x00,
+        0x08, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfe, 0xff,
+        0xff, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x80, 0x14, 0x00, 0x00, 0xbf, 0xff, 0xff, 0xff, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x32, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x4b,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+        0x00, 0x00, 0x04, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x13,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5a, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x41, 0x00, 0x00,
+        0x00, 0x03, 0x00, 0x00, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x13, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x5a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x07, 0x00, 0x00, 0x6c,
+        0x07, 0x00, 0x00,
+    ];
+
+    /// The settings are read where an Axiom reads them, from the block of
+    /// the range in use and not from the second range's stale copy before it.
+    #[test]
+    fn the_settings_of_an_hd_radar_are_read() {
+        let report: HdStatus = decode_head(&HD_STATUS_REPORT[HD_STATUS_OFFSET..]).unwrap();
+        assert_eq!(
+            Settings::from(&report),
+            Settings {
+                status: 0,
+                range_id: 7,
+                auto_gain: 0,
+                gain: 24,
+                auto_sea: 3,
+                sea: 13,
+                rain_enabled: 0,
+                rain: 0,
+                ftc_enabled: 0,
+                ftc: 0,
+                auto_tune: 1,
+                tune: 0x80,
+                bearing_offset: -65,
+                interference_rejection: 1,
+                target_expansion: 0,
+                mbs_enabled: 1,
+                warmup_time: 0,
+                signal_strength: 6,
+            }
+        );
+    }
+
+    /// A radar that warms up says so in its status, with the time left.
+    #[test]
+    fn the_warm_up_of_an_hd_radar_is_read() {
+        let mut bytes = HD_STATUS_REPORT;
+        bytes[124] = 2;
+        bytes[136] = 45;
+        let report: HdStatus = decode_head(&bytes[HD_STATUS_OFFSET..]).unwrap();
+        let settings = Settings::from(&report);
+        assert_eq!((settings.status, settings.warmup_time), (2, 45));
+    }
 
     /// Each struct is read at a length stated as a constant. That used to be
     /// `size_of` of a packed struct; now the declaration and the constant are

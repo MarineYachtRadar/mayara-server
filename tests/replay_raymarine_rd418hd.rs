@@ -115,6 +115,12 @@ async fn replay_raymarine_rd418hd() {
                                 key
                             );
                             assert_eq!(info.brand, mayara::Brand::Raymarine);
+                            // The radar's own settings, from the block of the
+                            // range in use in the HD status report.
+                            let gain = info.controls.get(&ControlId::Gain).expect("gain");
+                            assert_eq!((gain.value, gain.auto), (Some(24.), Some(false)));
+                            let sea = info.controls.get(&ControlId::Sea).expect("sea");
+                            assert_eq!((sea.value, sea.auto), (Some(13.), Some(true)));
                             assert_eq!(info.serial_no.as_deref(), Some("9137606"));
                             assert_eq!(
                                 info.spokes_per_revolution, 2048,

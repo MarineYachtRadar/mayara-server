@@ -37,7 +37,7 @@ distance of echoes was not measured there.
 
 On a Garmin or Navico plotter a radar that is warming up is shown as warming
 up, with the time it still needs when the radar reports that: Garmin, Koden,
-Navico, ONWA radars and Raymarine digital (not HD) radomes do. An ONWA KRA1009 counted down on a
+Navico, ONWA radars and Raymarine magnetron radars do. An ONWA KRA1009 counted down on a
 GPSMAP 723xsv and a B&G Vulcan 12. A Raymarine plotter shows such a radar as
 in standby until it is ready: the Quantum that Mayara poses as has no warm-up.
 A Furuno display is told that the radar warms up, without the time; that has
@@ -194,12 +194,9 @@ Limits that apply to several radars:
 - **Automatic sea clutter on a radar without it.** The plotter still offers
   it. An ONWA refuses it; on a Furuno FAR-21x7, FAR-14x7 or FAR-14x6 what the
   radar does with it is not known.
-- **Warm-up.** A radar that warms up is shown as warming up. The plotter counts the seconds down for a Koden, Navico, ONWA or Raymarine digital (not HD) radome; for
+- **Warm-up.** A radar that warms up is shown as warming up. The plotter counts the seconds down for a Koden, Navico, ONWA or Raymarine magnetron radar; for
   other radars it shows no time. An ONWA refuses Transmit until its 100 seconds
   are over.
-- **Raymarine HD.** Mayara does not read the gain, sea and rain settings of an
-  RD-type HD radar back, so the plotter does not show the radar's real values,
-  nor the time its warm-up still needs.
 - **Koden.** Levels run to 99, so 100% is shown as 99%.
 
 ## Troubleshooting
@@ -328,12 +325,9 @@ Limits that apply to several radars:
 - **Rain clutter.** Automatic rain clutter (Furuno DRS, FAR-15x3 and FAR-3000, the
   emulator) cannot be chosen, and any rain clutter change from the plotter
   switches it to manual.
-- **Warm-up.** A radar that warms up is shown as warming up. The plotter counts the seconds down for a Garmin, Koden, ONWA or Raymarine digital (not HD) radome; for
+- **Warm-up.** A radar that warms up is shown as warming up. The plotter counts the seconds down for a Garmin, Koden, ONWA or Raymarine magnetron radar; for
   other radars it shows no time. An ONWA refuses Transmit until its 100 seconds
   are over.
-- **Raymarine HD.** Mayara does not read the gain, sea and rain settings of an
-  RD-type HD radar back, so the plotter does not show the radar's real values,
-  nor the time its warm-up still needs.
 - **Koden.** Levels run to 99, so 100% is shown as 99%.
 
 # Raymarine
@@ -570,9 +564,6 @@ Limits that apply to several radars:
 - **Warm-up.** The display is told that the radar warms up, without the
   time; that has not been tried. An ONWA refuses Transmit until its 100 seconds
   are over.
-- **Raymarine HD.** Mayara does not read the gain, sea and rain settings of an
-  RD-type HD radar back, so the display does not show the radar's real values,
-  nor the time its warm-up still needs.
 - **Koden.** Levels run to 99, so 100% is shown as 99%.
 
 ## Troubleshooting
