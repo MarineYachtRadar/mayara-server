@@ -18,7 +18,7 @@ use crate::replay::RadarSocket;
 
 // use super::command::Command;
 use super::command::Command;
-use super::protocol::{MSG_QUANTUM_TARGET_STATUS, QUANTUM_TARGET_STATUS_LENGTH};
+use super::protocol::{MSG_QUANTUM_MODE, MSG_QUANTUM_TARGET_STATUS, QUANTUM_TARGET_STATUS_LENGTH};
 use super::{BaseModel, ExternalControllerWitness};
 
 mod quantum;
@@ -693,8 +693,8 @@ impl RaymarineReportReceiver {
             MSG_QUANTUM_TARGET_STATUS => {
                 quantum::process_target_status(self, data);
             }
-            0x280005 => {
-                log::trace!("{}: Quantum radar mode report", self.common.key);
+            MSG_QUANTUM_MODE => {
+                quantum::process_mode_report(self, data);
             }
             0x280006 => {
                 log::trace!("{}: Quantum signal strength report", self.common.key);
@@ -866,6 +866,7 @@ mod tests {
         MSG_QUANTUM_SPOKE, MSG_QUANTUM_TARGET_STATUS, QUANTUM_TARGET_STATUS_LENGTH,
     };
     use crate::radar::Power;
+    use crate::radar::settings::ControlId;
 
     #[test]
     fn a_message_behind_a_target_slot_is_split_off() {
@@ -948,6 +949,40 @@ mod tests {
             base_model,
             Arc::new(ExternalControllerWitness::default()),
         )
+    }
+
+    /// A sleeping Quantum sends no status report, only its mode, so that
+    /// report must show it as Off. It used to count as a sign of life and
+    /// kept the radar at Standby.
+    #[tokio::test]
+    async fn a_sleeping_quantum_is_shown_as_off() {
+        // From pelagia-radar-off-then-on.pcap.gz, sent once a second while
+        // the radar slept.
+        const ASLEEP: [u8; 18] = [
+            0x05, 0x00, 0x28, 0x00, 0x05, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let mut receiver = test_receiver(false);
+        let standby = Power::Standby as i32 as f64;
+        receiver.common.set_value(&ControlId::Power, standby);
+
+        receiver.process_report(&ASLEEP).await.unwrap();
+
+        assert_eq!(receiver.common.info.controls.get_status(), Some(Power::Off));
+    }
+
+    #[tokio::test]
+    async fn another_quantum_mode_leaves_the_power_state_alone() {
+        const OTHER_MODE: [u8; 8] = [0x05, 0x00, 0x28, 0x00, 0x01, 0, 0, 0];
+        let mut receiver = test_receiver(false);
+        let standby = Power::Standby as i32 as f64;
+        receiver.common.set_value(&ControlId::Power, standby);
+
+        receiver.process_report(&OTHER_MODE).await.unwrap();
+
+        assert_eq!(
+            receiver.common.info.controls.get_status(),
+            Some(Power::Standby)
+        );
     }
 
     fn features_report(doppler: bool) -> [u8; 8] {
