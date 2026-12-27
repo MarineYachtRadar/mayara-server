@@ -787,7 +787,6 @@ impl RadarInfo {
         for task in self.tasks.0.lock().unwrap().drain(..) {
             task.initiate_shutdown();
         }
-        self.controls.retire_radar_error_notifications();
         crate::output::forget(&self.key);
     }
 
@@ -1630,7 +1629,7 @@ impl SharedRadars {
     }
 
     pub fn remove(&self, key: &str) {
-        let removed = self.radars.write().unwrap().info.remove(key);
+        let removed = self.radars.write().unwrap().forget(key);
         if let Some(info) = removed {
             info.stop_tasks();
         }
@@ -1664,9 +1663,7 @@ impl SharedRadars {
                 .filter(|info| !host_has(&info.nic_addr))
                 .map(|info| info.key.clone())
                 .collect();
-            keys.iter()
-                .filter_map(|key| radars.info.remove(key))
-                .collect()
+            keys.iter().filter_map(|key| radars.forget(key)).collect()
         };
         lost.into_iter()
             .map(|info| {
@@ -1700,9 +1697,7 @@ impl SharedRadars {
                 .flatten()
                 .map(|info| info.key.clone())
                 .collect();
-            keys.iter()
-                .filter_map(|key| radars.info.remove(key))
-                .collect()
+            keys.iter().filter_map(|key| radars.forget(key)).collect()
         };
         gone.into_iter()
             .map(|info| {
@@ -1832,6 +1827,17 @@ struct Radars {
     sk_client_tx: tokio::sync::broadcast::Sender<SignalKDelta>,
     arpa_tx: Option<mpsc::Sender<TrackerInput>>,
     tracker_command_tx: Option<mpsc::Sender<TrackerCommand>>,
+}
+
+impl Radars {
+    /// Take the radar `key` out of the registry and clear its error alarms.
+    /// The caller holds the registry lock, so the clears go out before the
+    /// same radar can be found again and raise an alarm of its own.
+    fn forget(&mut self, key: &str) -> Option<RadarInfo> {
+        let info = self.info.remove(key)?;
+        info.controls.retire_radar_error_notifications();
+        Some(info)
+    }
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
