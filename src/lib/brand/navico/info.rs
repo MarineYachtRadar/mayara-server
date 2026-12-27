@@ -172,7 +172,7 @@ impl Information {
         if let Some(heading) = get_heading_true() {
             // heading is in radians [0..2π); convert to the radar's [0..0xF800) scale
             let heading = (heading * HEADING_SCALE / TAU) as u16;
-            let epoch = chrono::Utc::now().timestamp_millis().to_le_bytes();
+            let epoch = jiff::Timestamp::now().as_millisecond().to_le_bytes();
             let packet = HaloHeadingPacket {
                 marker: *b"NKOE",
                 preamble: [0, 1, 0x90, 0x02],
@@ -203,7 +203,7 @@ impl Information {
             let cog = (cog * HEADING_SCALE / TAU) as u16;
             // sog is m/s → wire format is cm/s (× 100)
             let sog = (sog * 100.0) as u16;
-            let epoch = chrono::Utc::now().timestamp_millis().to_le_bytes();
+            let epoch = jiff::Timestamp::now().as_millisecond().to_le_bytes();
             let packet = HaloNavigationPacket {
                 marker: *b"NKOE",
                 preamble: [0, 1, 0x90, 0x02],

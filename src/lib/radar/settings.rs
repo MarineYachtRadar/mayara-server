@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use num_derive::{FromPrimitive, ToPrimitive};
 use num_traits::{FromPrimitive, ToPrimitive};
 use serde::{Deserialize, Deserializer, Serialize, de::Visitor, ser::Serializer};
@@ -2293,7 +2293,7 @@ impl SharedControls {
             control.start_distance = Some(zone.start_distance);
             control.end_distance = Some(zone.end_distance);
             control.enabled = Some(zone.enabled);
-            control.timestamp = Some(Utc::now());
+            control.timestamp = Some(Timestamp::now());
         }
     }
 
@@ -2317,7 +2317,7 @@ impl SharedControls {
             control.start_distance = Some(zone.start_distance);
             control.end_distance = Some(zone.end_distance);
             control.enabled = Some(zone.enabled);
-            control.timestamp = Some(Utc::now());
+            control.timestamp = Some(Timestamp::now());
         }
     }
 
@@ -2343,7 +2343,7 @@ impl SharedControls {
             control.y2 = Some(rect.y2);
             control.width = Some(rect.width);
             control.enabled = Some(rect.enabled);
-            control.timestamp = Some(Utc::now());
+            control.timestamp = Some(Timestamp::now());
         }
     }
 
@@ -2466,7 +2466,7 @@ pub struct ControlValue {
     pub width: Option<f64>,
     /// Timestamp when the control value was last changed
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub timestamp: Option<DateTime<Utc>>,
+    pub timestamp: Option<Timestamp>,
 }
 
 impl ControlValue {
@@ -2713,8 +2713,8 @@ pub struct RadarControlValue {
     pub width: Option<f64>,
     /// Timestamp when the control value was last changed (ISO 8601 format)
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(read_only = true, example = "2025-01-15T10:30:00Z")]
-    pub timestamp: Option<DateTime<Utc>>,
+    #[schema(value_type = Option<String>, format = DateTime, read_only = true, example = "2025-01-15T10:30:00Z")]
+    pub timestamp: Option<Timestamp>,
 }
 
 impl RadarControlValue {
@@ -2909,8 +2909,8 @@ pub struct BareControlValue {
     pub width: Option<f64>,
     /// Timestamp when the control value was last changed (ISO 8601 format)
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(read_only = true, example = "2025-01-15T10:30:00Z")]
-    pub timestamp: Option<DateTime<Utc>>,
+    #[schema(value_type = Option<String>, format = DateTime, read_only = true, example = "2025-01-15T10:30:00Z")]
+    pub timestamp: Option<Timestamp>,
 }
 
 impl BareControlValue {
@@ -3451,14 +3451,14 @@ pub struct Control {
     pub width: Option<f64>,
     /// Timestamp when the control value was last changed
     #[serde(skip)]
-    pub timestamp: Option<DateTime<Utc>>,
+    pub timestamp: Option<Timestamp>,
 }
 
 impl Control {
     fn new(item: ControlDefinition) -> Self {
         let value = item.default_value;
         let timestamp = if value.is_some() {
-            Some(Utc::now())
+            Some(Timestamp::now())
         } else {
             None
         };
@@ -3855,7 +3855,7 @@ impl Control {
                 self.enabled = enabled;
             }
             self.needs_refresh = false;
-            self.timestamp = Some(Utc::now());
+            self.timestamp = Some(Timestamp::now());
 
             Ok(Some(()))
         } else if self.needs_refresh || self.item.is_send_always {
@@ -3881,7 +3881,7 @@ impl Control {
         self.auto = auto.or(self.auto);
         self.enabled = enabled.or(self.enabled);
         self.needs_refresh = false;
-        self.timestamp = Some(Utc::now());
+        self.timestamp = Some(Timestamp::now());
         Ok(Some(()))
     }
 
@@ -3977,7 +3977,7 @@ impl Control {
             self.end_value = Some(end);
             self.enabled = enabled;
             self.needs_refresh = false;
-            self.timestamp = Some(Utc::now());
+            self.timestamp = Some(Timestamp::now());
 
             Ok(Some(()))
         } else if self.needs_refresh || self.item.is_send_always {
@@ -4037,7 +4037,7 @@ impl Control {
             self.end_distance = end_distance;
             self.enabled = enabled;
             self.needs_refresh = false;
-            self.timestamp = Some(Utc::now());
+            self.timestamp = Some(Timestamp::now());
 
             Ok(Some(()))
         } else if self.needs_refresh || self.item.is_send_always {
@@ -4089,7 +4089,7 @@ impl Control {
             self.width = width;
             self.enabled = enabled;
             self.needs_refresh = false;
-            self.timestamp = Some(Utc::now());
+            self.timestamp = Some(Timestamp::now());
 
             Ok(Some(()))
         } else if self.needs_refresh || self.item.is_send_always {
@@ -4105,7 +4105,7 @@ impl Control {
         if self.description != value {
             self.description = value;
             self.needs_refresh = false;
-            self.timestamp = Some(Utc::now());
+            self.timestamp = Some(Timestamp::now());
             log::trace!("Set {} to {:?}", self.item.control_id, self.description);
             Some(())
         } else if self.needs_refresh {
