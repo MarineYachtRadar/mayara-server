@@ -55,9 +55,15 @@ fn has_current_copy(headers: &HeaderMap, entity_tag: &str) -> bool {
         .get_all(header::IF_NONE_MATCH)
         .iter()
         .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .map(str::trim)
-        .any(|tag| tag == ANY_COPY || tag.trim_start_matches("W/") == entity_tag)
+        .any(|value| {
+            // `*` stands alone; inside a quoted tag it is just a character.
+            // A tag of ours holds no comma, so no piece of another tag that
+            // does can be taken for it.
+            value.trim() == ANY_COPY
+                || value
+                    .split(',')
+                    .any(|tag| tag.trim().trim_start_matches("W/") == entity_tag)
+        })
 }
 
 /// Serve the file embedded in `E` that the request names.
@@ -194,6 +200,16 @@ mod tests {
 
             assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
         }
+    }
+
+    #[tokio::test]
+    async fn a_star_inside_another_entity_tag_is_no_wildcard() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::IF_NONE_MATCH, "\"a,*,b\"".parse().unwrap());
+
+        let response = get("/gui/api.js", headers).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]
