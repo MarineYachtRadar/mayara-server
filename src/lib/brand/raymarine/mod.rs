@@ -696,6 +696,7 @@ impl RaymarineLocator {
         &self,
         info: RadarInfo,
         base_model: BaseModel,
+        sender: &Ipv4Addr,
         radars: &SharedRadars,
         subsys: &SubsystemHandle,
     ) {
@@ -705,7 +706,7 @@ impl RaymarineLocator {
 
         // While the locator listens only for a silent radar that may have
         // moved, another radar it hears is not one to add.
-        if !forget_if_moved(radars, &info)
+        if !forget_if_moved(radars, &info, sender)
             && !radars.keep_looking(&self.args)
             && radars.get_by_key(&info.key()).is_none()
         {
@@ -776,11 +777,19 @@ impl RaymarineLocator {
 /// to the address it was found at, and a Raymarine radar is never forgotten
 /// for being silent, so they would talk to the old address until mayara
 /// restarts.
-fn forget_if_moved(radars: &SharedRadars, seen: &RadarInfo) -> bool {
+///
+/// Only a beacon that `sender` sent from the new address itself moves the
+/// radar. An MFD relays its own view of a radar, with an address that may
+/// be reachable only by that MFD, and such a beacon must not take a radar
+/// away from the address it answers on.
+fn forget_if_moved(radars: &SharedRadars, seen: &RadarInfo, sender: &Ipv4Addr) -> bool {
     let key = seen.key();
     let Some(known) = radars.get_by_key(&key) else {
         return false;
     };
+    if seen.send_command_addr.ip() != sender {
+        return false;
+    }
     // Only the command address tells where the radar is. One radar sends
     // beacons for several report groups, so those differ without a move.
     if known.send_command_addr == seen.send_command_addr {
@@ -830,7 +839,7 @@ impl RadarLocator for RaymarineLocator {
             protocol::beacon36::LEN => {
                 match Self::process_beacon_36_report(self, report, from.ip(), nic_addr, radars) {
                     Ok(Some((info, base_model))) => {
-                        self.found(info, base_model, radars, subsys);
+                        self.found(info, base_model, from.ip(), radars, subsys);
                     }
                     Ok(None) => {}
                     Err(e) => {
@@ -2054,6 +2063,23 @@ mod tests {
         info
     }
 
+    /// Where `located_quantum(radars, 59)` is.
+    const RADAR: Ipv4Addr = Ipv4Addr::new(198, 18, 2, 59);
+
+    /// An MFD relays its view of a radar from its own address. Following
+    /// that would bind the radar to an address only the MFD may reach.
+    #[test]
+    fn a_relayed_beacon_does_not_move_the_radar() {
+        const MFD: Ipv4Addr = Ipv4Addr::new(10, 22, 5, 33);
+        let radars = &SharedRadars::new();
+        radars.add(located_quantum(radars, 59));
+
+        let relayed = located_quantum(radars, 60);
+
+        assert!(!forget_if_moved(radars, &relayed, &MFD));
+        assert!(radars.add(relayed).is_none());
+    }
+
     /// A radar that DHCP gave a new address used to keep its old one until
     /// mayara restarted, so commands and the wake burst went nowhere (#1039).
     #[test]
@@ -2063,7 +2089,11 @@ mod tests {
         radars.add(old);
 
         let moved = located_quantum(radars, 60);
-        assert!(forget_if_moved(radars, &moved));
+        assert!(forget_if_moved(
+            radars,
+            &moved,
+            &Ipv4Addr::new(198, 18, 2, 60)
+        ));
         let registered = radars.add(moved).expect("the radar is registered anew");
 
         assert_eq!(
@@ -2080,7 +2110,7 @@ mod tests {
 
         let again = located_quantum(radars, 59);
 
-        assert!(!forget_if_moved(radars, &again));
+        assert!(!forget_if_moved(radars, &again, &RADAR));
         assert!(radars.add(again).is_none());
     }
 
@@ -2094,14 +2124,18 @@ mod tests {
         let mut other_group = located_quantum(radars, 59);
         other_group.report_addr = SocketAddrV4::new(Ipv4Addr::new(232, 1, 19, 5), 2574);
 
-        assert!(!forget_if_moved(radars, &other_group));
+        assert!(!forget_if_moved(radars, &other_group, &RADAR));
     }
 
     #[test]
     fn a_radar_not_seen_before_has_nothing_to_forget() {
         let radars = &SharedRadars::new();
 
-        assert!(!forget_if_moved(radars, &located_quantum(radars, 59)));
+        assert!(!forget_if_moved(
+            radars,
+            &located_quantum(radars, 59),
+            &RADAR
+        ));
     }
 
     #[test]
