@@ -8,6 +8,8 @@ use tokio_graceful_shutdown::SubsystemHandle;
 
 #[cfg(feature = "emulator")]
 pub(crate) mod emulator;
+#[cfg(feature = "emulator")]
+pub use emulator::truth as emulator_truth;
 #[cfg(feature = "furuno")]
 pub(crate) mod furuno;
 #[cfg(feature = "garmin")]
