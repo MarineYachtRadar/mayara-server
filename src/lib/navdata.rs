@@ -695,6 +695,16 @@ fn external_course_and_speed_at(now: std::time::Instant) -> (Option<f64>, Option
         .unwrap_or_default()
 }
 
+/// Own ship's true heading in radians, as a live source other than the
+/// emulator reports it, while it still comes in.
+pub(crate) fn external_heading_true() -> Option<f64> {
+    external_heading_true_at(std::time::Instant::now())
+}
+
+fn external_heading_true_at(now: std::time::Instant) -> Option<f64> {
+    fresh_nav(EXTERNAL_NAV.lock().ok()?.heading_true, now)
+}
+
 /// A value that arrived less than `NAV_STALE_AFTER_SECS` before `now`.
 fn fresh_nav<T>(value: Option<(T, std::time::Instant)>, now: std::time::Instant) -> Option<T> {
     value.and_then(|(v, at)| {
@@ -4250,6 +4260,18 @@ mod tests {
             external_course_and_speed(),
             (Some(STATIC_HEADING), Some(0.0))
         );
+    }
+
+    /// Positions that keep coming in must not keep an old heading alive.
+    #[test]
+    fn a_true_heading_ages_on_its_own() {
+        let _globals = nav_globals();
+        set_heading_true(Some(1.5), "signalk");
+        assert_eq!(external_heading_true(), Some(1.5));
+
+        set_position(Some(32.95), Some(129.10), "signalk");
+        let later = std::time::Instant::now() + Duration::from_secs(NAV_STALE_AFTER_SECS);
+        assert_eq!(external_heading_true_at(later), None);
     }
 
     /// An upstream dropping clears own-ship nav so a stale position stops

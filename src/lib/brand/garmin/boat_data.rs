@@ -25,6 +25,7 @@
 //! A varint holds 7 bits a byte, lowest first; the top bit says more follow.
 
 use std::f64::consts::TAU;
+use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
 
@@ -36,7 +37,7 @@ use tokio_graceful_shutdown::SubsystemHandle;
 
 use super::discovery;
 use super::protocol::{CDM_HEARTBEAT_ADDRESS, GMN_HEADER_LEN, GmnHeader, MSG_CDM_HEARTBEAT};
-use crate::navdata::{get_heading_true, get_sog};
+use crate::navdata::{external_course_and_speed, external_heading_true};
 use crate::network::{self, SocketType};
 use crate::radar::RadarError;
 use crate::replay::RadarSocket;
@@ -72,14 +73,17 @@ const PLOTTER_GROUP: u8 = 6;
 /// of the 5 s between heartbeats, and some slack.
 const PLOTTER_PRESENT_WINDOW: Duration = Duration::from_secs(12);
 
-/// How long to leave the heartbeat socket alone after it failed to receive.
-const HEARTBEAT_RETRY_DELAY: Duration = Duration::from_secs(1);
+/// Long enough to hear a plotter that is already there.
+const LISTEN_FIRST: Duration = Duration::from_secs(6);
+
+/// How long to wait before trying again what the network refused.
+const RETRY_DELAY: Duration = Duration::from_secs(5);
 
 /// Room for a heartbeat; a plotter's is about 100 bytes.
 const HEARTBEAT_BUFFER_LEN: usize = 1500;
 
-/// Service events come one at a time, as radars start and stop.
-const SERVICE_EVENT_QUEUE: usize = 8;
+/// Services and heartbeats come seconds apart.
+const EVENT_QUEUE: usize = 8;
 
 fn push_varint(out: &mut Vec<u8>, mut value: u32) {
     while value >= 0x80 {
@@ -200,7 +204,7 @@ impl SinkBrowser {
     }
 
     /// Returns when the search has ended.
-    async fn forward_to(&self, services: mpsc::Sender<ServiceEvent>) {
+    async fn forward_to(&self, services: &mpsc::Sender<ServiceEvent>) {
         while let Ok(event) = self.events.recv_async().await {
             if services.send(event).await.is_err() {
                 return;
@@ -224,40 +228,56 @@ fn is_plotter_heartbeat(packet: &[u8]) -> bool {
             .is_some_and(|hb| hb.syc_group_id == PLOTTER_GROUP && hb.unique_id != Some(0))
 }
 
-/// Wait for a plotter's heartbeat; for ever if there is nothing to listen on.
-async fn plotter_heartbeat(listener: &mut Option<RadarSocket>) {
-    let Some(listener) = listener else {
-        return std::future::pending().await;
-    };
+/// Report every plotter heartbeat on `listener` until receiving fails.
+async fn report_plotters(mut listener: RadarSocket, heard: &mpsc::Sender<()>) -> io::Result<()> {
     let mut buf = Vec::with_capacity(HEARTBEAT_BUFFER_LEN);
     loop {
         buf.clear();
-        match listener.recv_buf_from(&mut buf).await {
-            Ok(_) if is_plotter_heartbeat(&buf) => return,
-            Ok(_) => {}
-            Err(e) => {
-                log::debug!("receiving plotter heartbeats: {}", e);
-                sleep(HEARTBEAT_RETRY_DELAY).await;
-            }
+        listener.recv_buf_from(&mut buf).await?;
+        if is_plotter_heartbeat(&buf) && heard.send(()).await.is_err() {
+            return Ok(());
         }
     }
 }
 
-/// Listen for plotters on the interface the radar is reached by. Without it
-/// boat data is still sent, plotter or not.
-fn listen_for_plotters(nic_addr: &Ipv4Addr) -> Option<RadarSocket> {
+/// Listen for plotters on the interface the radar is reached by, for as long
+/// as this is polled. Without it boat data is still sent, plotter or not.
+async fn watch_plotters(nic_addr: Ipv4Addr, heard: mpsc::Sender<()>) {
     let SocketAddr::V4(group) = CDM_HEARTBEAT_ADDRESS else {
-        return None;
+        unreachable!("CDM_HEARTBEAT_ADDRESS is statically V4");
     };
-    network::create_udp_listen(&group, nic_addr, SocketType::Multicast)
-        .inspect_err(|e| log::warn!("via {}: cannot listen for plotters: {}", nic_addr, e))
-        .ok()
+    loop {
+        let result = match network::create_udp_listen(&group, &nic_addr, SocketType::Multicast) {
+            Ok(listener) => report_plotters(listener, &heard).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = result {
+            log::warn!("via {}: cannot listen for plotters: {}", nic_addr, e);
+        }
+        sleep(RETRY_DELAY).await;
+    }
 }
 
-/// A message for each value the boat has right now.
+/// Search for sinks for as long as this is polled.
+async fn watch_sinks(nic_addr: Ipv4Addr, services: mpsc::Sender<ServiceEvent>) {
+    loop {
+        match SinkBrowser::start(&nic_addr) {
+            Ok(browser) => {
+                browser.forward_to(&services).await;
+                log::warn!("via {}: the search for boat data sinks ended", nic_addr);
+            }
+            Err(e) => log::warn!("via {}: cannot search for boat data sinks: {}", nic_addr, e),
+        }
+        sleep(RETRY_DELAY).await;
+    }
+}
+
+/// A message for each value that still comes in. The radar cannot tell that a
+/// value is old while it keeps being sent.
 fn boat_data() -> Vec<Vec<u8>> {
-    let speed = get_sog().map(speed_message);
-    let heading = get_heading_true().map(heading_message);
+    let (_, speed) = external_course_and_speed();
+    let speed = speed.map(speed_message);
+    let heading = external_heading_true().map(heading_message);
     speed.into_iter().chain(heading).collect()
 }
 
@@ -266,6 +286,8 @@ pub(super) struct BoatDataSender {
     radar_key: String,
     radar: Ipv4Addr,
     nic_addr: Ipv4Addr,
+    /// How long to listen for a plotter before the first message.
+    listen_first: Duration,
 }
 
 impl BoatDataSender {
@@ -274,29 +296,18 @@ impl BoatDataSender {
             radar_key,
             radar,
             nic_addr,
+            listen_first: LISTEN_FIRST,
         }
     }
 
     pub(super) async fn run(self, subsys: &mut SubsystemHandle) -> Result<(), RadarError> {
-        let browser = match SinkBrowser::start(&self.nic_addr) {
-            Ok(browser) => browser,
-            Err(e) => {
-                log::warn!(
-                    "{}: cannot look for where to send boat data: {}",
-                    self.radar_key,
-                    e
-                );
-                return Ok(());
-            }
-        };
-        let plotters = listen_for_plotters(&self.nic_addr);
-        let (services, events) = mpsc::channel(SERVICE_EVENT_QUEUE);
+        let (services, sinks) = mpsc::channel(EVENT_QUEUE);
+        let (heard, plotters) = mpsc::channel(EVENT_QUEUE);
         tokio::select! {
             _ = subsys.on_shutdown_requested() => {}
-            _ = browser.forward_to(services) => {
-                log::warn!("{}: mDNS stopped, no more boat data", self.radar_key);
-            }
-            _ = self.feed(events, plotters, boat_data) => {}
+            _ = watch_sinks(self.nic_addr, services) => {}
+            _ = watch_plotters(self.nic_addr, heard) => {}
+            _ = self.feed(sinks, plotters, boat_data) => {}
         }
         Ok(())
     }
@@ -325,56 +336,61 @@ impl BoatDataSender {
         }
     }
 
-    /// Send what `messages` returns to the radar's sink, once `events` has
-    /// told where that is and for as long as `plotters` hears none.
+    /// Send what `messages` returns to the radar's sink, once `sinks` has told
+    /// where that is and for as long as `plotters` hears none.
     async fn feed(
         &self,
-        mut events: mpsc::Receiver<ServiceEvent>,
-        mut plotters: Option<RadarSocket>,
+        mut sinks: mpsc::Receiver<ServiceEvent>,
+        mut plotters: mpsc::Receiver<()>,
         messages: fn() -> Vec<Vec<u8>>,
     ) {
-        let mut sink = None;
+        let mut sink: Option<Sink> = None;
         let mut socket = None;
         let mut next_send = Instant::now();
-        // Until when a plotter counts as present.
-        let mut quiet_until: Option<Instant> = None;
+        // A plotter already there may have sent its heartbeat just before.
+        let mut quiet_until = Instant::now() + self.listen_first;
+        let mut plotter_present = false;
 
         loop {
-            let interval = sink
-                .as_ref()
-                .map_or(DEFAULT_INTERVAL, |s: &Sink| s.interval);
             tokio::select! {
-                event = events.recv() => {
-                    let Some(event) = event else { return };
+                Some(event) = sinks.recv() => {
                     if update_sink(&mut sink, event, &self.radar) {
-                        socket = sink.as_ref().and_then(|sink| self.connect(sink));
+                        socket = None;
                         next_send = Instant::now();
                     }
                 }
-                _ = plotter_heartbeat(&mut plotters) => {
-                    if quiet_until.is_none() {
+                Some(()) = plotters.recv() => {
+                    if !plotter_present {
+                        plotter_present = true;
                         log::info!(
                             "{}: Garmin plotter found, leaving the radar's boat data to it",
                             self.radar_key
                         );
                     }
-                    quiet_until = Some(Instant::now() + PLOTTER_PRESENT_WINDOW);
+                    quiet_until = Instant::now() + PLOTTER_PRESENT_WINDOW;
                 }
-                _ = sleep_until(next_send) => {
-                    if quiet_until.is_some_and(|until| Instant::now() >= until) {
-                        quiet_until = None;
+                _ = sleep_until(next_send.max(quiet_until)), if sink.is_some() => {
+                    let Some(sink) = &sink else { continue };
+                    if plotter_present {
+                        plotter_present = false;
                         log::info!(
                             "{}: Garmin plotter gone, sending boat data again",
                             self.radar_key
                         );
                     }
-                    if let (None, Some(socket)) = (quiet_until, &socket) {
-                        for message in messages() {
-                            let _ = socket.send(&message).await;
-                        }
+                    if socket.is_none() {
+                        socket = self.connect(sink);
                     }
-                    next_send = Instant::now() + interval;
+                    let Some(socket) = &socket else {
+                        next_send = Instant::now() + RETRY_DELAY;
+                        continue;
+                    };
+                    for message in messages() {
+                        let _ = socket.send(&message).await;
+                    }
+                    next_send = Instant::now() + sink.interval;
                 }
+                else => return,
             }
         }
     }
@@ -512,42 +528,93 @@ mod tests {
             .is_ok()
     }
 
-    /// From finding the radar's service to a plotter taking over.
-    #[tokio::test]
-    async fn boat_data_goes_to_the_radar_until_a_plotter_appears() {
-        let radar = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let port = radar.local_addr().unwrap().port();
-        let (events, services) = mpsc::channel(1);
-        let (heartbeats, rx) = mpsc::channel(1);
-        let plotters = Some(RadarSocket::Replay(ReplayReceiver::new(rx)));
-        let sender = BoatDataSender::new("radar".into(), Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST);
-        let task = tokio::spawn(async move {
-            sender
-                .feed(services, plotters, || vec![speed_message(5.14)])
-                .await
-        });
-
-        assert!(!receives_boat_data(&radar).await);
-        events
-            .send(service("a", Ipv4Addr::LOCALHOST, port, None))
-            .await
-            .unwrap();
-        assert!(receives_boat_data(&radar).await);
-
-        heartbeats
-            .send(ReplayPacket {
-                data: hex(PLOTTER_HEARTBEAT),
-                from: SocketAddrV4::new(Ipv4Addr::new(172, 16, 6, 0), 50050),
-                #[cfg(feature = "pcap-replay")]
-                timestamp: Duration::ZERO,
-            })
-            .await
-            .unwrap();
-        // At most the messages already under way still arrive.
+    /// Drop what was already under way.
+    async fn drain(radar: &UdpSocket) {
         sleep(2 * DEFAULT_INTERVAL).await;
         let mut buf = [0; 64];
         while radar.try_recv(&mut buf).is_ok() {}
-        assert!(!receives_boat_data(&radar).await);
-        task.abort();
+    }
+
+    struct Feed {
+        radar: UdpSocket,
+        sinks: mpsc::Sender<ServiceEvent>,
+        plotters: mpsc::Sender<()>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    /// A running sender, already told where its radar wants the data.
+    async fn start_feed(listen_first: Duration) -> Feed {
+        let radar = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = radar.local_addr().unwrap().port();
+        let (sinks, services) = mpsc::channel(1);
+        let (plotters, heard) = mpsc::channel(1);
+        let sender = BoatDataSender {
+            listen_first,
+            ..BoatDataSender::new("radar".into(), Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST)
+        };
+        let messages = || vec![speed_message(5.14)];
+        let task = tokio::spawn(async move { sender.feed(services, heard, messages).await });
+        sinks
+            .send(service("a", Ipv4Addr::LOCALHOST, port, None))
+            .await
+            .unwrap();
+        Feed {
+            radar,
+            sinks,
+            plotters,
+            task,
+        }
+    }
+
+    #[tokio::test]
+    async fn boat_data_is_sent_until_a_plotter_appears() {
+        let feed = start_feed(Duration::ZERO).await;
+        assert!(receives_boat_data(&feed.radar).await);
+
+        feed.plotters.send(()).await.unwrap();
+        drain(&feed.radar).await;
+        assert!(!receives_boat_data(&feed.radar).await);
+        feed.task.abort();
+    }
+
+    #[tokio::test]
+    async fn boat_data_stops_when_the_radar_withdraws_its_service() {
+        let feed = start_feed(Duration::ZERO).await;
+        assert!(receives_boat_data(&feed.radar).await);
+
+        feed.sinks.send(removed("a")).await.unwrap();
+        drain(&feed.radar).await;
+        assert!(!receives_boat_data(&feed.radar).await);
+        feed.task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_plotter_already_there_is_heard_before_anything_is_sent() {
+        let feed = start_feed(7 * DEFAULT_INTERVAL).await;
+        assert!(!receives_boat_data(&feed.radar).await);
+        assert!(receives_boat_data(&feed.radar).await);
+        feed.task.abort();
+    }
+
+    #[tokio::test]
+    async fn only_plotter_heartbeats_are_reported() {
+        let (packets, rx) = mpsc::channel(2);
+        let (heard, mut plotters) = mpsc::channel(2);
+        for packet in [RADAR_HEARTBEAT, PLOTTER_HEARTBEAT] {
+            let packet = ReplayPacket {
+                data: hex(packet),
+                from: SocketAddrV4::new(RADAR, 50050),
+                #[cfg(feature = "pcap-replay")]
+                timestamp: Duration::ZERO,
+            };
+            packets.send(packet).await.unwrap();
+        }
+        drop(packets);
+
+        let listener = RadarSocket::Replay(ReplayReceiver::new(rx));
+        // The closed recording is an error, which ends it for a retry.
+        assert!(report_plotters(listener, &heard).await.is_err());
+        assert_eq!(plotters.try_recv(), Ok(()));
+        assert!(plotters.try_recv().is_err());
     }
 }
