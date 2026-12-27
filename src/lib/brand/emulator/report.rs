@@ -190,6 +190,11 @@ impl EmulatorReportReceiver {
                     // From where the boat is now, as the next rotation sees it
                     if rotation_ended {
                         self.refresh_coast();
+                        super::truth::publish(|| super::truth::Truth {
+                            time_ms: crate::radar::spoke_clock_ms(),
+                            own: (self.boat_position.lat(), self.boat_position.lon()),
+                            boats: self.world.truth(),
+                        });
                     }
                     self.update_navdata();
                 }

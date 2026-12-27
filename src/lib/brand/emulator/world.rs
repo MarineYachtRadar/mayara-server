@@ -551,6 +551,42 @@ impl EmulatorWorld {
         self.cache = None;
     }
 
+    /// The test scenario's boats as they now are; none while it is hidden.
+    pub(crate) fn truth(&self) -> Vec<super::truth::Boat> {
+        if !self.test_scenario {
+            return Vec::new();
+        }
+        let boat = |id: u32, position: &GeoPosition, heading: f64, speed: f64| super::truth::Boat {
+            id,
+            lat: position.lat(),
+            lon: position.lon(),
+            cog: heading * DEG_TO_RAD,
+            sog: speed,
+        };
+        let kinds = [
+            (super::truth::EASTBOUND, &self.targets),
+            (super::truth::CROSSING, &self.crossing_targets),
+            (super::truth::FAST, &self.fast_targets),
+        ];
+        let mut boats: Vec<_> = kinds
+            .iter()
+            .flat_map(|(first, targets)| {
+                targets
+                    .iter()
+                    .enumerate()
+                    .map(move |(i, t)| boat(first + i as u32, &t.position, t.heading, t.speed))
+            })
+            .collect();
+        let circling = &self.circling_target;
+        boats.push(boat(
+            super::truth::CIRCLING,
+            &circling.position,
+            circling.heading,
+            circling.angular_velocity * circling.radius,
+        ));
+        boats
+    }
+
     pub(crate) fn show_test_scenario(&mut self, show: bool) {
         self.test_scenario = show;
     }
@@ -1113,6 +1149,25 @@ mod tests {
 
     /// The test scenario is laid out around the emulator's own boat, so it
     /// disappears while the emulator follows a boat sailing elsewhere.
+    #[test]
+    fn the_truth_is_every_boat_of_the_scenario_while_it_shows() {
+        use super::super::truth::{CIRCLING, CROSSING, EASTBOUND, FAST};
+        let mut world = EmulatorWorld::new(GeoPosition::new(53.0, 5.0));
+        let truth = world.truth();
+        assert_eq!(
+            truth.len(),
+            NUM_TARGETS + NUM_CROSSING_TARGETS + NUM_FAST_TARGETS + 1
+        );
+        let boat = |id: u32| truth.iter().find(|b| b.id == id).unwrap();
+        assert!((boat(EASTBOUND).cog.to_degrees() - 90.0).abs() < 1e-9);
+        assert!((boat(CROSSING + 1).sog - CROSSING_SPEED_KNOTS * KN_TO_MS).abs() < 1e-9);
+        assert!((boat(FAST + 9).sog - FAST_TARGET_SPEED_KNOTS * KN_TO_MS).abs() < 1e-9);
+        assert!((boat(CIRCLING).sog - CIRCLING_SPEED_KNOTS * KN_TO_MS).abs() < 1e-9);
+
+        world.show_test_scenario(false);
+        assert!(world.truth().is_empty());
+    }
+
     #[test]
     fn the_test_scenario_can_be_hidden() {
         let own = GeoPosition::new(OWN_SHIP.0, OWN_SHIP.1);

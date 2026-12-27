@@ -5,12 +5,16 @@
 
 use mayara::radar::RadarInfo;
 use mayara::radar::settings::{BareControlValue, ControlId, ControlValue};
+#[cfg(feature = "pcap-replay")]
 use mayara::replay::{self, NavFix};
 use mayara::{Cli, TargetMode};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(feature = "pcap-replay")]
+use std::path::PathBuf;
 use std::time::Duration;
+#[cfg(feature = "pcap-replay")]
 use tokio_graceful_shutdown::{SubsystemBuilder, SubsystemHandle, Toplevel};
 
 /// A recording and how to score it.
@@ -66,6 +70,7 @@ const COVERAGE_BIN_MS: u64 = 10_000;
 const OWN_SHIP_M: f64 = 50.0;
 const EARTH_RADIUS_M: f64 = 6_371_000.0;
 
+#[cfg(feature = "pcap-replay")]
 fn recordings(voyage: &Voyage) -> Option<PathBuf> {
     let dir = std::env::var_os("MAYARA_RADAR_RECORDINGS")
         .map(PathBuf::from)
@@ -81,7 +86,9 @@ fn recordings(voyage: &Voyage) -> Option<PathBuf> {
     None
 }
 
-fn test_args(pcap: &Path, voyage: &Voyage, own: &[NavFix]) -> Cli {
+/// The arguments of a session that looks for no radar and serves nobody;
+/// the caller adds where its spokes come from.
+pub(crate) fn test_args() -> Cli {
     Cli {
         verbose: <clap_verbosity_flag::Verbosity<clap_verbosity_flag::InfoLevel>>::default(),
         port: 0,
@@ -89,20 +96,20 @@ fn test_args(pcap: &Path, voyage: &Voyage, own: &[NavFix]) -> Cli {
         tls_key: None,
         parent: None,
         interface: None,
-        brand: Some(voyage.brand),
+        brand: None,
         targets: TargetMode::Arpa,
         navigation_address: None,
         nmea0183: false,
         output: false,
         replay: false,
-        pcap: Some(pcap.display().to_string()),
+        #[cfg(feature = "pcap-replay")]
+        pcap: None,
+        #[cfg(feature = "pcap-replay")]
         repeat: false,
         fake_errors: false,
         allow_wifi: false,
         stationary: false,
-        static_position: voyage
-            .fixed_heading_deg
-            .map(|heading| vec![own[0].lat, own[0].lon, heading]),
+        static_position: None,
         multiple_radar: false,
         openapi: false,
         transmit: false,
@@ -122,11 +129,26 @@ fn test_args(pcap: &Path, voyage: &Voyage, own: &[NavFix]) -> Cli {
         mdns_hostname: None,
         no_telemetry: false,
         no_mdns: true,
-        // Ends the session once the capture has played.
-        pcap_max_time: Some(u32::MAX),
+        #[cfg(feature = "pcap-replay")]
+        pcap_max_time: None,
     }
 }
 
+#[cfg(feature = "pcap-replay")]
+fn replay_args(pcap: &Path, voyage: &Voyage, own: &[NavFix]) -> Cli {
+    Cli {
+        brand: Some(voyage.brand),
+        pcap: Some(pcap.display().to_string()),
+        static_position: voyage
+            .fixed_heading_deg
+            .map(|heading| vec![own[0].lat, own[0].lon, heading]),
+        // Ends the session once the capture has played.
+        pcap_max_time: Some(u32::MAX),
+        ..test_args()
+    }
+}
+
+#[cfg(feature = "pcap-replay")]
 fn csv_rows(path: &Path) -> Vec<HashMap<String, String>> {
     let text = std::fs::read_to_string(path).expect("read csv");
     let mut lines = text.lines();
@@ -142,10 +164,12 @@ fn csv_rows(path: &Path) -> Vec<HashMap<String, String>> {
         .collect()
 }
 
+#[cfg(feature = "pcap-replay")]
 fn num(row: &HashMap<String, String>, key: &str) -> f64 {
     row[key].parse().unwrap_or(f64::NAN)
 }
 
+#[cfg(feature = "pcap-replay")]
 fn own_ship(dir: &Path, voyage: &Voyage) -> Vec<NavFix> {
     csv_rows(&dir.join(voyage.own_ship))
         .iter()
@@ -159,16 +183,27 @@ fn own_ship(dir: &Path, voyage: &Voyage) -> Vec<NavFix> {
         .collect()
 }
 
+/// Where a vessel was at `t`, milliseconds since the Unix epoch, with its
+/// course in radians true and its speed in m/s.
 #[derive(Clone, Copy)]
-struct Fix {
-    t: u64,
-    lat: f64,
-    lon: f64,
-    cog: f64,
-    sog: f64,
+pub(crate) struct Fix {
+    pub t: u64,
+    pub lat: f64,
+    pub lon: f64,
+    pub cog: f64,
+    pub sog: f64,
+}
+
+/// Where own ship was at `time_ms`.
+#[derive(Clone, Copy)]
+pub(crate) struct OwnFix {
+    pub time_ms: u64,
+    pub lat: f64,
+    pub lon: f64,
 }
 
 /// Every AIS vessel's reports, in time order.
+#[cfg(feature = "pcap-replay")]
 fn ais(dir: &Path, voyage: &Voyage) -> BTreeMap<u32, Vec<Fix>> {
     let mut vessels: BTreeMap<u32, Vec<Fix>> = BTreeMap::new();
     for r in csv_rows(&dir.join(voyage.ais)) {
@@ -247,7 +282,7 @@ fn course_error_deg(a: f64, b: f64) -> f64 {
 
 /// One report of one track, as mayara broadcast it.
 #[derive(Clone, Debug)]
-struct Sample {
+pub(crate) struct Sample {
     id: u64,
     t: u64,
     tracking: bool,
@@ -257,7 +292,7 @@ struct Sample {
     cog: Option<f64>,
 }
 
-fn samples_from(delta: &Value, radar: &str, out: &mut Vec<Sample>) {
+pub(crate) fn samples_from(delta: &Value, radar: &str, out: &mut Vec<Sample>) {
     let prefix = format!("radars.{radar}.targets.");
     for update in delta["updates"].as_array().into_iter().flatten() {
         for v in update["values"].as_array().into_iter().flatten() {
@@ -294,12 +329,26 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
+/// The scores of every report a run collected; see [`score`].
+pub(crate) fn score_reports(
+    voyage: &Voyage,
+    mut samples: Vec<Sample>,
+    vessels: &BTreeMap<u32, Vec<Fix>>,
+    own: &[OwnFix],
+) -> BTreeMap<String, (f64, bool)> {
+    // A coasting track is broadcast every sweep with the same fix.
+    samples.sort_by_key(|s| (s.id, s.t));
+    samples.dedup_by_key(|s| (s.id, s.t));
+    assert!(!samples.is_empty(), "no targets were tracked");
+    score(voyage, &samples, vessels, own)
+}
+
 /// The scores, each with the direction that counts as better.
 fn score(
     voyage: &Voyage,
     samples: &[Sample],
     vessels: &BTreeMap<u32, Vec<Fix>>,
-    own: &[NavFix],
+    own: &[OwnFix],
 ) -> BTreeMap<String, (f64, bool)> {
     let own_at = |t: u64| {
         let i = own.partition_point(|f| f.time_ms <= t).saturating_sub(1);
@@ -502,7 +551,7 @@ fn tolerance(name: &str) -> f64 {
 /// in tracking rather than noise in the arithmetic.
 const IMPROVEMENT_NOISE: f64 = 1e-3;
 
-fn compare_to_baseline(scores: &BTreeMap<String, (f64, bool)>, baseline_file: &str) {
+pub(crate) fn compare_to_baseline(scores: &BTreeMap<String, (f64, bool)>, baseline_file: &str) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(baseline_file);
     let current: BTreeMap<&String, f64> = scores.iter().map(|(k, (v, _))| (k, *v)).collect();
     // A NaN would pass every comparison below and be written as null.
@@ -569,6 +618,7 @@ pub(crate) fn set(info: &RadarInfo, id: ControlId, value: Value) {
 
 /// Plays `voyage` with `configure` applied to ranges A and B once they are
 /// found, and holds the scored range's scores to `baseline`.
+#[cfg(feature = "pcap-replay")]
 pub(crate) async fn run(
     voyage: &'static Voyage,
     configure: fn(&RadarInfo, &RadarInfo),
@@ -583,7 +633,7 @@ pub(crate) async fn run(
     replay::init(&dir.join(voyage.pcap)).expect("init replay");
     replay::set_instant_timing();
     replay::use_capture_clock(own.clone(), voyage.discovery);
-    let args = test_args(&dir.join(voyage.pcap), voyage, &own);
+    let args = replay_args(&dir.join(voyage.pcap), voyage, &own);
 
     Toplevel::new(async move |s: &mut SubsystemHandle| {
         let (radars, _) = mayara::start_session(s, args).await;
@@ -628,11 +678,15 @@ pub(crate) async fn run(
                     }
                 }
                 assert_eq!(lagged, 0, "missed {lagged} target broadcasts");
-                // A coasting track is broadcast every sweep with the same fix.
-                samples.sort_by_key(|s| (s.id, s.t));
-                samples.dedup_by_key(|s| (s.id, s.t));
-                assert!(!samples.is_empty(), "no targets were tracked");
-                let scores = score(voyage, &samples, &vessels, &own);
+                let own: Vec<OwnFix> = own
+                    .iter()
+                    .map(|f| OwnFix {
+                        time_ms: f.time_ms,
+                        lat: f.lat,
+                        lon: f.lon,
+                    })
+                    .collect();
+                let scores = score_reports(voyage, samples, &vessels, &own);
                 compare_to_baseline(&scores, baseline);
                 Ok::<(), miette::Report>(())
             },

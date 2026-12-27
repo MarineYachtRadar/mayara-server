@@ -19,6 +19,7 @@ mod marks;
 mod receiver;
 mod report;
 mod settings;
+pub mod truth;
 
 #[cfg(test)]
 pub(crate) use settings::controls_for_every_model;

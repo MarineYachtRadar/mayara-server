@@ -611,9 +611,26 @@ pub(crate) fn legacy_address_key(info: &RadarInfo) -> String {
     )
 }
 
+/// When [`use_tokio_spoke_clock`] was called, and the time it gave.
+static TOKIO_SPOKE_CLOCK: std::sync::OnceLock<(tokio::time::Instant, u64)> =
+    std::sync::OnceLock::new();
+
+/// Stamps spokes by tokio's clock from now on, counted from `epoch_ms`.
+///
+/// For a test that runs the emulator on paused time: there tokio's clock
+/// jumps from one timer to the next, so the emulator's minutes pass in
+/// moments of wall clock, and spokes stamped by the wall clock would all
+/// carry nearly the same time.
+pub fn use_tokio_spoke_clock(epoch_ms: u64) {
+    let _ = TOKIO_SPOKE_CLOCK.set((tokio::time::Instant::now(), epoch_ms));
+}
+
 /// The time a spoke is stamped with: the wall clock, or the capture's own
 /// clock when a replay runs on it.
-fn spoke_clock_ms() -> u64 {
+pub(crate) fn spoke_clock_ms() -> u64 {
+    if let Some((start, epoch_ms)) = TOKIO_SPOKE_CLOCK.get() {
+        return epoch_ms + start.elapsed().as_millis() as u64;
+    }
     #[cfg(feature = "pcap-replay")]
     if let Some(t) = crate::replay::capture_time_ms() {
         return t;

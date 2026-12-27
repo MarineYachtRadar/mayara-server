@@ -1,0 +1,22 @@
+{
+  "all.ids_broadcast": 5.0,
+  "circling.coverage": 0.45454545454545453,
+  "circling.delay_s": 85.663,
+  "circling.position_error_m": 0.7627585050105213,
+  "circling.settled_cog_error_deg": 19.076667025974814,
+  "circling.settled_sog_error_ms": 0.4482440000589971,
+  "circling.sog_error_at_promotion_ms": 0.9380095610723611,
+  "circling.track_ids": 1.0,
+  "crossing.coverage": 0.0,
+  "crossing.track_ids": 0.0,
+  "eastbound.coverage": 0.0,
+  "eastbound.track_ids": 0.0,
+  "false.track_ids": 0.0,
+  "false.track_seconds": 0.0,
+  "fast.coverage": 0.0,
+  "fast.track_ids": 0.0,
+  "land.max_sog_ms": 0.0,
+  "land.track_ids": 0.0,
+  "land.track_seconds": 0.0,
+  "own_ship.track_ids": 0.0
+}
