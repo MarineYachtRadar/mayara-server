@@ -60,6 +60,72 @@ const CLUTTER_SEED: u64 = 0xc1a7_0001;
 const NOISE_SEED: u64 = 0xc1a7_0002;
 const NOISE_LEVEL_SEED: u64 = 0xc1a7_0003;
 
+/// An even speckle is always below 1, so below this clutter never shows.
+const NEVER_CLUTTER: f64 = 1.0;
+/// An even speckle is never below 0, so clutter is always worked out.
+#[cfg(test)]
+const ALWAYS_WORK_OUT_CLUTTER: f64 = 0.0;
+/// Clutter is worked out a little below the speckle it shows from, so that
+/// rounding in working that speckle out never leaves out clutter that shows.
+const QUIET_MARGIN: f64 = 1.0 - 1e-9;
+
+/// What a pixel needs of its range, the same on every spoke.
+struct AtRange {
+    /// How much of the sea's return, and of what sea control takes off, is
+    /// left this far out.
+    close_in: f64,
+    /// The speckle below which sea clutter on open water cannot show.
+    quiet_below: f64,
+}
+
+/// A receiver with what its pixels need of their range worked out once for
+/// a whole picture, instead of for every pixel of every spoke: that depends
+/// on the settings and the range scale, not on the spoke.
+pub(crate) struct RangeTable {
+    receiver: Receiver,
+    meters_per_pixel: f64,
+    at_range: Vec<AtRange>,
+    noise_share: f64,
+}
+
+impl RangeTable {
+    pub(crate) fn new(receiver: &Receiver, meters_per_pixel: f64, spoke_len: usize) -> Self {
+        RangeTable {
+            receiver: *receiver,
+            meters_per_pixel,
+            at_range: (0..spoke_len)
+                .map(|pixel| receiver.at_range(pixel as f64 * meters_per_pixel))
+                .collect(),
+            noise_share: receiver.noise_share(),
+        }
+    }
+
+    /// Whether this is the table of a picture with these settings and scale.
+    pub(crate) fn is_for(
+        &self,
+        receiver: &Receiver,
+        meters_per_pixel: f64,
+        spoke_len: usize,
+    ) -> bool {
+        self.receiver == *receiver
+            && self.meters_per_pixel == meters_per_pixel
+            && self.at_range.len() == spoke_len
+    }
+
+    /// The echo shown at pixel `pixel` of spoke `spoke` in rotation
+    /// `rotation`, for what came back there.
+    pub(crate) fn pixel(&self, echo: Echo, spoke: u16, pixel: usize, rotation: u32) -> Echo {
+        self.receiver.pixel_at(
+            echo,
+            &self.at_range[pixel],
+            self.noise_share,
+            spoke,
+            pixel,
+            rotation,
+        )
+    }
+}
+
 /// The gain, sea and rain settings, as the radar's controls report them
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Receiver {
@@ -172,8 +238,49 @@ impl Receiver {
             * NOISE_SHARE_AT_FULL_GAIN
     }
 
+    /// How much of the sea's return, and of what sea control takes off, is
+    /// left `distance` meters out.
+    fn close_in(distance: f64) -> f64 {
+        (-distance / SEA_CLUTTER_RANGE).exp()
+    }
+
+    /// How sea clutter varies around its mean from pixel to pixel: an
+    /// exponential speckle, drawn from the even one `speckle`.
+    fn clutter_speckle(speckle: f64) -> f64 {
+        -(1.0 - speckle).ln()
+    }
+
+    /// What a pixel `distance` meters out needs of its range.
+    fn at_range(&self, distance: f64) -> AtRange {
+        let close_in = Self::close_in(distance);
+        let mean_clutter = self.sea_state * SEA_CLUTTER_AT_BOAT * close_in;
+        // On open water clutter shows once sea control leaves it at
+        // `DETECTION` or more. The speckle that takes is worked out here
+        // once, so the logarithm is only taken for pixels near or above it.
+        let needed = (DETECTION + self.sea_control(close_in)) / mean_clutter;
+        let quiet_below = 1.0 - (-needed).exp();
+        AtRange {
+            close_in,
+            quiet_below: if quiet_below >= 1.0 {
+                NEVER_CLUTTER
+            } else {
+                quiet_below * QUIET_MARGIN
+            },
+        }
+    }
+
+    /// How much sea control takes off a return. In whole steps, so it
+    /// leaves land and ships further out at the strength they would show
+    /// without it.
+    fn sea_control(&self, close_in: f64) -> f64 {
+        (self.sea_level() / FULL_SCALE * SEA_CONTROL_AT_BOAT * close_in).floor()
+    }
+
     /// The echo shown at pixel `pixel` of spoke `spoke`, `distance` meters
-    /// out, in rotation `rotation`, for what came back there.
+    /// out, in rotation `rotation`, for what came back there. This works
+    /// everything out for the one pixel; a [`RangeTable`] gives the same
+    /// for a whole picture at less cost.
+    #[cfg(test)]
     pub(crate) fn pixel(
         &self,
         echo: Echo,
@@ -182,22 +289,46 @@ impl Receiver {
         pixel: usize,
         rotation: u32,
     ) -> Echo {
-        let close_in = (-distance / SEA_CLUTTER_RANGE).exp();
+        let at_range = AtRange {
+            close_in: Self::close_in(distance),
+            quiet_below: ALWAYS_WORK_OUT_CLUTTER,
+        };
+        self.pixel_at(echo, &at_range, self.noise_share(), spoke, pixel, rotation)
+    }
+
+    fn pixel_at(
+        &self,
+        echo: Echo,
+        at_range: &AtRange,
+        noise_share: f64,
+        spoke: u16,
+        pixel: usize,
+        rotation: u32,
+    ) -> Echo {
+        let close_in = at_range.close_in;
         let speckle = |seed: u64| lattice(spoke as i64, pixel as i64, seed ^ rotation as u64);
 
         // Sea clutter flickers from sweep to sweep: an exponential speckle
-        // around its mean, as the waves move
-        let clutter =
-            self.sea_state * SEA_CLUTTER_AT_BOAT * close_in * -(1.0 - speckle(CLUTTER_SEED)).ln();
+        // around its mean, as the waves move. Open water whose clutter
+        // cannot show is left dark without working the clutter out.
+        let open_water = echo.intensity == 0;
+        let clutter = if open_water && at_range.quiet_below >= NEVER_CLUTTER {
+            0.0
+        } else {
+            let speckle = speckle(CLUTTER_SEED);
+            if open_water && speckle < at_range.quiet_below {
+                0.0
+            } else {
+                self.sea_state * SEA_CLUTTER_AT_BOAT * close_in * Self::clutter_speckle(speckle)
+            }
+        };
         let (mut strength, mut closing_speed) = if clutter > echo.intensity as f64 {
             (clutter, 0.0)
         } else {
             (echo.intensity as f64, echo.closing_speed)
         };
         if strength > 0.0 {
-            // In whole steps, so sea control leaves land and ships further
-            // out at the strength they would show without it
-            strength -= (self.sea_level() / FULL_SCALE * SEA_CONTROL_AT_BOAT * close_in).floor();
+            strength -= self.sea_control(close_in);
         }
         // Clutter too weak to stand out stays in the background, which gain
         // brings up only as the receiver's noise
@@ -206,7 +337,7 @@ impl Receiver {
         }
 
         let gain = self.gain_level();
-        if strength <= 0.0 && speckle(NOISE_SEED) < self.noise_share() {
+        if strength <= 0.0 && noise_share > 0.0 && speckle(NOISE_SEED) < noise_share {
             let blotch = lattice(
                 (spoke / NOISE_BLOTCH_SPOKES) as i64,
                 (pixel / NOISE_BLOTCH_PIXELS) as i64,
@@ -298,6 +429,63 @@ mod tests {
 
     /// On a calm sea at the neutral gain without sea control every echo
     /// shows as it came back.
+    /// The table saves working things out for every pixel; it must not
+    /// change a single one of them.
+    #[test]
+    fn a_range_table_shows_every_pixel_as_working_it_out_does() {
+        const SCALES: [f64; 5] = [0.25, 1.0, 2.0, 8.0, 40.0];
+        let mut receivers = vec![Receiver::default(), Receiver::calm()];
+        for (gain, sea, rain) in [
+            (100.0, 0.0, 0.0),
+            (80.0, 20.0, 0.0),
+            (30.0, 100.0, 50.0),
+            (100.0, 0.0, 30.0),
+            (66.0, 49.0, 10.0),
+        ] {
+            let mut receiver = manual(gain, sea);
+            receiver.set_rain(Some(rain), Some(false));
+            receivers.push(receiver);
+        }
+
+        for receiver in &receivers {
+            for meters_per_pixel in SCALES {
+                let table = RangeTable::new(receiver, meters_per_pixel, PIXELS);
+                for rotation in 0..2 {
+                    for spoke in (0..SPOKES).step_by(7) {
+                        for pixel in 0..PIXELS {
+                            for intensity in [0, 1, 6, 14] {
+                                let distance = pixel as f64 * meters_per_pixel;
+                                assert_eq!(
+                                    table.pixel(echo(intensity), spoke, pixel, rotation),
+                                    receiver.pixel(
+                                        echo(intensity),
+                                        distance,
+                                        spoke,
+                                        pixel,
+                                        rotation
+                                    ),
+                                    "{receiver:?} at {meters_per_pixel} m per pixel, \
+                                     spoke {spoke}, pixel {pixel}, echo {intensity}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_range_table_is_for_one_receiver_and_scale() {
+        let receiver = Receiver::default();
+        let table = RangeTable::new(&receiver, STEP, PIXELS);
+
+        assert!(table.is_for(&receiver, STEP, PIXELS));
+        assert!(!table.is_for(&manual(80.0, 20.0), STEP, PIXELS));
+        assert!(!table.is_for(&receiver, STEP * 2.0, PIXELS));
+        assert!(!table.is_for(&receiver, STEP, PIXELS + 1));
+    }
+
     #[test]
     fn a_calm_neutral_receiver_passes_echoes_unchanged() {
         let calm = Receiver {
