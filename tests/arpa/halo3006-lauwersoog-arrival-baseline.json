@@ -1,7 +1,7 @@
 {
-  "all.ids_broadcast": 8.0,
-  "false.track_ids": 6.0,
-  "false.track_seconds": 1815.239,
+  "all.ids_broadcast": 7.0,
+  "false.track_ids": 5.0,
+  "false.track_seconds": 1806.685,
   "fast.coverage": 1.0,
   "fast.delay_s": 114.9,
   "fast.position_error_m": 65.88545865145534,
@@ -16,7 +16,7 @@
   "monnik.delay_s": 14.436,
   "monnik.position_error_m": 44.833424993215395,
   "monnik.settled_cog_error_deg": 2.944235027230036,
-  "monnik.settled_sog_error_ms": 0.13370380785975655,
+  "monnik.settled_sog_error_ms": 0.1381475496347564,
   "monnik.sog_error_at_promotion_ms": 0.300031400354305,
   "monnik.track_ids": 1.0,
   "own_ship.track_ids": 0.0
