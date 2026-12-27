@@ -617,8 +617,16 @@ static TOKIO_SPOKE_CLOCK: std::sync::OnceLock<(tokio::time::Instant, u64)> =
 /// jumps from one timer to the next, so the emulator's minutes pass in
 /// moments of wall clock, and spokes stamped by the wall clock would all
 /// carry nearly the same time.
+///
+/// Settings are then neither read nor stored, as in a replay: the test must
+/// not depend on, or change, the settings of whoever runs it.
 pub fn use_tokio_spoke_clock(epoch_ms: u64) {
     let _ = TOKIO_SPOKE_CLOCK.set((tokio::time::Instant::now(), epoch_ms));
+}
+
+/// Whether [`use_tokio_spoke_clock`] was called: a test is running.
+pub(crate) fn uses_tokio_spoke_clock() -> bool {
+    TOKIO_SPOKE_CLOCK.get().is_some()
 }
 
 /// The time a spoke is stamped with: the wall clock, or the capture's own
