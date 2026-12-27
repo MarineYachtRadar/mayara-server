@@ -673,6 +673,12 @@ pub struct Controls {
     /// later can be told, and so that they can be cleared with the radar.
     #[serde(skip)]
     active_errors: BTreeMap<u32, Option<String>>,
+
+    /// True once the radar is forgotten and its alarms are cleared. Its
+    /// receiver may still be handling a report then, and an error from that
+    /// report would raise an alarm that nothing clears.
+    #[serde(skip)]
+    errors_retired: bool,
 }
 
 impl Controls {
@@ -829,6 +835,7 @@ impl Controls {
             command_reachable: true,
             replay_local: HashSet::new(),
             active_errors: BTreeMap::new(),
+            errors_retired: false,
         }
     }
 }
@@ -1445,6 +1452,9 @@ impl SharedControls {
         active: bool,
     ) {
         let mut locked = self.controls.write().unwrap();
+        if locked.errors_retired {
+            return;
+        }
         if active {
             locked.active_errors.insert(code, name.map(str::to_string));
         } else {
@@ -1475,15 +1485,26 @@ impl SharedControls {
         }
     }
 
-    /// Clear the alarm of every error this radar reports. For a radar that
-    /// is forgotten: its receiver stops and will never clear them itself.
-    pub(crate) fn clear_radar_error_notifications(&self) {
-        let codes: Vec<u32> = {
-            let locked = self.controls.read().unwrap();
-            locked.active_errors.keys().copied().collect()
-        };
-        for code in codes {
-            self.send_radar_error_notification(code, None, false);
+    /// Clear the alarm of every error this radar reports, and raise no more.
+    /// For a radar that is forgotten: its receiver stops and will never clear
+    /// them itself. A radar found again has controls of its own.
+    pub(crate) fn retire_radar_error_notifications(&self) {
+        let mut locked = self.controls.write().unwrap();
+        locked.errors_retired = true;
+        let codes = std::mem::take(&mut locked.active_errors);
+        if codes.is_empty() {
+            return;
+        }
+        let mut delta = SignalKDelta::new();
+        for code in codes.into_keys() {
+            delta.add_notification_update(
+                &radar_error_path(&locked.radar_id, code),
+                radar_error_notification(code, None, false),
+                "mayara",
+            );
+        }
+        if let Err(e) = locked.sk_client_tx.send(delta) {
+            log::trace!("Failed to broadcast radar error notification: {}", e);
         }
     }
 
@@ -4810,13 +4831,13 @@ mod test {
     /// The alarm of a radar that was forgotten while it reported an error
     /// used to stay raised: nothing was left to clear it (#1006).
     #[test]
-    fn clearing_lowers_every_alarm_that_stands() {
+    fn retiring_lowers_every_alarm_that_stands() {
         let (controls, mut sk_rx) = test_controls_with_deltas();
         controls.send_radar_error_notification(0x12, None, true);
         controls.send_radar_error_notification(0x56, None, true);
         while sk_rx.try_recv().is_ok() {}
 
-        controls.clear_radar_error_notifications();
+        controls.retire_radar_error_notifications();
 
         let mut cleared = Vec::new();
         while let Ok(delta) = sk_rx.try_recv() {
@@ -4829,6 +4850,21 @@ mod test {
                 pair("notifications.radar.test.error.0x56", "normal"),
             ]
         );
+        let mut delta = SignalKDelta::new();
+        controls.add_active_error_notifications(&mut delta);
+        assert!(notification_states(&delta).is_empty());
+    }
+
+    /// The receiver of a forgotten radar may still be handling a report.
+    /// An error from it would raise an alarm that nothing clears.
+    #[test]
+    fn a_retired_radar_raises_no_alarm() {
+        let (controls, mut sk_rx) = test_controls_with_deltas();
+        controls.retire_radar_error_notifications();
+
+        controls.send_radar_error_notification(0x12, None, true);
+
+        assert!(sk_rx.try_recv().is_err());
         let mut delta = SignalKDelta::new();
         controls.add_active_error_notifications(&mut delta);
         assert!(notification_states(&delta).is_empty());
