@@ -494,10 +494,6 @@ Setup > Radar Host**. On a TZtouch or TZMAP display, choose it under
 **Settings > Radar > User Settings > Radar Source**. The display may first
 ask whether the device `DRS4DL` may connect; allow it.
 
-A Furuno display keeps one entry for a host name. Run no second Mayara on
-the same Furuno network while one poses as a radar: it announces itself
-under the same name and takes the radar's place in the list.
-
 ## What the display shows
 
 | Control      | Effect on the source radar                                    |
