@@ -1127,6 +1127,26 @@ mod tests {
         assert_eq!(echo_at(&world, land_bearing, land_distance), Echo::NONE);
     }
 
+    /// The test land lies with its length east to west: it reaches far
+    /// along that line and only a little way across it.
+    #[test]
+    fn the_test_land_lies_along_its_orientation() {
+        const ALONG: f64 = LAND_LENGTH * 0.4;
+        let own = GeoPosition::new(OWN_SHIP.0, OWN_SHIP.1);
+        let mut world = EmulatorWorld::new(own);
+        world.update_cache(&own, 1.0, f64::INFINITY);
+        let echo_from_centre = |east: f64, north: f64| {
+            let (east, north) = (east - LAND_DISTANCE_WEST, north - LAND_DISTANCE_SOUTH);
+            echo_at(&world, east.atan2(north).to_degrees(), east.hypot(north))
+        };
+
+        const { assert!(ALONG > LAND_WIDTH / 2.0) };
+        assert!(echo_from_centre(ALONG, 0.0).intensity > 0);
+        assert!(echo_from_centre(-ALONG, 0.0).intensity > 0);
+        assert_eq!(echo_from_centre(0.0, ALONG), Echo::NONE);
+        assert_eq!(echo_from_centre(0.0, -ALONG), Echo::NONE);
+    }
+
     fn mark(bearing_deg: f64, distance: f64, strong: bool) -> Mark {
         let own = GeoPosition::new(OWN_SHIP.0, OWN_SHIP.1);
         Mark {

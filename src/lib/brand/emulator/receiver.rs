@@ -427,8 +427,6 @@ mod tests {
         }
     }
 
-    /// On a calm sea at the neutral gain without sea control every echo
-    /// shows as it came back.
     /// The table saves working things out for every pixel; it must not
     /// change a single one of them.
     #[test]
@@ -486,6 +484,8 @@ mod tests {
         assert!(!table.is_for(&receiver, STEP, PIXELS + 1));
     }
 
+    /// On a calm sea at the neutral gain without sea control every echo
+    /// shows as it came back.
     #[test]
     fn a_calm_neutral_receiver_passes_echoes_unchanged() {
         let calm = Receiver {
