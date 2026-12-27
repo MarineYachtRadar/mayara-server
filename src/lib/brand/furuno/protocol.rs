@@ -397,10 +397,12 @@ impl RadarModel {
         !matches!(self, RadarModel::DRS4W | RadarModel::Unknown)
     }
 
-    /// Whether this is a low-power radar (DRS4W 2.2 kW, DRS) that needs
-    /// an aggressive gamma curve for the echo palette mapping.
+    /// Whether this is the low-power DRS4W (2.2 kW), whose echoes use only
+    /// the bottom of the wire range, up to `LOW_POWER_ECHO_MAX`. Furuno's
+    /// own plotters boost this radar alone; they show a classic DRS as they
+    /// show an NXT.
     pub(crate) fn is_low_power(&self) -> bool {
-        matches!(self, RadarModel::DRS4W | RadarModel::DRS)
+        matches!(self, RadarModel::DRS4W)
     }
 
     /// Whether this model belongs to the DRS-NXT family and supports the
@@ -887,6 +889,14 @@ pub(crate) const SPOKE_ALIGNMENT_MASK: usize = !3;
 /// Minimum palette index for non-zero echo values. Skips the dimmest
 /// indices so weak returns are visually distinct from transparent black.
 pub(crate) const ECHO_FLOOR: u16 = 10;
+
+/// The strongest echo a DRS4W sends: level 27 of the 6-bit scale.
+/// Recordings never go higher, at any gain.
+pub(crate) const LOW_POWER_ECHO_MAX: u16 = 108;
+
+/// Low-power echoes are bottom-heavy: nine in ten lie in the lower half of
+/// what the radar sends. The cube root spreads them over the whole legend.
+pub(crate) const LOW_POWER_ECHO_ROOT: f64 = 3.0;
 
 // =============================================================================
 // Tile echo format (NXT only)
