@@ -1756,6 +1756,7 @@ async fn ws_signalk_delta(
     let mut broadcast_control_rx = radars.new_sk_client_subscription();
     let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<ControlValue>(ControlId::COUNT);
     let mut meta_radar_data_sent: HashSet<String> = HashSet::new();
+    let mut raised_error_alarms: HashSet<String> = HashSet::new();
 
     log::debug!(
         "Starting /signalk/v1/stream websocket subscribe={:?} send_cached_values={:?}",
@@ -1801,7 +1802,13 @@ async fn ws_signalk_delta(
     if let Some(sk_delta) = sk_delta.build() {
         send_message(socket, sk_delta).await?;
     }
-    send_standing_error_alarms(socket, &radars, &mut subscriptions).await?;
+    send_standing_error_alarms(
+        socket,
+        &radars,
+        &mut subscriptions,
+        &mut raised_error_alarms,
+    )
+    .await?;
 
     // A fresh `sleep` per iteration would be cancelled and restarted by every
     // other branch, so on a busy radar the periodic delivery would starve and
@@ -1850,11 +1857,20 @@ async fn ws_signalk_delta(
                         delta.add_meta_from_updates(&radars, &mut meta_radar_data_sent);
 
                         if let Some(sk_delta) = delta.build() {
+                            sk_delta.note_radar_error_alarms(&mut raised_error_alarms);
                             send_message(socket, sk_delta).await?;
                         }
                     },
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         log::warn!("Control channel lagged by {n} messages, resuming");
+                        // An alarm that ended among the missed messages would
+                        // otherwise stay raised at this client for good.
+                        if let Some(delta) = radars
+                            .error_alarms_after_a_gap(&mut subscriptions, &raised_error_alarms)
+                        {
+                            delta.note_radar_error_alarms(&mut raised_error_alarms);
+                            send_message(socket, delta).await?;
+                        }
                     }
                     Err(e) => {
                         log::error!("Error on Control channel: {e}");
@@ -1869,7 +1885,7 @@ async fn ws_signalk_delta(
                     Some(Ok(message)) => {
                         match message {
                             Message::Text(message) => {
-                                handle_client_request(socket, message.as_str(), &mut subscriptions, &radars, reply_tx.clone(), &mut meta_radar_data_sent).await;
+                                handle_client_request(socket, message.as_str(), &mut subscriptions, &radars, reply_tx.clone(), &mut meta_radar_data_sent, &mut raised_error_alarms).await;
                             },
                             _ => {
                                 log::debug!("Dropping unexpected message {:?}", message);
@@ -2049,6 +2065,7 @@ async fn handle_client_request(
     radars: &SharedRadars,
     reply_tx: mpsc::Sender<ControlValue>,
     meta_sent: &mut HashSet<String>,
+    raised_error_alarms: &mut HashSet<String>,
 ) {
     log::info!("Stream request: {}", message);
 
@@ -2077,7 +2094,15 @@ async fn handle_client_request(
     {
         let r = match stream_request {
             StreamRequest::Subscription(subscription) => {
-                handle_subscription(socket, radars, subscriptions, subscription, meta_sent).await
+                handle_subscription(
+                    socket,
+                    radars,
+                    subscriptions,
+                    subscription,
+                    meta_sent,
+                    raised_error_alarms,
+                )
+                .await
             }
             StreamRequest::Desubscription(desubscription) => {
                 subscriptions.desubscribe(desubscription)
@@ -2202,10 +2227,11 @@ async fn handle_subscription(
     subscriptions: &mut ActiveSubscriptions,
     subscription: Subscription,
     meta_sent: &mut HashSet<String>,
+    raised_error_alarms: &mut HashSet<String>,
 ) -> Result<(), RadarError> {
     let ais_subscribed = subscriptions.subscribe(subscription)?;
     send_all_subscribed(socket, radars, subscriptions, meta_sent).await?;
-    send_standing_error_alarms(socket, radars, subscriptions).await?;
+    send_standing_error_alarms(socket, radars, subscriptions, raised_error_alarms).await?;
 
     // If AIS was just subscribed, send all known AIS vessels
     if ais_subscribed {
@@ -2302,8 +2328,10 @@ async fn send_standing_error_alarms(
     socket: &mut WebSocket,
     radars: &SharedRadars,
     subscriptions: &mut ActiveSubscriptions,
+    raised: &mut HashSet<String>,
 ) -> Result<(), RadarError> {
     if let Some(delta) = radars.standing_error_alarms(subscriptions) {
+        delta.note_radar_error_alarms(raised);
         send_message(socket, delta).await?;
     }
     Ok(())

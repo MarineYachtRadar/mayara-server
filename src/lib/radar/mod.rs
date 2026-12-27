@@ -1532,6 +1532,28 @@ impl SharedRadars {
         delta.build()
     }
 
+    /// What puts the error alarms of a client right after it missed updates:
+    /// the alarms that stand, as [`Self::standing_error_alarms`] gives them,
+    /// and the end of every alarm in `raised`, the ones it was told of, that
+    /// stands no more. Its radar may have been forgotten since.
+    pub fn error_alarms_after_a_gap(
+        &self,
+        subscriptions: &mut ActiveSubscriptions,
+        raised: &HashSet<String>,
+    ) -> Option<SignalKDelta> {
+        let mut delta = SignalKDelta::new();
+        for radar in self.get_discovered() {
+            radar.controls.add_active_error_notifications(&mut delta);
+        }
+        let mut standing = HashSet::new();
+        delta.note_radar_error_alarms(&mut standing);
+        delta.apply_subscriptions(subscriptions);
+        for path in raised.difference(&standing) {
+            delta.add_notification_update(path, settings::radar_error_cleared(path), "mayara");
+        }
+        delta.build()
+    }
+
     /// The brands whose beacons the locator listens for.
     ///
     /// While it keeps looking that is every brand. After that it is only the
@@ -3749,6 +3771,87 @@ mod tests {
         ] {
             assert!(radars.standing_error_alarms(&mut subscriptions).is_none());
         }
+    }
+
+    /// The alarms a client knows to stand once it was sent those of
+    /// `radars`.
+    fn told_of_the_standing_alarms(
+        radars: &SharedRadars,
+        subscriptions: &mut ActiveSubscriptions,
+    ) -> HashSet<String> {
+        let mut raised = HashSet::new();
+        radars
+            .standing_error_alarms(subscriptions)
+            .unwrap()
+            .note_radar_error_alarms(&mut raised);
+        raised
+    }
+
+    /// A client that fell behind on the stream may have missed the end of an
+    /// alarm, and nothing would ever lower it again.
+    #[test]
+    fn a_client_that_missed_the_end_of_an_alarm_is_told_it() {
+        let radars = radars_with_a_standing_error();
+        let mut subscriptions = subscribed_to(Subscribe::SelfOnly, &[]);
+        let mut raised = told_of_the_standing_alarms(&radars, &mut subscriptions);
+        radars.get_discovered()[0]
+            .controls
+            .send_radar_error_notification(0x12, None, false);
+
+        let delta = radars
+            .error_alarms_after_a_gap(&mut subscriptions, &raised)
+            .unwrap();
+
+        let text = serde_json::to_string(&delta).unwrap();
+        assert!(text.contains(".error.0x12"), "{text}");
+        assert!(text.contains(r#""state":"normal""#), "{text}");
+        delta.note_radar_error_alarms(&mut raised);
+        assert!(raised.is_empty());
+    }
+
+    #[test]
+    fn a_client_that_missed_a_radar_being_forgotten_is_told_its_alarms_ended() {
+        let radars = radars_with_a_standing_error();
+        let mut subscriptions = subscribed_to(Subscribe::SelfOnly, &[]);
+        let raised = told_of_the_standing_alarms(&radars, &mut subscriptions);
+        radars.remove(&radars.get_discovered()[0].key());
+
+        let delta = radars
+            .error_alarms_after_a_gap(&mut subscriptions, &raised)
+            .unwrap();
+
+        let text = serde_json::to_string(&delta).unwrap();
+        assert!(text.contains(".error.0x12"), "{text}");
+        assert!(text.contains(r#""state":"normal""#), "{text}");
+    }
+
+    #[test]
+    fn a_client_that_missed_an_alarm_being_raised_is_told_it() {
+        let radars = radars_with_a_standing_error();
+        let mut subscriptions = subscribed_to(Subscribe::SelfOnly, &[]);
+
+        let delta = radars
+            .error_alarms_after_a_gap(&mut subscriptions, &HashSet::new())
+            .unwrap();
+
+        let text = serde_json::to_string(&delta).unwrap();
+        assert!(text.contains(r#""state":"alarm""#), "{text}");
+        assert!(!text.contains(r#""state":"normal""#), "{text}");
+    }
+
+    /// An alarm that still stands is not ended, whatever the client missed.
+    #[test]
+    fn an_alarm_that_stands_is_not_ended_after_a_gap() {
+        let radars = radars_with_a_standing_error();
+        let mut subscriptions = subscribed_to(Subscribe::SelfOnly, &[]);
+        let raised = told_of_the_standing_alarms(&radars, &mut subscriptions);
+
+        let delta = radars
+            .error_alarms_after_a_gap(&mut subscriptions, &raised)
+            .unwrap();
+
+        let text = serde_json::to_string(&delta).unwrap();
+        assert!(!text.contains(r#""state":"normal""#), "{text}");
     }
 
     /// A radar forgotten while it reports an error leaves no receiver to

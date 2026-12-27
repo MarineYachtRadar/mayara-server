@@ -15,7 +15,10 @@ use crate::{
     PACKAGE,
     config::SettingsStorage,
     navdata::get_own_ship_context,
-    radar::settings::{BareControlValue, Control, ControlDefinition, ControlId, RadarControlValue},
+    radar::settings::{
+        BareControlValue, Control, ControlDefinition, ControlId, RadarControlValue,
+        is_radar_error_path,
+    },
     radar::target::ArpaTargetApi,
     radar::{RadarError, SharedRadars},
 };
@@ -370,6 +373,24 @@ impl SignalKDelta {
             update
                 .values
                 .retain(|dv| subscriptions.is_subscribed_path(dv.path(), false));
+        }
+    }
+
+    /// Keep `raised` in step with this delta: the radar error alarms a client
+    /// that receives it now knows to stand. A client that then misses updates
+    /// can be told the end of the ones it missed; see
+    /// [`SharedRadars::error_alarms_after_a_gap`].
+    pub fn note_radar_error_alarms(&self, raised: &mut HashSet<String>) {
+        for value in self.updates.iter().flat_map(|update| &update.values) {
+            if let DeltaValue::Notification { path, value } = value
+                && is_radar_error_path(path)
+            {
+                if value.state == NotificationState::Normal {
+                    raised.remove(path);
+                } else {
+                    raised.insert(path.clone());
+                }
+            }
         }
     }
 
