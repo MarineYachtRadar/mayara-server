@@ -210,8 +210,16 @@ impl Parser {
         if count == 1 {
             return ais_message(payload, fill, own_vessel);
         }
-        // Only the last part may end in bits that fill up its last character.
+        let key = AisPartsKey {
+            own_vessel,
+            sequence: field(fields, SEQUENCE).to_string(),
+            channel: field(fields, CHANNEL).to_string(),
+        };
+        // Only the last part may end in bits that fill up its last
+        // character. A damaged part still marks a next message under its
+        // key, so what waited there must not be completed by its parts.
         if number < count && fill != 0 {
+            self.ais_parts.retain(|message| message.key != key);
             return Err(Error::Invalid(format!(
                 "AIS part {number} of {count} ends in {fill} fill bits"
             )));
@@ -219,11 +227,6 @@ impl Parser {
         self.ais_parts
             .retain(|message| now.duration_since(message.started) < AIS_PARTS_LIFETIME);
 
-        let key = AisPartsKey {
-            own_vessel,
-            sequence: field(fields, SEQUENCE).to_string(),
-            channel: field(fields, CHANNEL).to_string(),
-        };
         let place = usize::from(number - 1);
         // The parts of a message may come in any order. A part that does
         // not fit what waits under its key, or that is already there,
@@ -1017,6 +1020,23 @@ mod tests {
             parser.parse_at(STATIC_DATA_PARTS[1], start + AIS_PARTS_LIFETIME),
             Ok(Sentence::Ais(_))
         ));
+    }
+
+    #[test]
+    fn a_damaged_part_ends_the_message_that_waited_under_its_key() {
+        let damaged_first_part = STATIC_DATA_PARTS[0]
+            .split('*')
+            .next()
+            .unwrap()
+            .replace(",0", ",2");
+        let mut parser = Parser::new();
+
+        assert_eq!(parser.parse(STATIC_DATA_PARTS[0]), Ok(Sentence::AisPart));
+        assert!(matches!(
+            parser.parse(&damaged_first_part),
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(parser.parse(STATIC_DATA_PARTS[1]), Ok(Sentence::AisPart));
     }
 
     /// Messages on the two AIS channels come interleaved.
