@@ -180,10 +180,11 @@ impl AisVessel {
                                 }
                             }
                             "navigation.speedOverGround" => {
-                                if let Some(sog) = value.as_f64()
-                                    && self.sog != Some(sog)
-                                {
-                                    self.sog = Some(sog);
+                                // A null says the speed is not known any
+                                // more, which lengthens the vessel's timeout.
+                                let sog = value.as_f64();
+                                if (sog.is_some() || value.is_null()) && self.sog != sog {
+                                    self.sog = sog;
                                     changed = true;
                                 }
                             }
@@ -850,6 +851,21 @@ mod tests {
         );
         assert_eq!(silent_for(AIS_TIMEOUT_SLOW - TIMEOUT_MARGIN).len(), 2);
         assert!(silent_for(AIS_TIMEOUT_SLOW + TIMEOUT_MARGIN).is_empty());
+    }
+
+    /// A vessel that reported a speed and then says it has none is of
+    /// unknown speed again, and kept as long as one.
+    #[test]
+    fn a_speed_that_is_no_longer_known_is_forgotten() {
+        let mut vessel = AisVessel::new("123456789".to_string());
+        let speed = |value: Value| json!([{ "values": [{ "path": "navigation.speedOverGround", "value": value }] }]);
+        vessel.update_from_signalk(&speed(json!(5.0)));
+        assert_eq!(vessel.timeout(), AIS_TIMEOUT_UNDER_WAY);
+
+        assert!(vessel.update_from_signalk(&speed(Value::Null)));
+
+        assert_eq!(vessel.sog, None);
+        assert_eq!(vessel.timeout(), AIS_TIMEOUT_SLOW);
     }
 
     /// A vessel that stops reporting is dropped silently. Signal K has no
