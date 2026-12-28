@@ -99,7 +99,8 @@ const MIN_DOPPLER_SHARE_TO_GO_ON: f64 = 0.5;
 ///
 /// A target is confirmed on its sixth echo at the earliest, a quarter of a
 /// minute on a radar that turns in 2.5 s, and until then a vessel entering
-/// a guard zone showed nothing at all. From its third echo it is shown as
+/// a guard zone showed nothing at all. With the control "Show acquiring
+/// targets" on, it is shown from its third echo as
 /// acquiring: without course, speed or CPA, and raising no alarm. Earlier
 /// is too many: every echo in a guard zone starts a target, most of those
 /// get no second echo, and on waves many get a second and no third.
@@ -421,6 +422,9 @@ pub struct ActiveTarget {
     pub status: TargetStatus,
     /// Whether target was manually or automatically acquired
     pub is_manual: bool,
+    /// Whether clients are told of this target while it is still being
+    /// acquired; the tracker keeps it to its own setting
+    shown_acquiring: bool,
     /// Guard zone (1 or 2) this target occupies: the zone that acquired it,
     /// or the last zone a tracked target was announced entering
     pub source_zone: Option<u8>,
@@ -490,6 +494,7 @@ impl ActiveTarget {
             doppler_updates: u32::from(candidate.has_doppler),
             status: TargetStatus::Acquiring,
             is_manual,
+            shown_acquiring: false,
             source_zone,
             clicked_in_zones: [false; GUARD_ZONE_COUNT as usize],
             click_radar: is_manual.then(|| candidate.radar_key.clone()),
@@ -723,8 +728,8 @@ impl ActiveTarget {
     }
 
     /// Whether clients are told about this target: one the user acquired,
-    /// one that has been confirmed, or one still being acquired that a
-    /// second echo followed; see [`MIN_UPDATES_TO_SHOW`].
+    /// one that has been confirmed, or, where acquiring targets are shown,
+    /// one with enough echoes; see [`MIN_UPDATES_TO_SHOW`].
     ///
     /// A target that loses its echo while still being acquired is shown no
     /// longer: "lost" is for a target that was tracked.
@@ -739,7 +744,7 @@ impl ActiveTarget {
     }
 
     fn is_past_its_first_echo(&self) -> bool {
-        self.update_count >= MIN_UPDATES_TO_SHOW
+        self.shown_acquiring && self.update_count >= MIN_UPDATES_TO_SHOW
     }
 
     /// Whether this target may raise an alarm, and has a course, speed and
@@ -904,6 +909,9 @@ pub struct TargetTracker {
     revolution_count: u64,
     /// Statistics for current revolution
     stats: TrackerStats,
+    /// Whether clients are told of targets still being acquired; the
+    /// control "Show acquiring targets"
+    show_acquiring: bool,
 }
 
 impl TargetTracker {
@@ -916,6 +924,7 @@ impl TargetTracker {
             max_id_offset: RADAR_ID_MULTIPLIER - 1,
             revolution_count: 0,
             stats: TrackerStats::default(),
+            show_acquiring: false,
         }
     }
 
@@ -928,7 +937,28 @@ impl TargetTracker {
             max_id_offset: RADAR_ID_MULTIPLIER - 1,
             revolution_count: 0,
             stats: TrackerStats::default(),
+            show_acquiring: false,
         }
+    }
+
+    /// Whether clients are told of targets still being acquired.
+    pub fn shows_acquiring(&self) -> bool {
+        self.show_acquiring
+    }
+
+    /// Start or stop telling clients of targets still being acquired.
+    /// Returns the targets clients had been told of and are now to forget,
+    /// each with the radar that last saw it.
+    pub fn set_show_acquiring(&mut self, show: bool) -> Vec<(u64, String)> {
+        self.show_acquiring = show;
+        let mut withdrawn = Vec::new();
+        for target in self.active_targets.values_mut() {
+            if !show && target.was_shown_acquiring() && target.status != TargetStatus::Lost {
+                withdrawn.push((target.id, target.last_radar_key.clone()));
+            }
+            target.shown_acquiring = show;
+        }
+        withdrawn
     }
 
     /// Generate next target ID
@@ -1346,6 +1376,7 @@ impl TargetTracker {
         let id = self.next_target_id();
         let mut target = ActiveTarget::new(id, candidate);
         target.set_last_update_revolution(self.revolution_count);
+        target.shown_acquiring = self.show_acquiring;
 
         log::info!(
             "Created acquiring target {} at ({:.6}, {:.6}), size={:.1}m",
@@ -1594,6 +1625,7 @@ mod tests {
     #[test]
     fn a_target_is_shown_from_its_third_echo_and_may_alarm_once_confirmed() {
         let mut tracker = TargetTracker::new_merged();
+        tracker.set_show_acquiring(true);
         let north = |sweep: u64| (sweep as f64 * 25.0, 0.0);
         let shown_and_alarming = |tracker: &TargetTracker| {
             let target = tracker.get_target(1).unwrap();
@@ -1620,9 +1652,36 @@ mod tests {
         assert_eq!(shown_and_alarming(&tracker), (true, true), "confirmed");
     }
 
+    /// Unless asked to show acquiring targets, a tracker tells clients of
+    /// a target only once it is confirmed; and when it is asked to stop,
+    /// it names the acquiring targets clients are to forget.
+    #[test]
+    fn acquiring_targets_are_shown_only_when_asked() {
+        let mut tracker = TargetTracker::new_merged();
+        let north = |sweep: u64| (sweep as f64 * 25.0, 0.0);
+        let shown = |tracker: &TargetTracker| tracker.get_target(1).unwrap().is_shown();
+
+        feed_sweeps(&mut tracker, 0, &[north(0), north(1), north(2)]);
+        assert!(!shown(&tracker), "not asked");
+
+        assert!(tracker.set_show_acquiring(true).is_empty());
+        assert!(shown(&tracker), "asked");
+
+        let withdrawn = tracker.set_show_acquiring(false);
+        assert_eq!(withdrawn.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [1]);
+        assert!(!shown(&tracker), "asked to stop");
+
+        let rest: Vec<(f64, f64)> = (3..u64::from(MIN_UPDATES_FOR_TRACKING))
+            .map(north)
+            .collect();
+        feed_sweeps(&mut tracker, 3, &rest);
+        assert!(shown(&tracker), "confirmed");
+    }
+
     #[test]
     fn a_shown_target_that_is_given_up_is_reported_gone() {
         let mut tracker = TargetTracker::new_merged();
+        tracker.set_show_acquiring(true);
         let mut gone = Vec::new();
         for i in 0..u64::from(UPDATES_TO_JUDGE_DOPPLER) {
             assert!(gone.is_empty(), "given up too soon, after {i} echoes");

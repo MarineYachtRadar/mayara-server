@@ -31,6 +31,11 @@
       "description": "Maximum target speed: Normal (25kn), Medium (40kn), Fast (50kn)"
     },
     {
+      "id": "arpaShowAcquiring",
+      "name": "Show acquiring targets",
+      "description": "Show a target from its third echo, before it is confirmed and has a course"
+    },
+    {
       "id": "autoStandby",
       "name": "Auto standby",
       "description": "Let the radar stand down when nobody has watched it for this long"
@@ -464,6 +469,13 @@
         "Fast",
         "Medium",
         "Normal"
+      ]
+    },
+    {
+      "control": "arpaShowAcquiring",
+      "labels": [
+        "Off",
+        "On"
       ]
     },
     {

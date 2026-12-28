@@ -2582,7 +2582,9 @@ impl CommonRadar {
                         }
                         return Ok(CommandOutcome::Done);
                     }
-                    ControlId::ArpaDetectMaxSpeed | ControlId::DopplerAutoTrack => {
+                    ControlId::ArpaDetectMaxSpeed
+                    | ControlId::ArpaShowAcquiring
+                    | ControlId::DopplerAutoTrack => {
                         let value = cv.as_value()?;
                         let result = self
                             .info
@@ -2966,6 +2968,7 @@ impl CommonRadar {
                             angle: spoke.angle as u16,
                             max_target_speed_ms,
                             doppler_auto_track: self.info.controls.doppler_auto_track(),
+                            show_acquiring: self.info.controls.arpa_show_acquiring(),
                             stationary: self.info.stationary,
                         };
                         let msg = BlobMessage {

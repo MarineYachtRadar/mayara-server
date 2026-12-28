@@ -95,6 +95,11 @@ pub(crate) async fn run(configure: fn(&RadarInfo), baseline: &'static str) {
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 };
+                rig::set(
+                    &radar,
+                    mayara::radar::settings::ControlId::ArpaShowAcquiring,
+                    serde_json::json!({ "value": 1 }),
+                );
                 configure(&radar);
 
                 let end = tokio::time::Instant::now() + LENGTH;

@@ -66,6 +66,9 @@ pub struct SpokeContext {
     /// Whether DopplerAutoTrack is enabled (track approaching and receding
     /// Doppler targets everywhere)
     pub doppler_auto_track: bool,
+    /// Whether clients are told of targets still being acquired (the
+    /// control "Show acquiring targets")
+    pub show_acquiring: bool,
     /// Whether the radar is shore-based, with no own ship around it
     pub stationary: bool,
 }
@@ -180,6 +183,8 @@ pub struct TrackerManager {
     guard_zone_alarm: HashMap<String, [bool; GUARD_ZONE_COUNT as usize]>,
     /// What each radar's last revolution lacked for tracking.
     missing_inputs: HashMap<String, MissingInputs>,
+    /// What each radar's "Show acquiring targets" control last said
+    show_acquiring: HashMap<String, bool>,
 }
 
 impl TrackerManager {
@@ -205,6 +210,7 @@ impl TrackerManager {
             merged_clock: None,
             guard_zone_alarm: HashMap::new(),
             missing_inputs: HashMap::new(),
+            show_acquiring: HashMap::new(),
         };
 
         (manager, command_tx)
@@ -426,8 +432,32 @@ impl TrackerManager {
         }
     }
 
+    /// Follow a radar's "Show acquiring targets" control. Radars that share
+    /// a tracker show acquiring targets when any of them asks for it. When
+    /// it is turned off, clients are told to forget the acquiring targets
+    /// they had been shown.
+    fn follow_show_acquiring(&mut self, radar_key: &str, show: bool) {
+        if self.show_acquiring.get(radar_key) == Some(&show) {
+            return;
+        }
+        self.show_acquiring.insert(radar_key.to_string(), show);
+        let show = if self.merge_mode {
+            self.show_acquiring.values().any(|show| *show)
+        } else {
+            show
+        };
+        let tracker = self.get_or_create_tracker(radar_key);
+        if tracker.shows_acquiring() == show {
+            return;
+        }
+        for (target_id, last_radar_key) in tracker.set_show_acquiring(show) {
+            self.broadcast_deletion(target_id, &last_radar_key);
+        }
+    }
+
     /// Process a blob message
     pub fn process_blob(&mut self, msg: BlobMessage) {
+        self.follow_show_acquiring(&msg.radar_key, msg.context.show_acquiring);
         let ctx = &msg.context;
 
         // Convert blob to geo position
@@ -1219,6 +1249,7 @@ mod tests {
             angle: bearing,
             max_target_speed_ms: SpokeContext::max_speed_from_mode(0), // Normal mode
             doppler_auto_track: false,
+            show_acquiring: false,
             stationary: false,
         }
     }
@@ -1642,6 +1673,7 @@ mod tests {
     fn a_target_still_being_acquired_is_told_without_motion_or_cpa() {
         let radar_pos = GeoPosition::new(52.0, 4.0);
         let mut tracker = super::super::tracker::TargetTracker::new_merged();
+        tracker.set_show_acquiring(true);
         let mut echo = |i: u64| {
             tracker.process_candidate(super::super::tracker::TargetCandidate {
                 time: 1000 + i * 3000,
@@ -1787,6 +1819,45 @@ mod tests {
                 "alert".to_string()
             )]
         );
+    }
+
+    /// A radar's "Show acquiring targets" control decides whether clients
+    /// hear of a target before it is confirmed, and turning it off takes
+    /// the acquiring targets they were shown away again.
+    #[test]
+    fn acquiring_targets_follow_the_radars_control() {
+        let (mut manager, rx) = make_test_manager_with_rx();
+        let position = GeoPosition::new(52.0, 4.0);
+        let hit = |manager: &mut TrackerManager, i: u64, show_acquiring: bool| {
+            let mut blob = make_blob(0, 256 - 2 * i as usize, 30.0);
+            blob.in_guard_zones = vec![1];
+            manager.process_blob(BlobMessage {
+                radar_key: "nav1".to_string(),
+                blob,
+                context: SpokeContext {
+                    show_acquiring,
+                    ..make_context(1000 + i * 3000, 0)
+                },
+            });
+            manager
+                .get_targets_api(Some("nav1"), Some(position))
+                .iter()
+                .map(|target| target.status.clone())
+                .collect::<Vec<_>>()
+        };
+
+        assert!(hit(&mut manager, 0, false).is_empty());
+        assert!(hit(&mut manager, 1, false).is_empty());
+        assert!(hit(&mut manager, 2, false).is_empty(), "control off");
+        assert_eq!(hit(&mut manager, 3, true), ["acquiring"], "control on");
+        assert!(hit(&mut manager, 4, false).is_empty(), "control off again");
+
+        let withdrawn = drain_sk_deltas(rx)
+            .iter()
+            .map(|delta| serde_json::to_string(delta).unwrap())
+            .filter(|delta| delta.contains(".targets.") && delta.contains("null"))
+            .count();
+        assert_eq!(withdrawn, 1);
     }
 
     #[test]

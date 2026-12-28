@@ -109,6 +109,8 @@ pub(crate) struct Radar {
     pub arpa_max_speed: i32, // 0 = Normal (25kn), 1 = Medium (40kn), 2 = Fast (50kn)
     #[serde(default)]
     pub doppler_auto_track: bool,
+    #[serde(default)]
+    pub arpa_show_acquiring: bool,
 }
 
 /// Where the answer to the telemetry question lives, so the user is asked
@@ -638,6 +640,12 @@ impl Persistence {
             modified = true;
         }
 
+        let arpa_show_acquiring = radar_info.controls.arpa_show_acquiring();
+        if radar.arpa_show_acquiring != arpa_show_acquiring {
+            radar.arpa_show_acquiring = arpa_show_acquiring;
+            modified = true;
+        }
+
         // Until the model is known there is no Doppler Auto Track control,
         // and its absence must not overwrite the saved choice.
         if radar_info
@@ -759,6 +767,7 @@ impl Persistence {
                     .set_exclusion_rect(&ControlId::ExclusionRect4, rect);
             }
             info.controls.set_arpa_max_speed(p.arpa_max_speed);
+            info.controls.set_arpa_show_acquiring(p.arpa_show_acquiring);
         }
     }
 }
