@@ -67,6 +67,8 @@ pub struct AisVessel {
     pub cog: Option<f64>,
     pub sog: Option<f64>,
     last_update: Instant,
+    /// A position report came in that clients have not been told of.
+    position_to_tell: bool,
 }
 
 /// Serializable view of AisVessel (only includes dimensions when known).
@@ -122,6 +124,7 @@ impl AisVessel {
             cog: None,
             sog: None,
             last_update: Instant::now(),
+            position_to_tell: false,
         }
     }
 
@@ -132,6 +135,18 @@ impl AisVessel {
             Some(sog) if sog >= UNDER_WAY_SPEED => AIS_TIMEOUT_UNDER_WAY,
             _ => AIS_TIMEOUT_SLOW,
         }
+    }
+
+    /// What to tell clients of this vessel now. The position is in it only
+    /// when a report of it came in since they were last told: to a client a
+    /// position that arrives is a fresh fix, and a new name does not make
+    /// an old position one.
+    fn news(&mut self) -> AisVesselApi {
+        let mut api = AisVesselApi::from(&*self);
+        if !std::mem::take(&mut self.position_to_tell) {
+            api.position = None;
+        }
+        api
     }
 
     /// Update vessel fields from Signal K update values
@@ -244,6 +259,7 @@ impl AisVessel {
         if placed || self.position.is_none() {
             self.last_update = Instant::now();
         }
+        self.position_to_tell |= placed;
 
         changed
     }
@@ -378,13 +394,14 @@ impl AisVesselStore {
         }
 
         // Broadcast vessels
-        let vessels = match self.vessels.read() {
+        let mut vessels = match self.vessels.write() {
             Ok(v) => v,
             Err(_) => return 0,
         };
         for mmsi in &to_broadcast {
-            if let Some(vessel) = vessels.get(mmsi) {
-                self.broadcast_vessel(vessel);
+            if let Some(vessel) = vessels.get_mut(mmsi) {
+                let delta = SignalKDelta::for_ais_vessel(&vessel.news());
+                let _ = self.broadcast_tx.send(delta);
             }
         }
 
@@ -431,14 +448,6 @@ impl AisVesselStore {
             now.saturating_duration_since(vessel.last_update) <= vessel.timeout()
         });
         before - vessels.len()
-    }
-
-    /// Broadcast a vessel update to all connected clients
-    fn broadcast_vessel(&self, vessel: &AisVessel) {
-        let api = AisVesselApi::from(vessel);
-        let delta = SignalKDelta::for_ais_vessel(&api);
-
-        let _ = self.broadcast_tx.send(delta);
     }
 }
 
@@ -901,6 +910,23 @@ mod tests {
 
         vessel.update_from_signalk(&position_report());
         assert!(vessel.last_update > placed_at);
+    }
+
+    /// To a client a position that arrives is a fresh fix, so a new name
+    /// must not come with the position of an earlier report.
+    #[test]
+    fn a_position_is_told_once_for_each_report_of_it() {
+        let mut vessel = AisVessel::new("123456789".to_string());
+        vessel.update_from_signalk(&position_report());
+        assert!(vessel.news().position.is_some());
+
+        vessel.update_from_signalk(&name_report());
+        let news = vessel.news();
+        assert_eq!(news.name.as_deref(), Some("TEST"));
+        assert_eq!(news.position, None);
+
+        vessel.update_from_signalk(&position_report());
+        assert!(vessel.news().position.is_some());
     }
 
     /// A vessel that has not said where it is has no position to go stale.
