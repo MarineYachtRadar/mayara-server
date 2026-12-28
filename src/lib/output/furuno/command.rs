@@ -387,7 +387,7 @@ impl Connection {
         match self
             .shared
             .controls
-            .process_client_request(control, reply_tx)
+            .process_plotter_request(control, reply_tx)
         {
             // The range is reported as wanted until the radar acts on it,
             // see `PendingRange`.
