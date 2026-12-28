@@ -106,6 +106,8 @@ pub enum TrackerInput {
         /// Whether a guard zone or Doppler auto-track asks this radar for
         /// targets.
         tracking_requested: bool,
+        /// The radar's "Show acquiring targets" control.
+        show_acquiring: bool,
     },
     /// What a radar that is not sweeping lacks for tracking, rechecked while
     /// no revolution does it. Unlike `Revolution` it leaves the revolution
@@ -114,6 +116,9 @@ pub enum TrackerInput {
         radar_key: String,
         missing: MissingInputs,
         tracking_requested: bool,
+        /// The radar's "Show acquiring targets" control. A radar in
+        /// standby sends no echoes to carry it.
+        show_acquiring: bool,
     },
 }
 
@@ -320,7 +325,9 @@ impl TrackerManager {
                 radar_position,
                 missing,
                 tracking_requested,
+                show_acquiring,
             } => {
+                self.follow_show_acquiring(&radar_key, show_acquiring);
                 self.report_inputs(&radar_key, missing, tracking_requested);
                 self.process_revolution(&radar_key, radar_position);
             }
@@ -328,7 +335,11 @@ impl TrackerManager {
                 radar_key,
                 missing,
                 tracking_requested,
-            } => self.report_inputs(&radar_key, missing, tracking_requested),
+                show_acquiring,
+            } => {
+                self.follow_show_acquiring(&radar_key, show_acquiring);
+                self.report_inputs(&radar_key, missing, tracking_requested);
+            }
         }
     }
 
@@ -1847,17 +1858,27 @@ mod tests {
         };
 
         assert!(hit(&mut manager, 0, false).is_empty());
-        assert!(hit(&mut manager, 1, false).is_empty());
-        assert!(hit(&mut manager, 2, false).is_empty(), "control off");
-        assert_eq!(hit(&mut manager, 3, true), ["acquiring"], "control on");
-        assert!(hit(&mut manager, 4, false).is_empty(), "control off again");
+        assert!(hit(&mut manager, 1, false).is_empty(), "control off");
+        assert_eq!(hit(&mut manager, 2, true), ["acquiring"], "control on");
+        assert!(hit(&mut manager, 3, false).is_empty(), "control off again");
+
+        // A radar in standby sends no echoes, only what it lacks
+        assert_eq!(hit(&mut manager, 4, true), ["acquiring"]);
+        manager.handle_input(TrackerInput::Inputs {
+            radar_key: "nav1".to_string(),
+            missing: MissingInputs::default(),
+            tracking_requested: true,
+            show_acquiring: false,
+        });
+        let listed = manager.get_targets_api(Some("nav1"), Some(position));
+        assert!(listed.is_empty(), "control off in standby");
 
         let withdrawn = drain_sk_deltas(rx)
             .iter()
             .map(|delta| serde_json::to_string(delta).unwrap())
             .filter(|delta| delta.contains(".targets.") && delta.contains("null"))
             .count();
-        assert_eq!(withdrawn, 1);
+        assert_eq!(withdrawn, 2);
     }
 
     #[test]
@@ -2730,11 +2751,13 @@ mod tests {
             radar_position: None,
             missing: without_heading(),
             tracking_requested: true,
+            show_acquiring: false,
         });
         manager.handle_input(TrackerInput::Inputs {
             radar_key: "nav1".to_string(),
             missing: MissingInputs::default(),
             tracking_requested: true,
+            show_acquiring: false,
         });
         assert_eq!(
             notifications(&drain_sk_deltas(rx)),

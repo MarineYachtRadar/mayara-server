@@ -1472,6 +1472,7 @@ impl SharedRadars {
                 radar_key: info.key.clone(),
                 missing,
                 tracking_requested: info.tracking_requested(),
+                show_acquiring: info.controls.arpa_show_acquiring(),
             };
             if arpa_tx.try_send(inputs).is_err() {
                 log::debug!("{}: tracker busy, inputs not reported", info.key);
@@ -2879,6 +2880,7 @@ impl CommonRadar {
                     radar_position,
                     missing,
                     tracking_requested: self.info.tracking_requested(),
+                    show_acquiring: self.info.controls.arpa_show_acquiring(),
                 };
                 // A dropped blob costs one echo; a dropped tick slows the
                 // clock itself, so say so rather than losing it silently.

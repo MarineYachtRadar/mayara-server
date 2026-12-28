@@ -188,7 +188,8 @@ Turning the control off withdraws (`null`) the acquiring targets that had been
 reported.
 
 A target acquired by hand (`acquisition: "manual"`) is reported from the
-click, and is `acquiring` for its first six echoes.
+click whatever the control says. It also starts as `acquiring`, until enough
+echoes have followed the click, but it can raise an alarm from the start.
 
 **Subscribable path prefixes:**
 
