@@ -7,6 +7,7 @@
 //! possible. A sentence mayara has no use for is [`Error::Unsupported`].
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 /// One sentence, read.
 #[derive(Debug, Clone, PartialEq)]
@@ -121,8 +122,12 @@ pub(crate) struct Parser {
 #[derive(Debug)]
 struct AisParts {
     key: AisPartsKey,
-    /// The payload and fill bits of each part, by its place in the message.
-    parts: Vec<Option<(String, usize)>>,
+    /// When the first of these parts came in.
+    started: Instant,
+    /// The payload of each part, by its place in the message.
+    parts: Vec<Option<String>>,
+    /// The fill bits of the last part.
+    fill: usize,
 }
 
 /// What tells the multi-sentence messages of one device apart.
@@ -140,6 +145,10 @@ const MAX_AIS_MESSAGES_IN_PARTS: usize = 8;
 /// The most sentences one AIS message is sent in; the sentence format has
 /// one digit for it.
 const MAX_AIS_PARTS: u8 = 9;
+/// How long the parts of an AIS message wait for the rest. A receiver sends
+/// them straight after each other; parts further apart belong to different
+/// messages that happen to share a sequence number.
+const AIS_PARTS_LIFETIME: Duration = Duration::from_secs(5);
 
 impl Parser {
     pub(crate) fn new() -> Self {
@@ -149,6 +158,10 @@ impl Parser {
     /// Read one sentence. Anything before its `$` or `!` is skipped, which
     /// lets a tag block come first. A checksum is checked when present.
     pub(crate) fn parse(&mut self, line: &str) -> Result<Sentence, Error> {
+        self.parse_at(line, Instant::now())
+    }
+
+    fn parse_at(&mut self, line: &str, now: Instant) -> Result<Sentence, Error> {
         let start = line
             .find(['$', '!'])
             .ok_or_else(|| Error::Invalid("no sentence found".to_string()))?;
@@ -171,13 +184,13 @@ impl Parser {
             // A proprietary sentence has no talker to vouch for it, so it is
             // only believed with a checksum.
             (false, ATTITUDE_REPORT) if checksummed => pashr(&fields).map(Sentence::Hdt),
-            (true, "VDM") => self.ais(&fields, false),
-            (true, "VDO") => self.ais(&fields, true),
+            (true, "VDM") => self.ais(&fields, false, now),
+            (true, "VDO") => self.ais(&fields, true, now),
             _ => Err(Error::Unsupported),
         }
     }
 
-    fn ais(&mut self, fields: &[&str], own_vessel: bool) -> Result<Sentence, Error> {
+    fn ais(&mut self, fields: &[&str], own_vessel: bool, now: Instant) -> Result<Sentence, Error> {
         const COUNT: usize = 1;
         const NUMBER: usize = 2;
         const SEQUENCE: usize = 3;
@@ -197,6 +210,14 @@ impl Parser {
         if count == 1 {
             return ais_message(payload, fill, own_vessel);
         }
+        // Only the last part may end in bits that fill up its last character.
+        if number < count && fill != 0 {
+            return Err(Error::Invalid(format!(
+                "AIS part {number} of {count} ends in {fill} fill bits"
+            )));
+        }
+        self.ais_parts
+            .retain(|message| now.duration_since(message.started) < AIS_PARTS_LIFETIME);
 
         let key = AisPartsKey {
             own_vessel,
@@ -225,20 +246,23 @@ impl Parser {
             }
             self.ais_parts.push_back(AisParts {
                 key,
+                started: now,
                 parts: vec![None; usize::from(count)],
+                fill: 0,
             });
             self.ais_parts.len() - 1
         });
-        self.ais_parts[waiting].parts[place] = Some((payload.to_string(), fill));
-        if self.ais_parts[waiting].parts.iter().any(Option::is_none) {
+        let message = &mut self.ais_parts[waiting];
+        message.parts[place] = Some(payload.to_string());
+        if number == count {
+            message.fill = fill;
+        }
+        if message.parts.iter().any(Option::is_none) {
             return Ok(Sentence::AisPart);
         }
         let complete = self.ais_parts.remove(waiting).expect("found above");
-        let parts: Vec<(String, usize)> = complete.parts.into_iter().flatten().collect();
-        let payload: String = parts.iter().map(|(payload, _)| payload.as_str()).collect();
-        // Only the last part may end in bits that fill up its last character.
-        let fill = parts.last().map_or(0, |&(_, fill)| fill);
-        ais_message(&payload, fill, own_vessel)
+        let payload: String = complete.parts.into_iter().flatten().collect();
+        ais_message(&payload, complete.fill, own_vessel)
     }
 }
 
@@ -974,6 +998,27 @@ mod tests {
         assert_eq!(parser.parse(STATIC_DATA_PARTS[0]), expected);
     }
 
+    /// A part whose message lost its other part must not complete a later
+    /// message that happens to use the same sequence number.
+    #[test]
+    fn parts_far_apart_in_time_are_not_one_message() {
+        let start = Instant::now();
+        let mut parser = Parser::new();
+
+        assert_eq!(
+            parser.parse_at(STATIC_DATA_PARTS[1], start),
+            Ok(Sentence::AisPart)
+        );
+        assert_eq!(
+            parser.parse_at(STATIC_DATA_PARTS[0], start + AIS_PARTS_LIFETIME),
+            Ok(Sentence::AisPart)
+        );
+        assert!(matches!(
+            parser.parse_at(STATIC_DATA_PARTS[1], start + AIS_PARTS_LIFETIME),
+            Ok(Sentence::Ais(_))
+        ));
+    }
+
     /// Messages on the two AIS channels come interleaved.
     #[test]
     fn parts_of_messages_on_different_channels_are_kept_apart() {
@@ -1123,6 +1168,8 @@ mod tests {
             // Without the five bits that only fill up its last character,
             // too short to hold a heading.
             "!AIVDM,1,1,,B,177KQJ5000G?tO`K>RA1wUP,5",
+            // Fill bits in a part that is not the last.
+            "!AIVDM,2,1,1,A,55?MbV02;H;s<HtKR20EHE:0@T4@Dn2222222216L961O5Gf0NSQEp6ClRp8,2",
             // A character holds six bits, so six of them cannot be fill.
             "!AIVDM,1,1,,B,177KQJ5000G?tO`K>RA1wUbN0TKH,6",
             "!AIVDM,x,1,,B,177KQJ5000G?tO`K>RA1wUbN0TKH,0",
