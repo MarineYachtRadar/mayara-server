@@ -282,6 +282,32 @@ fn test_ais_delta_uses_signalk_shape() {
     );
 }
 
+/// A client keeps what it heard last, so a speed that is no longer known
+/// has to be said, not left out.
+#[test]
+fn a_vessel_without_a_speed_says_so() {
+    let mut subscriptions = ActiveSubscriptions::new(Subscribe::All);
+    let mut vessel = create_test_vessel("123456789", "TEST", 52.0, 4.0);
+    vessel.sog = None;
+    // Also one known by its speed alone, which has no position either.
+    vessel.position = None;
+    let mut delta = SignalKDelta::for_ais_vessel(&vessel);
+    delta.apply_subscriptions(&mut subscriptions);
+
+    let json = serde_json::to_value(delta.build().expect("delta")).unwrap();
+
+    // Read from the delta itself: a value that is left out must not pass
+    // for a null one.
+    let speed = json["updates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|update| update["values"].as_array().into_iter().flatten())
+        .find(|value| value["path"] == "navigation.speedOverGround")
+        .expect("the speed is in the delta");
+    assert_eq!(speed.get("value"), Some(&Value::Null));
+}
+
 #[test]
 fn test_ais_delta_passes_with_subscription() {
     let mut subscriptions = ActiveSubscriptions::new(Subscribe::None);

@@ -2358,10 +2358,10 @@ fn ais_position_updates(position: &AisPosition) -> Value {
             "value": cog.to_radians() }),
         );
     }
-    if let Some(sog) = position.sog_knots {
-        values.push(serde_json::json!({ "path": "navigation.speedOverGround",
-            "value": sog * METERS_PER_SECOND_PER_KNOT }));
-    }
+    // A speed that is not known is said so: the vessel must not keep the
+    // speed of an earlier report, which decides how long it is kept.
+    values.push(serde_json::json!({ "path": "navigation.speedOverGround",
+        "value": position.sog_knots.map(|sog| sog * METERS_PER_SECOND_PER_KNOT) }));
     if let Some(heading) = position.heading_true {
         values.push(serde_json::json!({ "path": "navigation.headingTrue",
             "value": heading.to_radians() }));
@@ -3602,6 +3602,27 @@ mod tests {
         );
         assert!((placed.cog.unwrap() - 51f64.to_radians()).abs() < 1e-6);
         assert_eq!(vessel("351759000").name.as_deref(), Some("EVER DIADEM"));
+    }
+
+    #[test]
+    fn an_ais_speed_that_is_not_known_is_passed_on_as_such() {
+        let position = AisPosition {
+            latitude: 52.0,
+            longitude: 4.0,
+            cog_true: None,
+            sog_knots: None,
+            heading_true: None,
+        };
+
+        let updates = ais_position_updates(&position);
+
+        let speed = updates[0]["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|value| value["path"] == "navigation.speedOverGround")
+            .unwrap();
+        assert!(speed["value"].is_null());
     }
 
     #[test]
