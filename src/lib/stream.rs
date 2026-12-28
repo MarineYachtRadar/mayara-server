@@ -309,11 +309,9 @@ impl SignalKDelta {
         if let Some(cog) = vessel.cog {
             push("navigation.courseOverGroundTrue", json!(cog));
         }
-        // A vessel with a position says its speed with it, also when that is
-        // not known: a client must not keep the speed of an earlier report.
-        if vessel.sog.is_some() || vessel.position.is_some() {
-            push("navigation.speedOverGround", json!(vessel.sog));
-        }
+        // The speed is always said, also when it is not known: a client must
+        // not keep the speed of an earlier report.
+        push("navigation.speedOverGround", json!(vessel.sog));
         if let Some(heading) = vessel.heading {
             push("navigation.headingTrue", json!(heading));
         }
