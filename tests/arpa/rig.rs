@@ -371,8 +371,10 @@ fn score(
     let matched: Vec<(&Sample, Option<(u32, f64)>)> =
         samples.iter().map(|s| (s, nearest(s))).collect();
     for (s, m) in &matched {
-        first_seen.entry(s.id).or_insert(s.t);
         if s.tracking {
+            // From when it was confirmed: before that it is shown without
+            // course or speed
+            first_seen.entry(s.id).or_insert(s.t);
             *votes
                 .entry(s.id)
                 .or_default()
@@ -460,6 +462,15 @@ fn score(
                 .unwrap_or(tracked);
             let delay = tracked.saturating_sub(entered) as f64 / 1000.0;
             scores.insert(format!("{name}.delay_s"), (delay, lower));
+            // Clients see a target before it is confirmed, as acquiring
+            let shown = matched
+                .iter()
+                .filter(|(s, m)| ids.contains(&s.id) && m.is_some_and(|m| group.contains(&m.0)))
+                .map(|(s, _)| s.t)
+                .min()
+                .unwrap_or(tracked);
+            let shown = shown.saturating_sub(entered) as f64 / 1000.0;
+            scores.insert(format!("{name}.shown_delay_s"), (shown, lower));
         }
         // Only what was measured is a score: a vessel never tracked has no
         // errors, a track that was lost too soon no settled ones, and a

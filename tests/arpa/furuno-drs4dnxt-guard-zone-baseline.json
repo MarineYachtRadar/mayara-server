@@ -1,5 +1,5 @@
 {
-  "all.ids_broadcast": 9.0,
+  "all.ids_broadcast": 40.0,
   "false.track_ids": 7.0,
   "false.track_seconds": 437.659,
   "kiapa_nui.coverage": 0.0,
@@ -11,6 +11,7 @@
   "mmsi_368383510.delay_s": 24.173,
   "mmsi_368383510.position_error_m": 27.78932677842248,
   "mmsi_368383510.settled_sog_error_ms": 0.0735654079967697,
+  "mmsi_368383510.shown_delay_s": 16.736,
   "mmsi_368383510.sog_error_at_promotion_ms": 0.29538149526407653,
   "mmsi_368383510.track_ids": 2.0,
   "own_ship.track_ids": 0.0

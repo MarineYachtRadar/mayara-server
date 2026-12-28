@@ -137,6 +137,7 @@ vessel's context.
 A control's `value` is the same object that `GET …/controls/{control}` returns.
 
 Target updates use the same format with paths like `radars.{id}.targets.{tid}`.
+See [Target reports](#target-reports) for what a client must do with them.
 AIS vessel updates arrive under their own context, e.g. `"context":
 "vessels.urn:mrn:imo:mmsi:{mmsi}"`, and only when subscribed (baseline `all`, or
 an explicit `vessels.*` subscription).
@@ -152,6 +153,36 @@ again when it can, and range and value limits are narrowed once a radar's model
 is known. Clients must apply meta updates as they arrive and re-render
 accordingly — a client that reads the definitions once at connect time will
 show controls that no longer match the radar.
+
+### Target reports
+
+A target's value on `radars.{id}.targets.{tid}` is the same object that
+`GET …/targets` lists, or `null` when the target is gone. Its `status` says
+how far the server trusts it:
+
+| `status`    | Meaning                                                                                   |
+| ----------- | ----------------------------------------------------------------------------------------- |
+| `acquiring` | An echo seen three times in a row. No `motion`, no CPA, no alarm. It may be a wave.        |
+| `tracking`  | Confirmed: `motion` and `danger` are filled in, and it can raise a guard-zone alarm.       |
+| `lost`      | A confirmed target whose echo is missing. It is removed (`null`) if the echo stays away.   |
+
+**Do not treat the first report of a target ID as a new target to announce.**
+A target is reported while it is still `acquiring`, so that a vessel shows on
+the display about ten seconds before it is confirmed. Most acquiring targets
+never are: in a seaway the server reports a new one every few seconds and
+withdraws it (`null`) a few seconds later, without it ever having been
+`tracking` or `lost`. A client that beeps, logs or raises an alarm for every
+new ID will do so a hundred times as often as there are vessels. Instead:
+
+- draw an `acquiring` target differently (mayara's viewer uses a broken
+  outline) and show no course, speed or CPA for it;
+- announce a target, by sound or otherwise, when it first reports `tracking`;
+- take alarms from the `notifications.radar.{id}.guardZone.{n}` paths, which
+  only confirmed targets raise;
+- ignore `acquiring` targets altogether if the display has no use for them.
+
+A target acquired by hand (`acquisition: "manual"`) is reported from the
+click, and is `acquiring` for its first six echoes.
 
 **Subscribable path prefixes:**
 
