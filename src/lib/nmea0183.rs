@@ -150,6 +150,11 @@ const MAX_AIS_PARTS: u8 = 9;
 /// messages that happen to share a sequence number.
 const AIS_PARTS_LIFETIME: Duration = Duration::from_secs(5);
 
+/// The longest sentence that is read. The standard allows 82 characters and
+/// some equipment goes a little over; a line far longer is not a sentence,
+/// and its parts must not be kept waiting as if it were.
+const MAX_SENTENCE_LENGTH: usize = 255;
+
 impl Parser {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -165,7 +170,14 @@ impl Parser {
         let start = line
             .find(['$', '!'])
             .ok_or_else(|| Error::Invalid("no sentence found".to_string()))?;
-        let (body, checksummed) = checked_body(&line[start..])?;
+        let sentence = &line[start..];
+        if sentence.len() > MAX_SENTENCE_LENGTH {
+            return Err(Error::Invalid(format!(
+                "sentence of {} characters is too long",
+                sentence.len()
+            )));
+        }
+        let (body, checksummed) = checked_body(sentence)?;
         let fields: Vec<&str> = body.split(',').collect();
         if fields.len() < 2 {
             return Err(Error::Invalid("sentence has no fields".to_string()));
@@ -916,6 +928,28 @@ mod tests {
         ] {
             assert_eq!(parse(sentence), Err(Error::Unsupported), "{sentence}");
         }
+    }
+
+    #[test]
+    fn a_sentence_far_longer_than_the_standard_allows_is_invalid() {
+        let payload = "5".repeat(MAX_SENTENCE_LENGTH);
+        let mut parser = Parser::new();
+
+        assert!(matches!(
+            parser.parse(&format!("!AIVDM,2,1,1,A,{payload},0")),
+            Err(Error::Invalid(_))
+        ));
+        assert!(parser.ais_parts.is_empty());
+    }
+
+    #[test]
+    fn a_tag_block_does_not_count_towards_the_length_of_a_sentence() {
+        let tag_block = format!("\\s:{}*00\\", "a".repeat(MAX_SENTENCE_LENGTH));
+
+        assert!(matches!(
+            parse(&format!("{tag_block}{RMC}")),
+            Ok(Sentence::Rmc(_))
+        ));
     }
 
     #[test]
