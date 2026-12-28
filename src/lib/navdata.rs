@@ -31,6 +31,10 @@ use crate::{
 
 static HEADING_TRUE: AtomicF64 = AtomicF64::new(f64::NAN);
 static HEADING_MAGNETIC: AtomicF64 = AtomicF64::new(f64::NAN);
+/// When the magnetic heading last came in: a true heading derived from it
+/// is no newer than that, however often the variation is renewed.
+static HEADING_MAGNETIC_SEEN: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
 static MAGNETIC_VARIATION: AtomicF64 = AtomicF64::new(f64::NAN);
 /// Set once a real true-heading source delivers a value, after which derived
 /// magnetic+variation headings are ignored so a real true heading always wins.
@@ -521,6 +525,11 @@ fn is_storable_angle(radians: f64) -> bool {
 /// Set the heading in radians [0..2*PI>
 ///
 pub(crate) fn set_heading_true(heading: Option<f64>, source: &str) {
+    set_heading_true_seen(heading, source, std::time::Instant::now());
+}
+
+/// As [`set_heading_true`], for a heading that came in at `seen`.
+fn set_heading_true_seen(heading: Option<f64>, source: &str, seen: std::time::Instant) {
     use std::f64::consts::TAU;
 
     if static_nav_refuses(static_nav_holds(), source) {
@@ -545,7 +554,7 @@ pub(crate) fn set_heading_true(heading: Option<f64>, source: &str) {
         mark_own_ship_nav_fresh();
         HEADING_FROM_EMULATOR.store(source == EMULATOR_SOURCE, Ordering::Release);
         if source != EMULATOR_SOURCE {
-            update_external_nav(|nav| nav.heading_true = Some((h, std::time::Instant::now())));
+            update_external_nav(|nav| nav.heading_true = Some((h, seen)));
         }
         let old = HEADING_TRUE.swap(h, Ordering::AcqRel);
         // Only broadcast if value changed significantly (> 0.001 rad ~ 0.06 deg)
@@ -579,6 +588,11 @@ fn should_derive(true_authoritative: bool) -> bool {
 /// Set the magnetic heading in radians. Broadcast to the GUI (for the readout
 /// toggle) and feed the magnetic→true derivation.
 pub(crate) fn set_heading_magnetic(heading: Option<f64>, source: &str) {
+    set_heading_magnetic_seen(heading, source, std::time::Instant::now());
+}
+
+/// As [`set_heading_magnetic`], for a heading that came in at `seen`.
+fn set_heading_magnetic_seen(heading: Option<f64>, source: &str, seen: std::time::Instant) {
     // A fixed installation that reports someone else's magnetic heading
     // contradicts the true heading it is reporting, so this is refused with
     // the rest of own-ship nav.
@@ -595,11 +609,13 @@ pub(crate) fn set_heading_magnetic(heading: Option<f64>, source: &str) {
             h.to_degrees()
         );
         let h = h.rem_euclid(TAU);
+        *HEADING_MAGNETIC_SEEN.lock().unwrap() = Some(seen);
         let old = HEADING_MAGNETIC.swap(h, Ordering::AcqRel);
         if (old - h).abs() > 0.001 || old.is_nan() {
             broadcast_nav_update("navigation.headingMagnetic", h, source);
         }
     } else {
+        *HEADING_MAGNETIC_SEEN.lock().unwrap() = None;
         HEADING_MAGNETIC.store(f64::NAN, Ordering::Release);
     }
     recompute_derived_true();
@@ -637,8 +653,9 @@ fn recompute_derived_true() {
         let v = MAGNETIC_VARIATION.load(Ordering::Acquire);
         (!v.is_nan()).then_some(v)
     };
-    if let Some(t) = derive_true_heading(magnetic, variation) {
-        set_heading_true(Some(t), DERIVED_SOURCE);
+    let seen = *HEADING_MAGNETIC_SEEN.lock().unwrap();
+    if let (Some(t), Some(seen)) = (derive_true_heading(magnetic, variation), seen) {
+        set_heading_true_seen(Some(t), DERIVED_SOURCE, seen);
         mark_signalk_own_ship_nav_seen();
     }
 }
@@ -693,6 +710,16 @@ fn external_course_and_speed_at(now: std::time::Instant) -> (Option<f64>, Option
         .lock()
         .map(|nav| (fresh_nav(nav.cog, now), fresh_nav(nav.sog, now)))
         .unwrap_or_default()
+}
+
+/// Own ship's true heading in radians, as a live source other than the
+/// emulator reports it, while it still comes in.
+pub(crate) fn external_heading_true() -> Option<f64> {
+    external_heading_true_at(std::time::Instant::now())
+}
+
+fn external_heading_true_at(now: std::time::Instant) -> Option<f64> {
+    fresh_nav(EXTERNAL_NAV.lock().ok()?.heading_true, now)
 }
 
 /// A value that arrived less than `NAV_STALE_AFTER_SECS` before `now`.
@@ -779,6 +806,8 @@ pub(crate) fn clear_own_ship_nav() {
         return;
     }
     set_heading_true(None, "disconnect");
+    // What a true heading may be derived from goes with it.
+    set_heading_magnetic(None, "disconnect");
     set_position(None, None, "disconnect");
     set_cog(None);
     set_sog(None);
@@ -4184,6 +4213,55 @@ mod tests {
             external_course_and_speed(),
             (Some(STATIC_HEADING), Some(0.0))
         );
+    }
+
+    /// Positions that keep coming in must not keep an old heading alive.
+    #[test]
+    fn a_true_heading_ages_on_its_own() {
+        let _globals = nav_globals();
+        let now = std::time::Instant::now();
+        let stale = now
+            .checked_sub(Duration::from_secs(NAV_STALE_AFTER_SECS))
+            .expect("the machine has been up for longer than this");
+        set_heading_true(Some(1.5), "signalk");
+        assert_eq!(external_heading_true(), Some(1.5));
+
+        set_heading_true_seen(Some(1.5), "signalk", stale);
+        set_position(Some(32.95), Some(129.10), "signalk");
+        assert_eq!(external_heading_true_at(now), None);
+    }
+
+    /// A source that comes back with its variation first must not bring
+    /// back the heading of before it went away.
+    #[test]
+    fn a_disconnected_source_takes_its_magnetic_heading_along() {
+        let _globals = nav_globals();
+        set_heading_magnetic(Some(1.0), "signalk");
+        set_magnetic_variation(Some(0.5));
+        assert_eq!(external_heading_true(), Some(1.5));
+
+        clear_own_ship_nav();
+        set_magnetic_variation(Some(0.5));
+
+        assert_eq!(external_heading_true(), None);
+    }
+
+    /// A variation that keeps coming in must not keep alive the heading
+    /// derived from a magnetic heading that stopped.
+    #[test]
+    fn a_derived_heading_is_as_old_as_its_magnetic_heading() {
+        let _globals = nav_globals();
+        let now = std::time::Instant::now();
+        let stale = now
+            .checked_sub(Duration::from_secs(NAV_STALE_AFTER_SECS))
+            .expect("the machine has been up for longer than this");
+
+        set_heading_magnetic_seen(Some(1.0), "signalk", stale);
+        set_magnetic_variation(Some(0.5));
+        assert_eq!(external_heading_true_at(now), None);
+
+        set_heading_magnetic_seen(Some(1.0), "signalk", now);
+        assert_eq!(external_heading_true_at(now), Some(1.5));
     }
 
     /// An upstream dropping clears own-ship nav so a stale position stops

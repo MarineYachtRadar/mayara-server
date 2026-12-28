@@ -112,14 +112,13 @@
       <h2>MotionScope (Doppler)</h2>
       <p>
         Fantom and Fantom Pro colour-code approaching and receding targets. The
-        radar does this processing internally, but possibly with help from a
-        Garmin chartplotter sending it heading data.
+        radar does this processing internally, but under way it needs the
+        boat's speed over ground to tell moving targets from still ones.
       </p>
       <p>
-        We do not know yet whether that help is required. Mayara does not send
-        Garmin heading packets onto the Ethernet, so Doppler may turn out to be
-        unavailable without a chartplotter. If you find that it is, please tell
-        us.
+        Mayara sends the radar speed and heading when it has them, for example
+        from Signal K. While a Garmin chartplotter is on the network, Mayara
+        leaves this to the chartplotter.
       </p>
 
       <h2>Troubleshooting</h2>
