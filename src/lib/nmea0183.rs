@@ -198,32 +198,42 @@ impl Parser {
         const PAYLOAD: usize = 5;
         const FILL_BITS: usize = 6;
 
-        let count: u8 = required_number(fields, COUNT)?;
-        let number: u8 = required_number(fields, NUMBER)?;
-        if count == 0 || count > MAX_AIS_PARTS || number == 0 || number > count {
-            return Err(Error::Invalid(format!(
-                "AIS part {number} of {count} is not possible"
-            )));
-        }
-        let payload = field(fields, PAYLOAD);
-        let fill = fill_bits(fields, FILL_BITS)?;
-        if count == 1 {
-            return ais_message(payload, fill, own_vessel);
-        }
         let key = AisPartsKey {
             own_vessel,
             sequence: field(fields, SEQUENCE).to_string(),
             channel: field(fields, CHANNEL).to_string(),
         };
-        // Only the last part may end in bits that fill up its last
-        // character. A damaged part still marks a next message under its
-        // key, so what waited there must not be completed by its parts.
-        if number < count && fill != 0 {
-            self.ais_parts.retain(|message| message.key != key);
-            return Err(Error::Invalid(format!(
-                "AIS part {number} of {count} ends in {fill} fill bits"
-            )));
-        }
+        let count = required_number::<u8>(fields, COUNT);
+        let checked = count.clone().and_then(|count| {
+            let number: u8 = required_number(fields, NUMBER)?;
+            if count == 0 || count > MAX_AIS_PARTS || number == 0 || number > count {
+                return Err(Error::Invalid(format!(
+                    "AIS part {number} of {count} is not possible"
+                )));
+            }
+            let fill = fill_bits(fields, FILL_BITS)?;
+            // Only the last part may end in bits that fill up its last
+            // character.
+            if number < count && fill != 0 {
+                return Err(Error::Invalid(format!(
+                    "AIS part {number} of {count} ends in {fill} fill bits"
+                )));
+            }
+            Ok((count, number, fill))
+        });
+        let payload = field(fields, PAYLOAD);
+        let (count, number, fill) = match checked {
+            Ok((1, _, fill)) => return ais_message(payload, fill, own_vessel),
+            Ok(checked) => checked,
+            Err(error) => {
+                // A damaged part still marks a next message under its key,
+                // so what waited there must not be completed by its parts.
+                if count != Ok(1) {
+                    self.ais_parts.retain(|message| message.key != key);
+                }
+                return Err(error);
+            }
+        };
         self.ais_parts
             .retain(|message| now.duration_since(message.started) < AIS_PARTS_LIFETIME);
 
@@ -1037,6 +1047,36 @@ mod tests {
             Err(Error::Invalid(_))
         ));
         assert_eq!(parser.parse(STATIC_DATA_PARTS[1]), Ok(Sentence::AisPart));
+    }
+
+    #[test]
+    fn any_damaged_part_ends_the_message_that_waited_under_its_key() {
+        for damaged in ["!AIVDM,2,1,1,A,55?MbV02,6", "!AIVDM,2,3,1,A,55?MbV02,0"] {
+            let mut parser = Parser::new();
+
+            assert_eq!(parser.parse(STATIC_DATA_PARTS[0]), Ok(Sentence::AisPart));
+            assert!(matches!(parser.parse(damaged), Err(Error::Invalid(_))));
+            assert_eq!(
+                parser.parse(STATIC_DATA_PARTS[1]),
+                Ok(Sentence::AisPart),
+                "{damaged}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_damaged_single_part_message_leaves_waiting_parts_alone() {
+        let mut parser = Parser::new();
+
+        assert_eq!(parser.parse(STATIC_DATA_PARTS[0]), Ok(Sentence::AisPart));
+        assert!(matches!(
+            parser.parse("!AIVDM,1,1,1,A,55?MbV02,6"),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            parser.parse(STATIC_DATA_PARTS[1]),
+            Ok(Sentence::Ais(_))
+        ));
     }
 
     /// Messages on the two AIS channels come interleaved.
