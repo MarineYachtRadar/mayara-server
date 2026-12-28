@@ -138,7 +138,7 @@ impl AisVessel {
     /// Returns true if any field changed
     fn update_from_signalk(&mut self, updates: &Value) -> bool {
         let mut changed = false;
-        self.last_update = Instant::now();
+        let mut placed = false;
 
         if let Some(updates_array) = updates.as_array() {
             for update in updates_array {
@@ -153,6 +153,7 @@ impl AisVessel {
                                     value.get("latitude").and_then(|v| v.as_f64()),
                                     value.get("longitude").and_then(|v| v.as_f64()),
                                 ) {
+                                    placed = true;
                                     let new_pos = Some(Position {
                                         latitude: lat,
                                         longitude: lon,
@@ -235,6 +236,13 @@ impl AisVessel {
                     }
                 }
             }
+        }
+
+        // Only a position report says the position still holds. A name or
+        // dimensions come on their own, and must not keep a vessel on the
+        // chart where it was last seen.
+        if placed || self.position.is_none() {
+            self.last_update = Instant::now();
         }
 
         changed
@@ -866,6 +874,45 @@ mod tests {
 
         assert_eq!(vessel.sog, None);
         assert_eq!(vessel.timeout(), AIS_TIMEOUT_SLOW);
+    }
+
+    fn position_report() -> Value {
+        json!([{ "values": [{
+            "path": "navigation.position",
+            "value": { "latitude": 52.0, "longitude": 4.0 }
+        }] }])
+    }
+
+    fn name_report() -> Value {
+        json!([{ "values": [{ "path": "", "value": { "name": "TEST" } }] }])
+    }
+
+    /// A name or dimensions come in a report of their own, which does not
+    /// say where the vessel is now.
+    #[test]
+    fn a_report_without_a_position_does_not_keep_a_placed_vessel() {
+        let mut vessel = AisVessel::new("123456789".to_string());
+        vessel.update_from_signalk(&position_report());
+        let placed_at = vessel.last_update;
+        std::thread::sleep(Duration::from_millis(2));
+
+        vessel.update_from_signalk(&name_report());
+        assert_eq!(vessel.last_update, placed_at);
+
+        vessel.update_from_signalk(&position_report());
+        assert!(vessel.last_update > placed_at);
+    }
+
+    /// A vessel that has not said where it is has no position to go stale.
+    #[test]
+    fn a_report_without_a_position_keeps_a_vessel_that_has_none() {
+        let mut vessel = AisVessel::new("123456789".to_string());
+        let created_at = vessel.last_update;
+        std::thread::sleep(Duration::from_millis(2));
+
+        vessel.update_from_signalk(&name_report());
+
+        assert!(vessel.last_update > created_at);
     }
 
     /// A vessel that stops reporting is dropped silently. Signal K has no
