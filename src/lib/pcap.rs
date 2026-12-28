@@ -122,6 +122,7 @@ pub fn parse_file_anchored(path: &Path) -> io::Result<(Vec<PcapPacket>, Duration
         .take(PCAP_HEADER_LEN as u64)
         .read_to_end(&mut head)?;
 
+    #[cfg(feature = "furuno")]
     if crate::nnd::is_nnd(&head) {
         file.read_to_end(&mut head)?;
         return Ok((crate::nnd::parse_bytes(&head, path)?, Duration::ZERO));
@@ -855,6 +856,7 @@ mod tests {
     /// An NND file is told from a pcap by its first bytes and then read
     /// whole. Its `Time:` line runs past those first bytes, and the record
     /// after it keeps both its timestamp and its payload.
+    #[cfg(feature = "furuno")]
     #[test]
     fn an_nnd_file_is_read_whole_after_its_first_bytes() {
         let dir = tempfile::tempdir().expect("temp dir");

@@ -53,6 +53,14 @@ pub(crate) enum RadarSocket {
 /// The largest payload a UDP datagram over IPv4 can carry.
 const MAX_UDP_PAYLOAD: usize = 65_507;
 
+/// Where a replay delivers the NMEA sentences of a recording that holds
+/// them: an address no network has. The navigation receiver listens there
+/// during every replay, so that a replay never takes its position or
+/// heading from the live network.
+#[cfg(feature = "pcap-replay")]
+pub(crate) const NMEA_REPLAY_ADDRESS: SocketAddrV4 =
+    SocketAddrV4::new(std::net::Ipv4Addr::new(0, 0, 0, 1), 1);
+
 impl RadarSocket {
     /// Receive a packet, matching the `UdpSocket::recv_buf_from` API.
     ///

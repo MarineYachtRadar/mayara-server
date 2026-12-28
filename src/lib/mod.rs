@@ -21,7 +21,8 @@ pub mod course;
 pub mod locator;
 pub mod navdata;
 pub mod network;
-#[cfg(feature = "pcap-replay")]
+// The NND reader turns a Furuno display's recording into Furuno packets.
+#[cfg(all(feature = "pcap-replay", feature = "furuno"))]
 pub(crate) mod nnd;
 pub(crate) mod output;
 pub use output::EmulateBrand;

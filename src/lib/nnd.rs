@@ -19,6 +19,7 @@ use crate::brand::furuno::{
     BEACON_REPORT_FILLER, BEACON_REPORT_HEADER, BEACON_REPORT_LENGTH_MIN, FurunoRadarReport,
 };
 use crate::pcap::PcapPacket;
+use crate::replay::NMEA_REPLAY_ADDRESS;
 use crate::util::encode;
 
 /// Multicast address for Furuno spoke echo data (239.255.0.2:10024).
@@ -30,10 +31,6 @@ const BEACON_ADDR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(172, 31, 255, 
 
 /// Synthetic source address for NND replay packets.
 const NND_SRC_ADDR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(172, 31, 0, 1), 10010);
-
-/// Synthetic destination address for NMEA replay packets.
-pub(crate) const NMEA_REPLAY_ADDRESS: SocketAddrV4 =
-    SocketAddrV4::new(Ipv4Addr::new(0, 0, 0, 1), 1);
 
 /// IMO echo frame magic byte.
 const IMO_MAGIC: u8 = 0x02;
