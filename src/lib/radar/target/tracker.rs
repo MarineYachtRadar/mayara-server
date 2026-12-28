@@ -502,7 +502,9 @@ impl ActiveTarget {
             zone_alarm_radar: None,
             confirmed: false,
             by_doppler: candidate.source == CandidateSource::Doppler,
-            taken: Some(TakenEcho {
+            // A click is no echo: the echo under it, though it arrive in
+            // the same sweep, is the target's first
+            taken: (!is_manual).then_some(TakenEcho {
                 fit: 0.0,
                 before: None,
             }),
@@ -1511,6 +1513,20 @@ mod tests {
             source,
             has_doppler: source == CandidateSource::Doppler,
         }
+    }
+
+    /// A click is no echo. The echo under it counts as the target's first,
+    /// also when the beam passes there a moment after the click.
+    #[test]
+    fn the_echo_under_a_click_counts_though_it_comes_in_the_same_sweep() {
+        let mut tracker = TargetTracker::new_merged();
+        let click = make_candidate_with_source(52.01, 4.0, 1000, CandidateSource::GuardZone(0));
+        let id = tracker.add_active_target(&click);
+        assert_eq!(tracker.get_target(id).unwrap().update_count, 1);
+
+        let echo = make_candidate_with_source(52.01, 4.0, 1200, CandidateSource::Anywhere);
+        tracker.process_candidate(echo);
+        assert_eq!(tracker.get_target(id).unwrap().update_count, 2);
     }
 
     #[test]
