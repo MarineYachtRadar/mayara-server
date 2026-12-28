@@ -38,12 +38,16 @@ pub struct Truth {
     pub boats: Vec<Boat>,
 }
 
+/// Rotations a listener may fall behind before it misses one. A test reads
+/// them as they come, so this is far more than it needs.
+const ROTATIONS_KEPT: usize = 4096;
+
 static LISTENERS: OnceLock<broadcast::Sender<Truth>> = OnceLock::new();
 
 /// Every rotation's truth from now on. Call before the emulator starts.
 pub fn subscribe() -> broadcast::Receiver<Truth> {
     LISTENERS
-        .get_or_init(|| broadcast::channel(4096).0)
+        .get_or_init(|| broadcast::channel(ROTATIONS_KEPT).0)
         .subscribe()
 }
 
