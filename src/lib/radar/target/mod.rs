@@ -112,7 +112,8 @@ pub struct ArpaTargetApi {
     pub id: u64,
     /// Current status: "acquiring", "tracking", or "lost".
     ///
-    /// An "acquiring" target is a guess: it has no course, speed or CPA,
+    /// An "acquiring" target is reported only while the control
+    /// `arpaShowAcquiring` is on, and is a guess: it has no course, speed or CPA,
     /// raises no alarm, and most are withdrawn (a `null` value on the
     /// stream) within seconds without ever being tracked. A client should
     /// draw it differently and announce a target only when it first reports

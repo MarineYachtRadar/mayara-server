@@ -162,13 +162,16 @@ how far the server trusts it:
 
 | `status`    | Meaning                                                                                   |
 | ----------- | ----------------------------------------------------------------------------------------- |
-| `acquiring` | An echo seen three times in a row. No `motion`, no CPA, no alarm. It may be a wave.        |
+| `acquiring` | An echo seen three times in a row. No `motion`, no CPA, no alarm. It may be a wave. Only reported while the radar's `arpaShowAcquiring` control is on. |
 | `tracking`  | Confirmed: `motion` and `danger` are filled in, and it can raise a guard-zone alarm.       |
 | `lost`      | A confirmed target whose echo is missing. It is removed (`null`) if the echo stays away.   |
 
 **Do not treat the first report of a target ID as a new target to announce.**
-A target is reported while it is still `acquiring`, so that a vessel shows on
-the display about ten seconds before it is confirmed. Most acquiring targets
+With the control `arpaShowAcquiring` ("Show acquiring targets") on, a target is
+reported while it is still `acquiring`, so that a vessel shows on the display
+several seconds before it is confirmed. The control is off unless a user or a
+client turns it on, per radar, and it is stored; so a client that never sets it
+can still meet acquiring targets. Most acquiring targets
 never are: in a seaway the server reports a new one every few seconds and
 withdraws it (`null`) a few seconds later, without it ever having been
 `tracking` or `lost`. A client that beeps, logs or raises an alarm for every
@@ -180,6 +183,9 @@ new ID will do so a hundred times as often as there are vessels. Instead:
 - take alarms from the `notifications.radar.{id}.guardZone.{n}` paths, which
   only confirmed targets raise;
 - ignore `acquiring` targets altogether if the display has no use for them.
+
+Turning the control off withdraws (`null`) the acquiring targets that had been
+reported.
 
 A target acquired by hand (`acquisition: "manual"`) is reported from the
 click, and is `acquiring` for its first six echoes.

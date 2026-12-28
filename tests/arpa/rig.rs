@@ -673,6 +673,9 @@ pub(crate) async fn run(
                     );
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 };
+                // Every scenario scores how soon a vessel is shown
+                set(&a, ControlId::ArpaShowAcquiring, serde_json::json!({ "value": 1 }));
+                set(&b, ControlId::ArpaShowAcquiring, serde_json::json!({ "value": 1 }));
                 configure(&a, &b);
                 replay::release_replay();
 
