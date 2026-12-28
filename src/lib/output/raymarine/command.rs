@@ -137,7 +137,7 @@ fn handle(
         }
         None => reply_tx.clone(),
     };
-    match shared.controls.process_client_request(control, reply_tx) {
+    match shared.controls.process_plotter_request(control, reply_tx) {
         // The range is reported as wanted until the radar acts on it, see
         // `PendingRange`.
         Ok(()) => {

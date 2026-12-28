@@ -1405,6 +1405,51 @@ impl SharedControls {
         Ok(())
     }
 
+    /// As [`Self::process_client_request`], for a chartplotter that mayara
+    /// poses as a radar to.
+    ///
+    /// A plotter steps through the ranges of its own units, whatever units
+    /// the radar is set to. So a radar that can range in nautical miles and
+    /// in kilometres is asked for the nearest range of either, and takes on
+    /// the units of that range. Held to its own units it would answer 1/4 nm
+    /// with 500 m, from where a plotter's next step in is 1/4 nm again.
+    pub(crate) fn process_plotter_request(
+        &self,
+        mut control_value: ControlValue,
+        reply_tx: tokio::sync::mpsc::Sender<ControlValue>,
+    ) -> Result<(), RadarError> {
+        if control_value.id == ControlId::Range
+            && control_value.units.is_none()
+            && let Some(asked) = control_value.value.as_ref().and_then(|v| v.as_f64())
+            && let Some(range) = self.nearest_range_in_either_units(asked)
+        {
+            control_value.value = Some(range.into());
+            // In explicit units a range is not held to the current list.
+            control_value.units = Some(Units::Meters);
+        }
+        self.process_client_request(control_value, reply_tx)
+    }
+
+    /// The nautical or metric range nearest to `meters`, for a radar that
+    /// has both and is set to one of them.
+    fn nearest_range_in_either_units(&self, meters: f64) -> Option<f64> {
+        let locked = self.controls.read().unwrap();
+        let units = locked
+            .controls
+            .get(&ControlId::RangeUnits)?
+            .value
+            .map(|v| v as i32)?;
+        if units != RANGE_UNITS_NAUTICAL && units != RANGE_UNITS_METRIC {
+            return None;
+        }
+        locked
+            .all_ranges
+            .all
+            .iter()
+            .map(|range| range.distance() as f64)
+            .min_by(|a, b| (a - meters).abs().total_cmp(&(b - meters).abs()))
+    }
+
     pub fn send_to_command_handler(
         &self,
         control_value: ControlValue,
@@ -4928,6 +4973,64 @@ mod test {
             value, 11112.,
             "the radar is asked for the nearest settable range, not 9888"
         );
+    }
+
+    /// A radar set to kilometres, with ranges in both units.
+    fn metric_controls_with_both_units() -> SharedControls {
+        let mut controls = test_controls();
+        controls.add(new_list(ControlId::RangeUnits, &["Nautical", "Metric"]));
+        controls
+            .set_value(&ControlId::RangeUnits, RANGE_UNITS_METRIC.into())
+            .unwrap();
+        let ranges = [463, 500, 926, 1000, 1389, 1500];
+        controls.set_valid_ranges(&Ranges::new(
+            ranges.iter().map(|&m| Range::new(m, 0)).collect(),
+        ));
+        controls
+    }
+
+    fn range_sent(controls: &SharedControls, plotter: bool, meters: i32) -> f64 {
+        let mut sent = controls.control_update_subscribe();
+        let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(8);
+        let cv = ControlValue::new(ControlId::Range, meters.into());
+        if plotter {
+            controls.process_plotter_request(cv, reply_tx).unwrap();
+        } else {
+            controls.process_client_request(cv, reply_tx).unwrap();
+        }
+        let forwarded = sent.try_recv().expect("a request reaches the radar");
+        forwarded.control_value.value.unwrap().as_f64().unwrap()
+    }
+
+    /// A plotter that steps in nautical miles gets those from a radar set
+    /// to kilometres; held to 500 m its next step in would be 1/4 nm again.
+    #[test]
+    fn a_plotter_gets_the_range_it_asks_for_in_either_units() {
+        let controls = metric_controls_with_both_units();
+
+        assert_eq!(range_sent(&controls, true, 463), 463.);
+        assert_eq!(range_sent(&controls, true, 1389), 1389.);
+        assert_eq!(range_sent(&controls, true, 1000), 1000.);
+        assert_eq!(range_sent(&controls, true, 1420), 1389.);
+    }
+
+    /// Mayara's own clients choose from the radar's list in its units.
+    #[test]
+    fn a_client_stays_within_the_radars_own_units() {
+        let controls = metric_controls_with_both_units();
+
+        assert_eq!(range_sent(&controls, false, 463), 500.);
+    }
+
+    /// A radar without a choice of units has one list for everybody.
+    #[test]
+    fn a_plotter_gets_the_nearest_range_of_a_radar_without_units() {
+        let controls = test_controls();
+        for v in [7408, 11112, 14816] {
+            controls.add_valid_value(&ControlId::Range, v);
+        }
+
+        assert_eq!(range_sent(&controls, true, 9888), 11112.);
     }
 
     /// What a radar reports when its last revolution had no GPS position.

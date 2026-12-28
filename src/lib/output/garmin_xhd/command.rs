@@ -209,7 +209,7 @@ fn handle(
         }
         None => (reply_tx.clone(), None),
     };
-    if let Err(e) = shared.controls.process_client_request(control, reply_tx) {
+    if let Err(e) = shared.controls.process_plotter_request(control, reply_tx) {
         log::warn!("Garmin xHD command: 0x{message_id:04x} cannot be forwarded: {e}");
         return None;
     }
