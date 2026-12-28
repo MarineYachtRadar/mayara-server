@@ -23,6 +23,11 @@
 //! ```
 //!
 //! A varint holds 7 bits a byte, lowest first; the top bit says more follow.
+//!
+//! The message, item and field numbers, the units and the field tag are as
+//! Fantom 18/24 firmware 4.30 reads them and a GPSMAP plotter writes them.
+//! A Fantom 18x agrees: its service lists the items 1 and 4 in the TXT entry
+//! `items`, and with MotionScope on it corrects for the speed sent this way.
 
 use std::f64::consts::TAU;
 use std::io;
