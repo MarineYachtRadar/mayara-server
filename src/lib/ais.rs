@@ -340,10 +340,11 @@ impl AisVesselStore {
 
         let changed = vessel.update_from_signalk(updates);
 
-        if changed {
-            // Schedule a delayed broadcast instead of broadcasting immediately
-            self.schedule_broadcast(&mmsi);
-        }
+        // A report that changes nothing is passed on too: it is how a client
+        // knows the vessel is still there, as it ages vessels out by itself.
+        // The broadcast is delayed, not immediate, to take rapid reports
+        // together.
+        self.schedule_broadcast(&mmsi);
 
         changed
     }
@@ -1084,33 +1085,31 @@ mod tests {
         assert!(rx.try_recv().is_err()); // No more messages
     }
 
+    /// A vessel at anchor reports the same position over and over. Each
+    /// report is passed on: a client that hears nothing drops the vessel.
     #[test]
-    fn test_store_no_broadcast_when_unchanged() {
+    fn an_unchanged_report_is_passed_on_as_a_sign_of_life() {
         let (tx, _rx) = broadcast::channel(16);
         let store = AisVesselStore::new(tx);
-
         let updates = json!([{
             "values": [{
                 "path": "navigation.position",
                 "value": {"latitude": 52.0, "longitude": 4.0}
             }]
         }]);
-
-        // First update schedules broadcast
         store.update("vessels.urn:mrn:imo:mmsi:123456789", &updates);
+        store.pending_broadcast.write().unwrap().clear();
 
-        // Clear pending to simulate broadcast happened
-        {
-            let mut pending = store.pending_broadcast.write().unwrap();
-            pending.clear();
-        }
-
-        // Same update should not schedule another broadcast
         let changed = store.update("vessels.urn:mrn:imo:mmsi:123456789", &updates);
-        assert!(!changed);
 
-        let pending = store.pending_broadcast.read().unwrap();
-        assert!(pending.is_empty());
+        assert!(!changed);
+        assert!(
+            store
+                .pending_broadcast
+                .read()
+                .unwrap()
+                .contains_key("123456789")
+        );
     }
 
     #[test]
