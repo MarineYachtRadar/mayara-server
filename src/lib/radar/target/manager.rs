@@ -480,7 +480,11 @@ impl TrackerManager {
         let mut delta = SignalKDelta::new();
         for radar in radars.iter().filter(|key| !key.is_empty()) {
             for (id, target) in &targets {
-                delta.add_target_update(radar, *id, target.clone());
+                let target = match target {
+                    Some(target) if self.merge_mode => Some(target.for_radar(radar)),
+                    other => other.clone(),
+                };
+                delta.add_target_update(radar, *id, target);
             }
         }
         if let Err(e) = self.sk_client_tx.send(delta) {
@@ -491,7 +495,8 @@ impl TrackerManager {
     /// Follow a radar's "Show acquiring targets" control. Radars that share
     /// a tracker show acquiring targets when any of them asks for it. When
     /// it is turned off, clients are told to forget the acquiring targets
-    /// they had been shown.
+    /// they had been shown; when it is turned on, they are told at once of
+    /// those there are, as a radar in standby has no revolution to do it.
     fn follow_show_acquiring(&mut self, radar_key: &str, show: bool) {
         if self.show_acquiring.get(radar_key) == Some(&show) {
             return;
@@ -506,9 +511,19 @@ impl TrackerManager {
         if tracker.shows_acquiring() == show {
             return;
         }
-        for (target_id, last_radar_key) in tracker.set_show_acquiring(show) {
+        let withdrawn = tracker.set_show_acquiring(show);
+        let now_shown: Vec<(u64, Option<ArpaTargetApi>)> = tracker
+            .get_active_targets()
+            .filter(|target| show && target.is_shown() && !target.may_alarm())
+            .map(|target| {
+                let api = active_target_to_api(target, target.last_radar_position.as_ref());
+                (target.id, Some(api))
+            })
+            .collect();
+        for (target_id, last_radar_key) in withdrawn {
             self.broadcast_deletion(target_id, &last_radar_key);
         }
+        self.send_targets(radar_key, now_shown);
     }
 
     /// Process a blob message
@@ -748,6 +763,10 @@ impl TrackerManager {
             .flat_map(|tracker| tracker.get_active_targets())
             .filter(|target| target.is_shown())
             .map(|target| active_target_to_api(target, radar_position.as_ref()))
+            .map(|target| match radar_key {
+                Some(radar) if self.merge_mode => target.for_radar(radar),
+                _ => target,
+            })
             .collect()
     }
 
@@ -1172,6 +1191,7 @@ fn active_target_to_api(
         danger,
         acquisition: if target.is_manual { "manual" } else { "auto" }.to_string(),
         source_zone: target.source_zone,
+        zone_radar: target.source_zone.map(|_| target.zone_owner().to_string()),
         first_seen: millis_to_iso8601(target.first_seen),
         last_seen: millis_to_iso8601(target.last_update),
     }
@@ -1903,6 +1923,17 @@ mod tests {
         let listed = manager.get_targets_api(Some("nav1"), Some(position));
         assert!(listed.is_empty(), "control off in standby");
 
+        // Turned on again in standby, the target is told at once: no
+        // revolution will come to do it
+        let told_before = rx.len();
+        manager.handle_input(TrackerInput::Inputs {
+            radar_key: "nav1".to_string(),
+            missing: MissingInputs::default(),
+            tracking_requested: true,
+            show_acquiring: true,
+        });
+        assert_eq!(rx.len(), told_before + 1, "control on in standby");
+
         let withdrawn = drain_sk_deltas(rx)
             .iter()
             .map(|delta| serde_json::to_string(delta).unwrap())
@@ -2248,6 +2279,16 @@ mod tests {
             assert!(told(false), "{radar} is not told of the target: {sent:?}");
             assert!(told(true), "{radar} is not told it is gone: {sent:?}");
         }
+
+        // The guard zone is nav2's own: nav1's viewer must not sound for it
+        let with_zone = |radar: &str| {
+            let path = format!("radars.{radar}.targets.{target_id}");
+            sent.iter()
+                .flat_map(|delta| delta.split("{\"path\":"))
+                .any(|update| update.contains(&path) && update.contains("sourceZone"))
+        };
+        assert!(with_zone("nav2"), "{sent:?}");
+        assert!(!with_zone("nav1"), "{sent:?}");
     }
 
     #[test]

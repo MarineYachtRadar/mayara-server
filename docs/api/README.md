@@ -187,6 +187,10 @@ new ID will do so a hundred times as often as there are vessels. Instead:
 Turning the control off withdraws (`null`) the acquiring targets that had been
 reported.
 
+Radars that share their targets (`--merge-targets`) share this too: acquiring
+targets are reported under every one of them while any has the control on, and
+are withdrawn when the last one turns it off.
+
 A target acquired by hand (`acquisition: "manual"`) is reported from the
 click whatever the control says. It also starts as `acquiring`, until enough
 echoes have followed the click, but unlike the others it may carry `motion`

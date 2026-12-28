@@ -184,7 +184,6 @@ pub enum ControlId {
     AutoStandby,
     Supply12Voltage,
     Supply5Voltage,
-    // Added last, though nothing asks for that: see the note above the enum
     ImageResolution,
     TargetTracking,
     RestoreDefaults,

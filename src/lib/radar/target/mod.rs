@@ -136,13 +136,29 @@ pub struct ArpaTargetApi {
     pub acquisition: String,
     /// Guard zone (1 or 2) this target raised an alarm for: the zone that
     /// acquired it, or the last zone it was announced entering. It keeps the
-    /// zone after its echo leaves it.
+    /// zone after its echo leaves it. Where radars share their targets, only
+    /// the radar whose zone it is gets it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_zone: Option<u8>,
+    /// The radar whose guard zone `source_zone` is
+    #[serde(skip)]
+    pub zone_radar: Option<String>,
     /// ISO 8601 timestamp when target was first seen
     pub first_seen: String,
     /// ISO 8601 timestamp when target was last updated
     pub last_seen: String,
+}
+
+impl ArpaTargetApi {
+    /// This target as `radar` is told of it: guard zones are each radar's
+    /// own, so another radar's zone is left out.
+    pub fn for_radar(&self, radar: &str) -> ArpaTargetApi {
+        let mut target = self.clone();
+        if target.zone_radar.as_deref() != Some(radar) {
+            target.source_zone = None;
+        }
+        target
+    }
 }
 
 /// Target position in the API format

@@ -749,6 +749,14 @@ impl ActiveTarget {
         self.shown_acquiring && self.update_count >= MIN_UPDATES_TO_SHOW
     }
 
+    /// The radar whose guard zone `source_zone` is: the one that raised
+    /// the alarm for it, or until then the one that saw the target last.
+    pub fn zone_owner(&self) -> &str {
+        self.zone_alarm_radar
+            .as_deref()
+            .unwrap_or(&self.last_radar_key)
+    }
+
     /// Whether this target may raise an alarm, and has a course, speed and
     /// CPA worth telling: one the user acquired, or one that has been
     /// confirmed. A target still being acquired may be an echo of sea or of
