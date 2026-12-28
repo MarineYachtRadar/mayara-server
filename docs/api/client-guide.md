@@ -37,6 +37,19 @@ a widget for each entry from its `dataType`:
 `advanced`, `installation`, `info`) helps with grouping. Fields that do not apply are left out, so
 treat a missing `isReadOnly` as false.
 
+### `id` is a display order, not an identifier
+
+Each control's definition has a numeric `id`. Despite its name it does not identify the control: it
+is the position mayara gives the control in a list, and the order its own viewer shows them in.
+Sort by it within a category if you want the same order.
+
+- Identify a control by its key in `controls`, such as `gain` or `arpaShowAcquiring`. That name is
+  what the stream paths and the REST paths use, and it does not change.
+- Do not store the number or send it. It changes whenever a release adds a control earlier in the
+  list, so `15` may mean one control in this release and another in the next.
+- The server accepts a number where a control name is expected, for example
+  `.../controls/15`. That is a leftover, kept for now, and it carries the same risk: use the name.
+
 ### Enums: look up by value
 
 `descriptions` maps a **value** to its label; it is not an array of positions. `validValues`, when

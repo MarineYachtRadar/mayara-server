@@ -70,6 +70,11 @@ pub fn get_api_version() -> ApiVersion {
 // The order is the one in which we deem the representation is "right"
 // when present as a straight list of controls. This is the same order
 // as shown in the radar page for HALO on NOS MFDs.
+//
+// A control's number is its place in this list and nothing more: clients
+// get it as `id` to sort by, and identify a control by its name. So a new
+// control goes where it belongs in the order, and the numbers of those
+// after it shift.
 pub enum ControlId {
     Power,
     WarmupTime,
@@ -179,7 +184,7 @@ pub enum ControlId {
     AutoStandby,
     Supply12Voltage,
     Supply5Voltage,
-    // Added last, so the numeric ids above stay as they are
+    // Added last, though nothing asks for that: see the note above the enum
     ImageResolution,
     TargetTracking,
     RestoreDefaults,
@@ -4295,6 +4300,9 @@ pub(crate) enum ControlDestination {
 #[derive(Clone, Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ControlDefinition {
+    /// The control's place in a list of controls: a display order, not an
+    /// identifier. It changes when a release adds a control earlier in the
+    /// list. Identify a control by its name, the key it is listed under.
     pub(crate) id: u8,
     #[serde(skip)]
     pub control_id: ControlId,
