@@ -162,8 +162,8 @@ how far the server trusts it:
 
 | `status`    | Meaning                                                                                   |
 | ----------- | ----------------------------------------------------------------------------------------- |
-| `acquiring` | An echo seen three times in a row. No `motion`, no CPA, no alarm. It may be a wave. Only reported while the radar's `arpaShowAcquiring` control is on. |
-| `tracking`  | Confirmed: `motion` and `danger` are filled in, and it can raise a guard-zone alarm.       |
+| `acquiring` | An echo the server picked up itself and has seen three times in a row. No `motion`, no CPA, no alarm. It may be a wave. Only reported while the radar's `arpaShowAcquiring` control is on. |
+| `tracking`  | Confirmed: it has `motion` and can raise a guard-zone alarm. `danger` is there only while own ship's position, course and speed are known. |
 | `lost`      | A confirmed target whose echo is missing. It is removed (`null`) if the echo stays away.   |
 
 **Do not treat the first report of a target ID as a new target to announce.**
@@ -172,7 +172,7 @@ reported while it is still `acquiring`, so that a vessel shows on the display
 several seconds before it is confirmed. The control is off unless a user or a
 client turns it on, per radar, and it is stored; so a client that never sets it
 can still meet acquiring targets. Most acquiring targets
-never are: in a seaway the server reports a new one every few seconds and
+are never confirmed: in a seaway the server reports a new one every few seconds and
 withdraws it (`null`) a few seconds later, without it ever having been
 `tracking` or `lost`. A client that beeps, logs or raises an alarm for every
 new ID will do so a hundred times as often as there are vessels. Instead:
@@ -189,7 +189,8 @@ reported.
 
 A target acquired by hand (`acquisition: "manual"`) is reported from the
 click whatever the control says. It also starts as `acquiring`, until enough
-echoes have followed the click, but it can raise an alarm from the start.
+echoes have followed the click, but unlike the others it may carry `motion`
+and `danger` and can raise an alarm from the start.
 
 **Subscribable path prefixes:**
 
