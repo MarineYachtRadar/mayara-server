@@ -135,8 +135,10 @@ spokes have a fixed number of samples shows less detail for it.
 
 Ranges come from the xHD's own table (1/8 NM to 48 NM). The plotter can only
 choose from that list; the radar then picks whatever it supports that is
-closest. On a radar set to metric ranges the two ladders do not line up, and
-the range ring the plotter draws can be a few percent off. The echoes stay in
+closest. A radar that can range in nautical miles and in kilometres (Furuno)
+takes whichever is closer, and switches its range units to match. On a radar
+whose ranges do not line up with the plotter's, the range ring the plotter
+draws can be a few percent off. The echoes stay in
 the right place regardless — the picture is scaled by the distance the radar
 says its samples cover, not by the range the plotter displays. Switching the
 radar to nautical ranges in Mayara makes the two agree.
@@ -389,8 +391,10 @@ Doppler radar are drawn as strong echoes.
 
 Ranges come from the Quantum's own table, 1/32 NM to 64 NM. The radar picks
 whatever it supports that is closest, and the plotter is told the table range
-nearest to that. On a radar set to metric ranges the two do not line up, and
-the range rings can be off; the echoes stay at their true distance, because
+nearest to that. A radar that can range in nautical miles and in kilometres
+(Furuno) takes whichever is closer, and switches its range units to match. On a
+radar whose ranges do not line up with the plotter's, the range rings can be
+off; the echoes stay at their true distance, because
 every spoke is scaled to the range the plotter was told.
 
 ## What works with which radar
