@@ -297,6 +297,8 @@ pub(crate) struct LandArea {
     pub half_length: f64,
     /// Orientation in radians (angle of the long axis from North)
     pub orientation_rad: f64,
+    /// Cosine and sine of the orientation, which every pixel is turned by
+    orientation_cos_sin: (f64, f64),
 }
 
 impl LandArea {
@@ -306,6 +308,10 @@ impl LandArea {
             half_width: width / 2.0,
             half_length: length / 2.0,
             orientation_rad: orientation_deg * DEG_TO_RAD,
+            orientation_cos_sin: (
+                (orientation_deg * DEG_TO_RAD).cos(),
+                (orientation_deg * DEG_TO_RAD).sin(),
+            ),
         }
     }
 
@@ -778,8 +784,7 @@ impl EmulatorWorld {
         if let Some(land_center) = cache.land_center {
             let dx = point_x - land_center.0;
             let dy = point_y - land_center.1;
-            let cos_o = self.land.orientation_rad.cos();
-            let sin_o = self.land.orientation_rad.sin();
+            let (cos_o, sin_o) = self.land.orientation_cos_sin;
             let local_x = dx * cos_o - dy * sin_o;
             let local_y = dx * sin_o + dy * cos_o;
             if local_x.abs() <= self.land.half_width && local_y.abs() <= self.land.half_length {
@@ -789,6 +794,11 @@ impl EmulatorWorld {
 
         // Check targets - they appear as point targets with some spread
         for boat in boats {
+            // Further along the spoke than the boat is wide, the pixel is
+            // off it whatever lies between them across the spoke.
+            if (distance - boat.along).abs() >= boat.radius {
+                continue;
+            }
             let off = (distance - boat.along).hypot(boat.across);
             if off < boat.radius {
                 let edge = boat.intensity.saturating_sub(ECHO_EDGE_DROP) as f64;
@@ -1115,6 +1125,26 @@ mod tests {
         world.show_test_scenario(false);
         world.update_cache(&own, 1.0, f64::INFINITY);
         assert_eq!(echo_at(&world, land_bearing, land_distance), Echo::NONE);
+    }
+
+    /// The test land lies with its length east to west: it reaches far
+    /// along that line and only a little way across it.
+    #[test]
+    fn the_test_land_lies_along_its_orientation() {
+        const ALONG: f64 = LAND_LENGTH * 0.4;
+        let own = GeoPosition::new(OWN_SHIP.0, OWN_SHIP.1);
+        let mut world = EmulatorWorld::new(own);
+        world.update_cache(&own, 1.0, f64::INFINITY);
+        let echo_from_centre = |east: f64, north: f64| {
+            let (east, north) = (east - LAND_DISTANCE_WEST, north - LAND_DISTANCE_SOUTH);
+            echo_at(&world, east.atan2(north).to_degrees(), east.hypot(north))
+        };
+
+        const { assert!(ALONG > LAND_WIDTH / 2.0) };
+        assert!(echo_from_centre(ALONG, 0.0).intensity > 0);
+        assert!(echo_from_centre(-ALONG, 0.0).intensity > 0);
+        assert_eq!(echo_from_centre(0.0, ALONG), Echo::NONE);
+        assert_eq!(echo_from_centre(0.0, -ALONG), Echo::NONE);
     }
 
     fn mark(bearing_deg: f64, distance: f64, strong: bool) -> Mark {

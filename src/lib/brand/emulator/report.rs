@@ -9,7 +9,7 @@ use super::coast_echo::{COAST_FRAY, CoastEcho, widen_by_beam};
 use super::command::Command;
 use super::land::{Coast, LAND_DEPTH};
 use super::marks;
-use super::receiver::Receiver;
+use super::receiver::{RangeTable, Receiver};
 use super::world::{Echo, EmulatorWorld, TURN_RADIUS, TurnProgress};
 use super::{EMULATOR_RANGES, Geometry, get_initial_position, spoke_step};
 use crate::Cli;
@@ -75,6 +75,9 @@ pub(crate) struct EmulatorReportReceiver {
     doppler_mode: DopplerMode,
     doppler_threshold: f64, // m/s
     receiver: Receiver,
+    /// What the receiver's pixels need of their range, kept from batch to
+    /// batch for as long as the settings and the range scale stay.
+    range_table: Option<RangeTable>,
     last_update: Instant,
     rotation_count: u32,
 }
@@ -141,6 +144,7 @@ impl EmulatorReportReceiver {
             doppler_mode: DopplerMode::None,
             doppler_threshold: DEFAULT_DOPPLER_THRESHOLD,
             receiver: Receiver::default(),
+            range_table: None,
             last_update: Instant::now(),
             rotation_count: 0,
         }
@@ -487,9 +491,28 @@ impl EmulatorReportReceiver {
             self.rotation_count,
         );
 
+        let range_table = self
+            .range_table
+            .take()
+            .filter(|table| {
+                table.is_for(
+                    &self.receiver,
+                    self.meters_per_pixel(),
+                    self.geometry.spoke_len,
+                )
+            })
+            .unwrap_or_else(|| {
+                RangeTable::new(
+                    &self.receiver,
+                    self.meters_per_pixel(),
+                    self.geometry.spoke_len,
+                )
+            });
+
         let mut rotation_ended = false;
         for _ in 0..SPOKES_PER_BATCH {
-            let spoke_data = self.generate_spoke(self.current_spoke, &doppler, &coast_echo);
+            let spoke_data =
+                self.generate_spoke(self.current_spoke, &doppler, &coast_echo, &range_table);
 
             // Heading counted in spokes, matching the convention every
             // brand's normalized `add_spoke` heading uses now.
@@ -515,6 +538,7 @@ impl EmulatorReportReceiver {
             self.current_spoke = new_spoke;
         }
 
+        self.range_table = Some(range_table);
         self.common.send_spoke_message();
         rotation_ended
     }
@@ -524,6 +548,7 @@ impl EmulatorReportReceiver {
         spoke_angle: u16,
         doppler: &DopplerColors,
         coast_echo: &CoastEcho,
+        range_table: &RangeTable,
     ) -> GenericSpoke {
         // Convert spoke angle to world bearing
         // Spoke 0 = boat heading, increases clockwise
@@ -534,7 +559,7 @@ impl EmulatorReportReceiver {
             world: &self.world,
             coast: &self.coast,
             coast_echo,
-            receiver: &self.receiver,
+            receiver: range_table,
             doppler,
             meters_per_pixel: self.meters_per_pixel(),
             spoke_len: self.geometry.spoke_len,
@@ -582,7 +607,7 @@ struct Sweep<'a> {
     world: &'a EmulatorWorld,
     coast: &'a CoastView,
     coast_echo: &'a CoastEcho,
-    receiver: &'a Receiver,
+    receiver: &'a RangeTable,
     doppler: &'a DopplerColors,
     meters_per_pixel: f64,
     spoke_len: usize,
@@ -602,9 +627,7 @@ impl Sweep<'_> {
                 let echo = self.world.echo_fast(sin_b, cos_b, distance, &boats);
                 let land_return = self.coast_echo.at(sin_b, cos_b, distance, land);
                 let echo = with_land(echo, land_return);
-                let shown = self
-                    .receiver
-                    .pixel(echo, distance, spoke, pixel, self.rotation);
+                let shown = self.receiver.pixel(echo, spoke, pixel, self.rotation);
                 self.doppler.pixel(shown)
             })
             .collect()
@@ -1013,7 +1036,7 @@ mod tests {
             world: &world,
             coast: &view,
             coast_echo: &echo,
-            receiver: &receiver,
+            receiver: &RangeTable::new(&receiver, mpp, SPOKE_LEN),
             doppler: &doppler,
             meters_per_pixel: mpp,
             spoke_len: SPOKE_LEN,
