@@ -273,6 +273,10 @@ impl Persistence {
             debug!("persistence disabled in pcap replay mode");
             return Self::disabled(None);
         }
+        if crate::radar::uses_tokio_spoke_clock() {
+            debug!("persistence disabled on a test's clock");
+            return Self::disabled(None);
+        }
         // A unit test that stores a radar must not write into the settings
         // of whoever runs the tests.
         if cfg!(test) {

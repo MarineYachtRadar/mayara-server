@@ -9,6 +9,9 @@
 //! soon a target is confirmed and how well it follows a fast or a turning
 //! boat, not how it copes with clutter.
 //!
+//! No settings are read or stored, so a scenario file sets every control it
+//! depends on: without a guard zone of its own it tracks nothing.
+//!
 //! One scenario to a test file: the clock the spokes are stamped by is set
 //! once for the process, from the runtime of the test that sets it.
 
@@ -16,6 +19,8 @@
 #[allow(dead_code)]
 #[path = "rig.rs"]
 mod rig;
+
+pub(crate) use rig::set;
 
 use mayara::Cli;
 use mayara::brand::emulator_truth;
