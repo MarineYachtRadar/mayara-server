@@ -1790,7 +1790,11 @@ class PPI {
     ctx.fill();
     ctx.strokeStyle = color;
     ctx.lineWidth = 2;
+    // Broken while the target is still being acquired: it has no course or
+    // speed yet, and may prove to be no vessel
+    if (target.status === "acquiring") ctx.setLineDash([3, 3]);
     ctx.stroke();
+    ctx.setLineDash([]);
 
     // Draw velocity vector if we have motion data
     if (target.motion && target.status === "tracking") {

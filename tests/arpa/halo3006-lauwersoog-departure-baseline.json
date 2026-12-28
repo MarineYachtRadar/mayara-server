@@ -1,5 +1,5 @@
 {
-  "all.ids_broadcast": 4.0,
+  "all.ids_broadcast": 439.0,
   "false.track_ids": 3.0,
   "false.track_seconds": 85.486,
   "land.max_sog_ms": 6.996857237078773,
@@ -10,6 +10,7 @@
   "monnik.position_error_m": 99.35280442357357,
   "monnik.settled_cog_error_deg": 2.7226803450062627,
   "monnik.settled_sog_error_ms": 0.23635267186586173,
+  "monnik.shown_delay_s": 199.773,
   "monnik.sog_error_at_promotion_ms": 2.050933040154208,
   "monnik.track_ids": 1.0,
   "own_ship.track_ids": 0.0
