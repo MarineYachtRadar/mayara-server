@@ -1212,6 +1212,10 @@ pub(crate) struct NavigationData {
     motion_source: SourceLock,
 }
 
+/// How much of a line an error about it quotes: a whole sentence as the
+/// standard has it, and no more of a longer line.
+const MAX_QUOTED_SENTENCE: usize = 82;
+
 /// More devices than a boat has, so the parsers kept for them stay bounded
 /// however many addresses send.
 const MAX_SENDER_PARSERS: usize = 64;
@@ -2268,7 +2272,12 @@ impl NavigationData {
             }
             None => self.nmea_parser.as_mut().unwrap(),
         };
-        let sentence_error = |e: String| RadarError::ParseNmea0183(format!("{s}: {e}"));
+        // Only the start of a line is quoted: one that is refused for its
+        // length must not fill the log.
+        let sentence_error = |e: String| {
+            let quoted: String = s.chars().take(MAX_QUOTED_SENTENCE).collect();
+            RadarError::ParseNmea0183(format!("{quoted}: {e}"))
+        };
 
         match parser.parse(s) {
             Ok(Sentence::Rmc(rmc)) => {
@@ -3623,6 +3632,16 @@ mod tests {
             .find(|value| value["path"] == "navigation.speedOverGround")
             .unwrap();
         assert!(speed["value"].is_null());
+    }
+
+    #[test]
+    fn a_refused_line_is_quoted_only_in_part() {
+        let _globals = nav_globals();
+        let line = format!("!AIVDM,1,1,,A,{},0", "5".repeat(10 * MAX_QUOTED_SENTENCE));
+
+        let error = nmea0183_receiver().parse_nmea0183(&line).unwrap_err();
+
+        assert!(error.to_string().len() < 3 * MAX_QUOTED_SENTENCE, "{error}");
     }
 
     #[test]

@@ -172,6 +172,7 @@ impl Parser {
             .ok_or_else(|| Error::Invalid("no sentence found".to_string()))?;
         let sentence = &line[start..];
         if sentence.len() > MAX_SENTENCE_LENGTH {
+            self.forget_ais_message_of(sentence);
             return Err(Error::Invalid(format!(
                 "sentence of {} characters is too long",
                 sentence.len()
@@ -200,6 +201,30 @@ impl Parser {
             (true, "VDO") => self.ais(&fields, true, now),
             _ => Err(Error::Unsupported),
         }
+    }
+
+    /// Drop the parts that wait for the AIS message `sentence` says it is a
+    /// part of. A sentence that is not read still marks a next message
+    /// under its key, so what waited there must not be completed.
+    fn forget_ais_message_of(&mut self, sentence: &str) {
+        const COUNT: usize = 1;
+        const SEQUENCE: usize = 3;
+        const CHANNEL: usize = 4;
+        let head: Vec<&str> = sentence.split(',').take(CHANNEL + 1).collect();
+        if head.len() <= CHANNEL || !head[0].starts_with('!') || head[COUNT] == "1" {
+            return;
+        }
+        let own_vessel = match formatter(&head[0][1..]) {
+            "VDM" => false,
+            "VDO" => true,
+            _ => return,
+        };
+        let key = AisPartsKey {
+            own_vessel,
+            sequence: head[SEQUENCE].to_string(),
+            channel: head[CHANNEL].to_string(),
+        };
+        self.ais_parts.retain(|message| message.key != key);
     }
 
     fn ais(&mut self, fields: &[&str], own_vessel: bool, now: Instant) -> Result<Sentence, Error> {
@@ -940,6 +965,16 @@ mod tests {
             Err(Error::Invalid(_))
         ));
         assert!(parser.ais_parts.is_empty());
+    }
+
+    #[test]
+    fn a_part_too_long_to_read_ends_the_message_that_waited_under_its_key() {
+        let too_long = format!("!AIVDM,2,1,1,A,{},0", "5".repeat(MAX_SENTENCE_LENGTH));
+        let mut parser = Parser::new();
+
+        assert_eq!(parser.parse(STATIC_DATA_PARTS[0]), Ok(Sentence::AisPart));
+        assert!(matches!(parser.parse(&too_long), Err(Error::Invalid(_))));
+        assert_eq!(parser.parse(STATIC_DATA_PARTS[1]), Ok(Sentence::AisPart));
     }
 
     #[test]
