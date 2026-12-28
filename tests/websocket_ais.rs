@@ -296,11 +296,16 @@ fn a_vessel_without_a_speed_says_so() {
 
     let json = serde_json::to_value(delta.build().expect("delta")).unwrap();
 
-    let speed = delta_values(&json)
+    // Read from the delta itself: a value that is left out must not pass
+    // for a null one.
+    let speed = json["updates"]
+        .as_array()
         .into_iter()
-        .find(|(path, _)| path == "navigation.speedOverGround")
-        .map(|(_, value)| value);
-    assert_eq!(speed, Some(Value::Null));
+        .flatten()
+        .flat_map(|update| update["values"].as_array().into_iter().flatten())
+        .find(|value| value["path"] == "navigation.speedOverGround")
+        .expect("the speed is in the delta");
+    assert_eq!(speed.get("value"), Some(&Value::Null));
 }
 
 #[test]
