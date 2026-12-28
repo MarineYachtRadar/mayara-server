@@ -806,6 +806,8 @@ pub(crate) fn clear_own_ship_nav() {
         return;
     }
     set_heading_true(None, "disconnect");
+    // What a true heading may be derived from goes with it.
+    set_heading_magnetic(None, "disconnect");
     set_position(None, None, "disconnect");
     set_cog(None);
     set_sog(None);
@@ -4283,12 +4285,31 @@ mod tests {
     #[test]
     fn a_true_heading_ages_on_its_own() {
         let _globals = nav_globals();
+        let now = std::time::Instant::now();
+        let stale = now
+            .checked_sub(Duration::from_secs(NAV_STALE_AFTER_SECS))
+            .expect("the machine has been up for longer than this");
         set_heading_true(Some(1.5), "signalk");
         assert_eq!(external_heading_true(), Some(1.5));
 
+        set_heading_true_seen(Some(1.5), "signalk", stale);
         set_position(Some(32.95), Some(129.10), "signalk");
-        let later = std::time::Instant::now() + Duration::from_secs(NAV_STALE_AFTER_SECS);
-        assert_eq!(external_heading_true_at(later), None);
+        assert_eq!(external_heading_true_at(now), None);
+    }
+
+    /// A source that comes back with its variation first must not bring
+    /// back the heading of before it went away.
+    #[test]
+    fn a_disconnected_source_takes_its_magnetic_heading_along() {
+        let _globals = nav_globals();
+        set_heading_magnetic(Some(1.0), "signalk");
+        set_magnetic_variation(Some(0.5));
+        assert_eq!(external_heading_true(), Some(1.5));
+
+        clear_own_ship_nav();
+        set_magnetic_variation(Some(0.5));
+
+        assert_eq!(external_heading_true(), None);
     }
 
     /// A variation that keeps coming in must not keep alive the heading
