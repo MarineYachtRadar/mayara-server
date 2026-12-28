@@ -40,8 +40,7 @@ axum-core = "0.5.6"
 base64 = "0.23.0"
 bitflags = "2.11.1"
 # `bits` is on for the Furuno spoke frame headers, whose fields are bit runs
-# inside little-endian bytes rather than whole bytes. It costs no new
-# dependency: bitvec is already in the tree, by way of nmea-parser.
+# inside little-endian bytes rather than whole bytes.
 deku = { version = "0.21.0", default-features = false, features = ["std", "bits"] }
 bytes = "1"
 jiff = { version = "1.1", features = ["serde"] }
@@ -73,7 +72,6 @@ nalgebra = { version = "0.35.0", features = ["std", "macros", "convert-mint", "r
 ndarray = "0.17.2"
 network-interface = "2.0.5"
 nix = { version = "0.32.0", features = ["net", "socket"] }
-nmea-parser = { git = "https://github.com/keesverruijt/nmea-parser", "branch" = "position_precision" }
 num-derive = "0.5.1"
 num-traits = "0.2.19"
 once_cell = "1.21.4"
