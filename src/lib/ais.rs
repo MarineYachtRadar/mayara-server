@@ -12,8 +12,18 @@ use tokio::sync::broadcast;
 
 use crate::stream::SignalKDelta;
 
-/// Silence after which a vessel is dropped from the store (3 minutes)
-const AIS_TIMEOUT: Duration = Duration::from_secs(180);
+/// Silence after which a vessel under way is dropped from the store. It
+/// reports its position every 30 s or more often.
+const AIS_TIMEOUT_UNDER_WAY: Duration = Duration::from_secs(180);
+
+/// Silence after which a vessel that lies still, or whose speed is not
+/// known, is dropped from the store. It reports its position only every
+/// 3 minutes, so this lets one report go missing.
+const AIS_TIMEOUT_SLOW: Duration = Duration::from_secs(420);
+
+/// The speed in m/s (3 kn) from which every class of AIS transponder
+/// reports as a vessel under way.
+const UNDER_WAY_SPEED: f64 = 3.0 * 1852.0 / 3600.0;
 
 /// GPS position
 #[derive(Clone, Serialize, Debug, PartialEq)]
@@ -112,6 +122,15 @@ impl AisVessel {
             cog: None,
             sog: None,
             last_update: Instant::now(),
+        }
+    }
+
+    /// How long this vessel may stay silent before it is dropped: as long
+    /// as its speed lets it go without reporting, and some reports more.
+    fn timeout(&self) -> Duration {
+        match self.sog {
+            Some(sog) if sog >= UNDER_WAY_SPEED => AIS_TIMEOUT_UNDER_WAY,
+            _ => AIS_TIMEOUT_SLOW,
         }
     }
 
@@ -374,7 +393,8 @@ impl AisVesselStore {
         vessels.values().map(AisVesselApi::from).collect()
     }
 
-    /// Drop vessels whose updates have stopped for longer than [`AIS_TIMEOUT`].
+    /// Drop vessels whose updates have stopped for longer than their speed
+    /// allows; see [`AisVessel::timeout`].
     ///
     /// Nothing is broadcast: Signal K has no "lost" delta, so a client ages a
     /// vessel out when its updates stop. Emitting one here would be worse than
@@ -388,14 +408,19 @@ impl AisVesselStore {
     ///
     /// Returns the number of vessels dropped.
     pub fn check_timeouts(&self) -> usize {
-        let now = Instant::now();
+        self.check_timeouts_at(Instant::now())
+    }
+
+    fn check_timeouts_at(&self, now: Instant) -> usize {
         let mut vessels = match self.vessels.write() {
             Ok(v) => v,
             Err(_) => return 0,
         };
 
         let before = vessels.len();
-        vessels.retain(|_, vessel| now.duration_since(vessel.last_update) <= AIS_TIMEOUT);
+        vessels.retain(|_, vessel| {
+            now.saturating_duration_since(vessel.last_update) <= vessel.timeout()
+        });
         before - vessels.len()
     }
 
@@ -413,7 +438,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// How far past [`AIS_TIMEOUT`] a test backdates a vessel to put it
+    /// How far past its timeout a test looks at a vessel to put it
     /// unambiguously beyond the timeout.
     const TIMEOUT_MARGIN: Duration = Duration::from_secs(1);
 
@@ -773,19 +798,58 @@ mod tests {
         store.update("vessels.urn:mrn:imo:mmsi:111111111", &updates);
         store.update("vessels.urn:mrn:imo:mmsi:222222222", &updates);
 
-        // Age one past the timeout so the next sweep drops it
-        {
-            let mut vessels = store.vessels.write().unwrap();
-            let vessel = vessels.get_mut("111111111").unwrap();
-            vessel.last_update = Instant::now()
-                .checked_sub(AIS_TIMEOUT + TIMEOUT_MARGIN)
-                .expect("backdate");
-        }
-        assert_eq!(store.check_timeouts(), 1);
+        // Renew one after the other has passed its timeout, so the next
+        // sweep drops only that one
+        let later = Instant::now() + AIS_TIMEOUT_SLOW + TIMEOUT_MARGIN;
+        store
+            .vessels
+            .write()
+            .unwrap()
+            .get_mut("222222222")
+            .unwrap()
+            .last_update = later;
+        assert_eq!(store.check_timeouts_at(later), 1);
 
         let active = store.get_all_active();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].mmsi, "222222222");
+    }
+
+    /// A vessel at anchor reports every three minutes, a vessel under way
+    /// every half minute at most: each is kept as long as fits its speed.
+    #[test]
+    fn a_vessel_is_kept_as_long_as_its_speed_lets_it_stay_silent() {
+        let (tx, _rx) = broadcast::channel(16);
+        let store = AisVesselStore::new(tx);
+        let report = |sog: Option<f64>| {
+            let mut values = vec![json!({
+                "path": "navigation.position",
+                "value": {"latitude": 52.0, "longitude": 4.0}
+            })];
+            if let Some(sog) = sog {
+                values.push(json!({"path": "navigation.speedOverGround", "value": sog}));
+            }
+            json!([{ "values": values }])
+        };
+        store.update("vessels.urn:mrn:imo:mmsi:111111111", &report(Some(5.0)));
+        store.update("vessels.urn:mrn:imo:mmsi:222222222", &report(Some(0.1)));
+        store.update("vessels.urn:mrn:imo:mmsi:333333333", &report(None));
+        let reported = Instant::now();
+        let silent_for = |silence: Duration| {
+            store.check_timeouts_at(reported + silence);
+            let mut kept: Vec<String> =
+                store.get_all_active().into_iter().map(|v| v.mmsi).collect();
+            kept.sort();
+            kept
+        };
+
+        assert_eq!(silent_for(AIS_TIMEOUT_UNDER_WAY - TIMEOUT_MARGIN).len(), 3);
+        assert_eq!(
+            silent_for(AIS_TIMEOUT_UNDER_WAY + TIMEOUT_MARGIN),
+            ["222222222", "333333333"]
+        );
+        assert_eq!(silent_for(AIS_TIMEOUT_SLOW - TIMEOUT_MARGIN).len(), 2);
+        assert!(silent_for(AIS_TIMEOUT_SLOW + TIMEOUT_MARGIN).is_empty());
     }
 
     /// A vessel that stops reporting is dropped silently. Signal K has no
@@ -805,19 +869,17 @@ mod tests {
         }]);
         store.update("vessels.urn:mrn:imo:mmsi:111111111", &updates);
 
-        // Backdate the vessel past the timeout, and drain the delta the
-        // initial update queued so only a timeout broadcast could remain.
-        {
-            let mut vessels = store.vessels.write().unwrap();
-            let vessel = vessels.get_mut("111111111").unwrap();
-            vessel.last_update = Instant::now()
-                .checked_sub(AIS_TIMEOUT + TIMEOUT_MARGIN)
-                .expect("backdate");
-        }
+        // Drain the delta the initial update queued so only a timeout
+        // broadcast could remain.
         store.flush_pending_broadcasts();
         while rx.try_recv().is_ok() {}
 
-        assert_eq!(store.check_timeouts(), 1, "the vessel should time out");
+        let later = Instant::now() + AIS_TIMEOUT_SLOW + TIMEOUT_MARGIN;
+        assert_eq!(
+            store.check_timeouts_at(later),
+            1,
+            "the vessel should time out"
+        );
         assert!(
             store.get_all_active().is_empty(),
             "the vessel should be dropped from the store"
