@@ -52,6 +52,29 @@ const ECHO_EDGE_DROP: u8 = 2;
 
 /// Radar return radius of a navigation mark in meters
 const MARK_RADIUS: f64 = 3.0;
+
+/// Radius of a speck: a patch of echo as a breaking wave gives, there for
+/// a few rotations and then gone. A tracker starts acquiring one, and
+/// should never come to track it.
+const SPECK_RADIUS: f64 = 12.0;
+/// How long a speck shows: four or five rotations of 2.5 s, enough to be
+/// shown as acquiring and too few to be confirmed.
+const SPECK_LIFE_SECS: f64 = 11.0;
+/// A new speck appears this often, so two are in view most of the time.
+const SPECK_INTERVAL_SECS: f64 = 5.0;
+/// Where specks appear, in meters east and north of own ship at that
+/// moment, one after the other. All lie north-west, clear of the lanes
+/// the boats sail, and each is well away from the one before it.
+const SPECK_OFFSETS: [(f64, f64); 8] = [
+    (-420.0, 440.0),
+    (-560.0, 100.0),
+    (-330.0, 540.0),
+    (-620.0, 20.0),
+    (-520.0, 480.0),
+    (-470.0, 150.0),
+    (-380.0, 620.0),
+    (-680.0, 90.0),
+];
 /// A buoy's return, well below a ship's
 const STRONG_MARK_INTENSITY: u8 = 11;
 /// A beacon on a stake or a withy, barely above the noise
@@ -202,6 +225,14 @@ impl AisEcho {
             report: [position.latitude, position.longitude, course, speed],
         })
     }
+}
+
+/// A patch of echo that lasts a few rotations; see [`SPECK_RADIUS`]
+#[derive(Clone, Debug)]
+pub(crate) struct Speck {
+    position: GeoPosition,
+    /// The world's clock when it appeared, in seconds
+    born: f64,
 }
 
 /// A static buoy (small radar target)
@@ -417,6 +448,12 @@ pub(crate) struct EmulatorWorld {
     pub circling_target: CirclingTarget,
     /// Static buoys
     pub buoys: Vec<Buoy>,
+    /// Specks now showing
+    specks: Vec<Speck>,
+    /// How many specks have appeared since the scenario was laid out
+    specks_started: usize,
+    /// Seconds the scenario has run
+    clock: f64,
     /// Whether the boats, land and buoys above show. They are placed around
     /// the emulator's own boat, so they only fit while it sails that boat.
     test_scenario: bool,
@@ -525,6 +562,9 @@ impl EmulatorWorld {
             fast_targets,
             circling_target,
             buoys,
+            specks: Vec::new(),
+            specks_started: 0,
+            clock: 0.0,
             test_scenario: true,
             ais: Vec::new(),
             marks: Vec::new(),
@@ -547,8 +587,24 @@ impl EmulatorWorld {
         for echo in &mut self.ais {
             echo.target.update(elapsed_secs);
         }
+        self.clock += elapsed_secs;
+        let now = self.clock;
+        self.specks
+            .retain(|speck| now - speck.born < SPECK_LIFE_SECS);
         // Invalidate cache when positions change
         self.cache = None;
+    }
+
+    /// Let the specks that are due appear, around own ship where it now is.
+    fn start_specks(&mut self, boat_pos: &GeoPosition) {
+        while self.specks_started as f64 * SPECK_INTERVAL_SECS <= self.clock {
+            let (east, north) = SPECK_OFFSETS[self.specks_started % SPECK_OFFSETS.len()];
+            self.specks.push(Speck {
+                position: boat_pos.position_from_bearing(east.atan2(north), east.hypot(north)),
+                born: self.specks_started as f64 * SPECK_INTERVAL_SECS,
+            });
+            self.specks_started += 1;
+        }
     }
 
     /// The test scenario's boats as they now are; none while it is hidden.
@@ -685,6 +741,7 @@ impl EmulatorWorld {
     pub(crate) fn update_cache(&mut self, boat_pos: &GeoPosition, min_radius: f64, reach: f64) {
         const METERS_PER_DEGREE_LAT: f64 = 111_320.0;
 
+        self.start_specks(boat_pos);
         let lat_rad = boat_pos.lat().to_radians();
         let meters_per_degree_lon = METERS_PER_DEGREE_LAT * lat_rad.cos();
 
@@ -730,6 +787,24 @@ impl EmulatorWorld {
             })
         });
 
+        let now = self.clock;
+        let speck_radius = SPECK_RADIUS.max(min_radius);
+        let specks = self
+            .specks
+            .iter()
+            .filter(|speck| now - speck.born < SPECK_LIFE_SECS)
+            .map(|speck| {
+                let (x, y) = to_local(&speck.position);
+                LocalBoat {
+                    x,
+                    y,
+                    vx: 0.0,
+                    vy: 0.0,
+                    radius: speck_radius,
+                    intensity: BOAT_INTENSITY,
+                }
+            });
+
         self.cache = Some(if self.test_scenario {
             let circling = &self.circling_target;
             LocalCache {
@@ -746,6 +821,7 @@ impl EmulatorWorld {
                         circling.angular_velocity * circling.radius,
                         TARGET_RADIUS,
                     )))
+                    .chain(specks)
                     .chain(ais)
                     .chain(marks)
                     .collect(),
@@ -971,6 +1047,28 @@ mod tests {
         assert!((north_heading_south.closing_speed() - speed).abs() < 1e-9);
         assert!((north_heading_north.closing_speed() + speed).abs() < 1e-9);
         assert!(north_heading_east.closing_speed().abs() < 1e-9);
+    }
+
+    /// A speck is there for a few rotations, long enough to start a target
+    /// and too short to have it confirmed, and then it is gone.
+    #[test]
+    fn a_speck_shows_for_a_few_rotations_and_is_gone() {
+        let own = GeoPosition::new(OWN_SHIP.0, OWN_SHIP.1);
+        let mut world = EmulatorWorld::new(own);
+        let (east, north) = SPECK_OFFSETS[0];
+        let mut echo_after = |seconds: f64| {
+            world.update(seconds);
+            world.update_cache(&own, 1.0, f64::INFINITY);
+            world.get_intensity(&own, east.atan2(north), east.hypot(north))
+        };
+
+        let strong = BOAT_INTENSITY - ECHO_EDGE_DROP;
+        assert!(echo_after(0.0) >= strong, "as it appears");
+        assert!(
+            echo_after(SPECK_LIFE_SECS - 0.5) >= strong,
+            "late in its life"
+        );
+        assert_eq!(echo_after(1.0), 0, "after its life");
     }
 
     const OWN_SHIP: (f64, f64) = (53.2, 5.3);
