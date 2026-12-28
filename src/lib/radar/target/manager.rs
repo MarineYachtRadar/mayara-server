@@ -2,7 +2,7 @@
 //!
 //! Manages target trackers based on merge mode (single shared tracker vs per-radar trackers).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::f64::consts::TAU;
 use std::time::{Duration, Instant};
 
@@ -190,6 +190,9 @@ pub struct TrackerManager {
     missing_inputs: HashMap<String, MissingInputs>,
     /// What each radar's "Show acquiring targets" control last said
     show_acquiring: HashMap<String, bool>,
+    /// The radars that feed the shared tracker. Its targets belong to all
+    /// of them alike, so each target is reported under every one.
+    merged_radars: BTreeSet<String>,
 }
 
 impl TrackerManager {
@@ -216,6 +219,7 @@ impl TrackerManager {
             guard_zone_alarm: HashMap::new(),
             missing_inputs: HashMap::new(),
             show_acquiring: HashMap::new(),
+            merged_radars: BTreeSet::new(),
         };
 
         (manager, command_tx)
@@ -337,6 +341,7 @@ impl TrackerManager {
                 tracking_requested,
                 show_acquiring,
             } => {
+                self.join_merged_tracker(&radar_key);
                 self.follow_show_acquiring(&radar_key, show_acquiring);
                 self.report_inputs(&radar_key, missing, tracking_requested);
             }
@@ -443,6 +448,46 @@ impl TrackerManager {
         }
     }
 
+    /// Note that `radar_key` feeds the shared tracker, if there is one.
+    fn join_merged_tracker(&mut self, radar_key: &str) {
+        if self.merge_mode && !self.merged_radars.contains(radar_key) {
+            self.merged_radars.insert(radar_key.to_string());
+        }
+    }
+
+    /// Tell clients of targets: `Some` as each now is, `None` when it is
+    /// gone. A radar with its own tracker reports its targets under its own
+    /// path. A shared tracker's targets belong to every radar that feeds
+    /// it, and a client watches one radar's path: so each is reported, and
+    /// taken away again, under all of them.
+    fn send_targets(&self, radar_key: &str, targets: Vec<(u64, Option<ArpaTargetApi>)>) {
+        if targets.is_empty() {
+            return;
+        }
+        let own = [radar_key];
+        let radars: Vec<&str> = if self.merge_mode {
+            self.merged_radars
+                .iter()
+                .map(String::as_str)
+                .chain(
+                    own.into_iter()
+                        .filter(|key| !self.merged_radars.contains(*key)),
+                )
+                .collect()
+        } else {
+            own.to_vec()
+        };
+        let mut delta = SignalKDelta::new();
+        for radar in radars.iter().filter(|key| !key.is_empty()) {
+            for (id, target) in &targets {
+                delta.add_target_update(radar, *id, target.clone());
+            }
+        }
+        if let Err(e) = self.sk_client_tx.send(delta) {
+            log::trace!("Failed to broadcast targets of {radar_key}: {e}");
+        }
+    }
+
     /// Follow a radar's "Show acquiring targets" control. Radars that share
     /// a tracker show acquiring targets when any of them asks for it. When
     /// it is turned off, clients are told to forget the acquiring targets
@@ -468,6 +513,7 @@ impl TrackerManager {
 
     /// Process a blob message
     pub fn process_blob(&mut self, msg: BlobMessage) {
+        self.join_merged_tracker(&msg.radar_key);
         self.follow_show_acquiring(&msg.radar_key, msg.context.show_acquiring);
         let ctx = &msg.context;
 
@@ -530,6 +576,7 @@ impl TrackerManager {
         // Only broadcast immediately when a target is first promoted to tracking.
         // All other updates are batched and sent once per revolution to avoid flooding.
         let mut promoted_in_zone = None;
+        let mut promoted = None;
         if let ProcessResult::Promoted(target_id) = result
             && let Some(target) = tracker.get_target_mut(target_id)
         {
@@ -559,12 +606,13 @@ impl TrackerManager {
                     zone
                 );
             }
-            let target_api = active_target_to_api(target, radar_position.as_ref());
-            let mut delta = SignalKDelta::new();
-            delta.add_target_update(&msg.radar_key, target_id, Some(target_api));
-            if let Err(e) = self.sk_client_tx.send(delta) {
-                log::trace!("Failed to broadcast promoted target: {}", e);
-            }
+            promoted = Some((
+                target_id,
+                active_target_to_api(target, radar_position.as_ref()),
+            ));
+        }
+        if let Some((target_id, target_api)) = promoted {
+            self.send_targets(&msg.radar_key, vec![(target_id, Some(target_api))]);
         }
 
         // Alarm on promotion rather than on first acquisition: a target
@@ -644,6 +692,7 @@ impl TrackerManager {
     /// delete timeouts, deduplication and the per-revolution broadcast all
     /// keep running through a sweep that produced no echoes at all.
     pub fn process_revolution(&mut self, radar_key: &str, radar_position: Option<GeoPosition>) {
+        self.join_merged_tracker(radar_key);
         if self.merge_mode && !self.drives_merged_clock(radar_key) {
             return;
         }
@@ -705,6 +754,7 @@ impl TrackerManager {
     /// Process a MARPA request (manual target acquisition from user click)
     /// MARPA targets are immediately added as active (no acquisition phase needed)
     pub fn process_marpa(&mut self, request: MarpaRequest) -> u64 {
+        self.join_merged_tracker(&request.radar_key);
         log::info!(
             "MARPA acquisition at ({:.6}, {:.6}) for radar {}",
             request.position.lat(),
@@ -734,16 +784,10 @@ impl TrackerManager {
         let target_id = tracker.add_active_target(&candidate);
 
         // Broadcast the new target
-        if let Some(target) = tracker.get_target(target_id) {
-            let target_api = active_target_to_api(target, request.radar_position.as_ref());
-
-            let mut delta = SignalKDelta::new();
-            delta.add_target_update(&request.radar_key, target_id, Some(target_api));
-
-            if let Err(e) = self.sk_client_tx.send(delta) {
-                log::trace!("Failed to broadcast MARPA target update: {}", e);
-            }
-        }
+        let target_api = tracker
+            .get_target(target_id)
+            .map(|target| active_target_to_api(target, request.radar_position.as_ref()));
+        self.send_targets(&request.radar_key, vec![(target_id, target_api)]);
 
         target_id
     }
@@ -957,35 +1001,21 @@ impl TrackerManager {
             self.sk_client_tx.receiver_count()
         );
 
-        let mut delta = SignalKDelta::new();
-        for (id, api) in targets {
-            delta.add_target_update(radar_key, id, Some(api));
-        }
-
-        if let Err(e) = self.sk_client_tx.send(delta) {
-            log::trace!("Failed to broadcast batched target update: {}", e);
-        }
+        let targets = targets
+            .into_iter()
+            .map(|(id, api)| (id, Some(api)))
+            .collect();
+        self.send_targets(radar_key, targets);
     }
 
     /// Broadcast a lost status update to SignalK
     fn broadcast_lost_update(&self, target_id: u64, radar_key: &str, target_api: ArpaTargetApi) {
-        let mut delta = SignalKDelta::new();
-        delta.add_target_update(radar_key, target_id, Some(target_api));
-
-        if let Err(e) = self.sk_client_tx.send(delta) {
-            log::trace!("Failed to broadcast lost status update: {}", e);
-        }
+        self.send_targets(radar_key, vec![(target_id, Some(target_api))]);
     }
 
-    /// Broadcast a deletion (null target) to SignalK
+    /// Broadcast a target deletion to SignalK
     fn broadcast_deletion(&self, target_id: u64, radar_key: &str) {
-        let mut delta = SignalKDelta::new();
-        delta.add_target_update(radar_key, target_id, None);
-
-        if let Err(e) = self.sk_client_tx.send(delta) {
-            log::trace!("Failed to broadcast target deletion: {}", e);
-        }
-
+        self.send_targets(radar_key, vec![(target_id, None)]);
         log::info!("Broadcast deletion for target {}", target_id);
     }
 }
@@ -2190,6 +2220,34 @@ mod tests {
             "clear_all_targets should end with a clear: {:?}",
             states
         );
+    }
+
+    /// Radars that share a tracker share its targets, and a client watches
+    /// one radar's path. Whichever radar saw a target or counts the
+    /// revolutions, each radar's client hears of it and hears when it goes.
+    #[test]
+    fn a_merged_target_comes_and_goes_under_every_radars_path() {
+        let (mut manager, rx) = make_test_manager_with_rx_mode(true);
+        // nav1 counts the revolutions; nav2 sees the target
+        manager.process_revolution("nav1", None);
+        feed_guard_zone_target(&mut manager, "nav2", 0, 1, PROMOTING_HITS);
+        manager.process_revolution("nav1", None);
+        let target_id = first_target_id(&manager, "nav2");
+        assert!(manager.delete_target("nav2", target_id));
+
+        let sent: Vec<String> = drain_sk_deltas(rx)
+            .iter()
+            .map(|delta| serde_json::to_string(delta).unwrap())
+            .collect();
+        for radar in ["nav1", "nav2"] {
+            let path = format!("radars.{radar}.targets.{target_id}");
+            let told = |gone: bool| {
+                sent.iter()
+                    .any(|delta| delta.contains(&path) && delta.contains("\"value\":null") == gone)
+            };
+            assert!(told(false), "{radar} is not told of the target: {sent:?}");
+            assert!(told(true), "{radar} is not told it is gone: {sent:?}");
+        }
     }
 
     #[test]
