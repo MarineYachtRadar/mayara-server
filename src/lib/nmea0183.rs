@@ -121,9 +121,8 @@ pub(crate) struct Parser {
 #[derive(Debug)]
 struct AisParts {
     key: AisPartsKey,
-    count: u8,
-    received: u8,
-    payload: String,
+    /// The payload and fill bits of each part, by its place in the message.
+    parts: Vec<Option<(String, usize)>>,
 }
 
 /// What tells the multi-sentence messages of one device apart.
@@ -134,9 +133,9 @@ struct AisPartsKey {
     channel: String,
 }
 
-/// How many AIS messages may be waiting for their later parts at once. A
+/// How many AIS messages may be waiting for the rest of their parts at once. A
 /// receiver interleaves at most one per channel; the rest is headroom for
-/// messages whose last part was lost.
+/// messages that lost a part.
 const MAX_AIS_MESSAGES_IN_PARTS: usize = 8;
 /// The most sentences one AIS message is sent in; the sentence format has
 /// one digit for it.
@@ -194,8 +193,9 @@ impl Parser {
             )));
         }
         let payload = field(fields, PAYLOAD);
+        let fill = fill_bits(fields, FILL_BITS)?;
         if count == 1 {
-            return ais_message(payload, fill_bits(fields, FILL_BITS)?, own_vessel);
+            return ais_message(payload, fill, own_vessel);
         }
 
         let key = AisPartsKey {
@@ -203,40 +203,42 @@ impl Parser {
             sequence: field(fields, SEQUENCE).to_string(),
             channel: field(fields, CHANNEL).to_string(),
         };
-        let waiting = self.ais_parts.iter().position(|parts| parts.key == key);
-        if number == 1 {
-            // A first part starts afresh: whatever waited under this key
-            // lost its later parts.
-            if let Some(waiting) = waiting {
-                self.ais_parts.remove(waiting);
-            }
+        let place = usize::from(number - 1);
+        // The parts of a message may come in any order. A part that does
+        // not fit what waits under its key, or that is already there,
+        // belongs to a next message: what waited lost a part.
+        let waiting = self
+            .ais_parts
+            .iter()
+            .position(|message| message.key == key)
+            .filter(|&waiting| {
+                let parts = &self.ais_parts[waiting].parts;
+                let fits = parts.len() == usize::from(count) && parts[place].is_none();
+                if !fits {
+                    self.ais_parts.remove(waiting);
+                }
+                fits
+            });
+        let waiting = waiting.unwrap_or_else(|| {
             if self.ais_parts.len() >= MAX_AIS_MESSAGES_IN_PARTS {
                 self.ais_parts.pop_front();
             }
             self.ais_parts.push_back(AisParts {
                 key,
-                count,
-                received: 1,
-                payload: payload.to_string(),
+                parts: vec![None; usize::from(count)],
             });
-            return Ok(Sentence::AisPart);
-        }
-        // A later part without the ones before it completes nothing.
-        let Some(waiting) = waiting else {
-            return Ok(Sentence::AisPart);
-        };
-        let parts = &mut self.ais_parts[waiting];
-        if parts.count != count || parts.received + 1 != number {
-            self.ais_parts.remove(waiting);
-            return Ok(Sentence::AisPart);
-        }
-        parts.payload.push_str(payload);
-        parts.received = number;
-        if number < count {
+            self.ais_parts.len() - 1
+        });
+        self.ais_parts[waiting].parts[place] = Some((payload.to_string(), fill));
+        if self.ais_parts[waiting].parts.iter().any(Option::is_none) {
             return Ok(Sentence::AisPart);
         }
         let complete = self.ais_parts.remove(waiting).expect("found above");
-        ais_message(&complete.payload, fill_bits(fields, FILL_BITS)?, own_vessel)
+        let parts: Vec<(String, usize)> = complete.parts.into_iter().flatten().collect();
+        let payload: String = parts.iter().map(|(payload, _)| payload.as_str()).collect();
+        // Only the last part may end in bits that fill up its last character.
+        let fill = parts.last().map_or(0, |&(_, fill)| fill);
+        ais_message(&payload, fill, own_vessel)
     }
 }
 
@@ -323,6 +325,11 @@ fn coordinate(
     let Some(value) = number::<f64>(fields, index)? else {
         return Ok(None);
     };
+    if value < 0.0 {
+        return Err(Error::Invalid(format!(
+            "{value} is negative; the hemisphere says which side"
+        )));
+    }
     let degrees = (value / DEGREES_DIVISOR).floor();
     let minutes = value - degrees * DEGREES_DIVISOR;
     if !(0.0..MINUTES_PER_DEGREE).contains(&minutes) {
@@ -954,6 +961,19 @@ mod tests {
         assert_eq!(parser.parse(STATIC_DATA_PARTS[1]), Ok(Sentence::AisPart));
     }
 
+    /// A network may deliver the sentences of a message out of order.
+    #[test]
+    fn the_parts_of_a_message_may_come_in_any_order() {
+        let mut in_order = Parser::new();
+        in_order.parse(STATIC_DATA_PARTS[0]).unwrap();
+        let expected = in_order.parse(STATIC_DATA_PARTS[1]);
+        let mut parser = Parser::new();
+
+        assert_eq!(parser.parse(STATIC_DATA_PARTS[1]), Ok(Sentence::AisPart));
+        assert!(matches!(expected, Ok(Sentence::Ais(_))));
+        assert_eq!(parser.parse(STATIC_DATA_PARTS[0]), expected);
+    }
+
     /// Messages on the two AIS channels come interleaved.
     #[test]
     fn parts_of_messages_on_different_channels_are_kept_apart() {
@@ -1064,6 +1084,8 @@ mod tests {
             // 67 minutes in a degree.
             "$GPGLL,4867.038,N,01131.000,E,123519,A",
             "$GPGLL,4807.038,N,01160.000,E,123519,A",
+            // The hemisphere says which side, not a sign.
+            "$GPGLL,-4850.000,N,01131.000,E,123519,A",
             // No hemisphere, or one that does not exist.
             "$GPGLL,4807.038,X,01131.000,E,123519,A",
             "$GPGLL,4807.038,N,01131.000,,123519,A",
