@@ -24,7 +24,7 @@ Radars that were shown on a real plotter this way, and what was checked:
 | ----------------- | -------------------- | ------------------------------------------- | ------------------------------------------- | ------------------------------------------- |
 | Mayara's emulator | picture, controls    | picture, controls                           | not tried                                   | not tried                                   |
 | Garmin Fantom 18x | its own plotter      | picture, controls, distance of fixed echoes | picture, controls, distance of fixed echoes | not tried                                   |
-| Furuno DRS2D-NXT  | not tried            | picture, distance of fixed echoes           | not tried                                   | its own display                             |
+| Furuno DRS2D-NXT  | picture, transmit and range from the plotter, distance of fixed echoes | picture, transmit and range from the plotter, distance of fixed echoes | picture, transmit from the plotter, distance of a fixed echo | its own display                             |
 | Navico 4G         | picture, controls, distance of fixed echoes | its own plotter                             | not tried                                   | picture, controls, distance of fixed echoes |
 | Raymarine Quantum Q24D | picture, distance of a fixed echo | not tried | its own plotter | picture, distance of fixed echoes |
 | ONWA KRA1009 | warm-up countdown | picture, controls, warm-up countdown | picture, controls | not tried |
