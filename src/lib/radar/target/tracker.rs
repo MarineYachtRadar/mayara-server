@@ -99,11 +99,11 @@ const MIN_DOPPLER_SHARE_TO_GO_ON: f64 = 0.5;
 ///
 /// A target is confirmed on its sixth echo at the earliest, a quarter of a
 /// minute on a radar that turns in 2.5 s, and until then a vessel entering
-/// a guard zone showed nothing at all. From its second echo, the first that
-/// followed on another, it is shown as acquiring: without course, speed or
-/// CPA, and raising no alarm. One echo alone is not shown: every echo in a
-/// guard zone starts a target, and most of those get no second echo.
-const MIN_UPDATES_TO_SHOW: u32 = 2;
+/// a guard zone showed nothing at all. From its third echo it is shown as
+/// acquiring: without course, speed or CPA, and raising no alarm. Earlier
+/// is too many: every echo in a guard zone starts a target, most of those
+/// get no second echo, and on waves many get a second and no third.
+const MIN_UPDATES_TO_SHOW: u32 = 3;
 
 /// Minimum number of updates before a target can be considered stationary.
 ///
@@ -1592,7 +1592,7 @@ mod tests {
     }
 
     #[test]
-    fn a_target_is_shown_from_its_second_echo_and_may_alarm_once_confirmed() {
+    fn a_target_is_shown_from_its_third_echo_and_may_alarm_once_confirmed() {
         let mut tracker = TargetTracker::new_merged();
         let north = |sweep: u64| (sweep as f64 * 25.0, 0.0);
         let shown_and_alarming = |tracker: &TargetTracker| {
@@ -1604,16 +1604,19 @@ mod tests {
         assert_eq!(shown_and_alarming(&tracker), (false, false), "one echo");
 
         feed_sweeps(&mut tracker, 1, &[north(1)]);
-        assert_eq!(shown_and_alarming(&tracker), (true, false), "two echoes");
+        assert_eq!(shown_and_alarming(&tracker), (false, false), "two echoes");
+
+        feed_sweeps(&mut tracker, 2, &[north(2)]);
+        assert_eq!(shown_and_alarming(&tracker), (true, false), "three echoes");
 
         tracker.active_targets.get_mut(&1).unwrap().status = TargetStatus::Lost;
         assert_eq!(shown_and_alarming(&tracker), (false, false), "echo lost");
         tracker.active_targets.get_mut(&1).unwrap().status = TargetStatus::Acquiring;
 
-        let rest: Vec<(f64, f64)> = (2..u64::from(MIN_UPDATES_FOR_TRACKING))
+        let rest: Vec<(f64, f64)> = (3..u64::from(MIN_UPDATES_FOR_TRACKING))
             .map(north)
             .collect();
-        feed_sweeps(&mut tracker, 2, &rest);
+        feed_sweeps(&mut tracker, 3, &rest);
         assert_eq!(shown_and_alarming(&tracker), (true, true), "confirmed");
     }
 
