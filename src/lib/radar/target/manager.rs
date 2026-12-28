@@ -253,7 +253,7 @@ impl TrackerManager {
             self.per_radar_trackers.values().collect()
         };
         for target in trackers.iter().flat_map(|t| t.get_active_targets()) {
-            if target.status == TargetStatus::Lost || !target.is_shown() {
+            if target.status == TargetStatus::Lost || !target.may_alarm() {
                 continue;
             }
             if let Some(idx) = target.source_zone.and_then(guard_zone_index) {
@@ -590,7 +590,7 @@ impl TrackerManager {
             None => true,
             Some(own) => own == zone && target.zone_alarm_radar.is_none(),
         };
-        if !target.is_shown() || !entered {
+        if !target.may_alarm() || !entered {
             return;
         }
         target.source_zone = Some(zone);
@@ -606,7 +606,10 @@ impl TrackerManager {
         if self.merge_mode && !self.drives_merged_clock(radar_key) {
             return;
         }
-        self.get_or_create_tracker(radar_key).complete_revolution();
+        let gone = self.get_or_create_tracker(radar_key).complete_revolution();
+        for (target_id, last_radar_key) in gone {
+            self.broadcast_deletion(target_id, &last_radar_key);
+        }
         // Every timeout counts revolutions, so this is when one can expire.
         self.check_all_timeouts();
         self.broadcast_all_targets(radar_key, radar_position.as_ref());
@@ -815,12 +818,16 @@ impl TrackerManager {
 
                 // Collect lost status updates
                 for id in &lost_ids {
-                    if let Some(target) = tracker.get_target(*id)
-                        && target.is_shown()
-                    {
-                        let radar_key = target.last_radar_key.clone();
+                    let Some(target) = tracker.get_target(*id) else {
+                        continue;
+                    };
+                    let radar_key = target.last_radar_key.clone();
+                    if target.is_shown() {
                         let api = active_target_to_api(target, target.last_radar_position.as_ref());
                         lost_updates.push((*id, radar_key, api));
+                    } else if target.was_shown_acquiring() {
+                        // Lost before it was confirmed: gone, for a client
+                        deletions.push((*id, radar_key));
                     }
                 }
 
@@ -842,12 +849,16 @@ impl TrackerManager {
 
                     // Collect lost status updates
                     for id in &lost_ids {
-                        if let Some(target) = tracker.get_target(*id)
-                            && target.is_shown()
-                        {
+                        let Some(target) = tracker.get_target(*id) else {
+                            continue;
+                        };
+                        if target.is_shown() {
                             let api =
                                 active_target_to_api(target, target.last_radar_position.as_ref());
                             lost_updates.push((*id, radar_key.clone(), api));
+                        } else if target.was_shown_acquiring() {
+                            // Lost before it was confirmed: gone, for a client
+                            deletions.push((*id, radar_key.clone()));
                         }
                     }
 
@@ -1060,13 +1071,20 @@ fn active_target_to_api(
     // Use the target's actual status
     let status_str = target.status.as_str();
 
-    // Calculate CPA/TCPA if we have own-ship motion data
-    let danger = calculate_danger(target, radar_position);
+    // A target still being acquired has no course, speed or CPA to tell:
+    // its first few fixes may give any speed, and it may yet prove to be an
+    // echo of sea. Unknown motion is told apart from lying still (speed 0).
+    let settled = target.may_alarm();
 
-    // Motion is only included when we have computed SOG/COG.
-    // This distinguishes "unknown motion" (acquiring) from "stationary" (speed=0).
+    // Calculate CPA/TCPA if we have own-ship motion data
+    let danger = if settled {
+        calculate_danger(target, radar_position)
+    } else {
+        TargetDangerApi::unknown()
+    };
+
     let motion = match (target.sog, target.cog) {
-        (Some(speed), Some(course)) => Some(TargetMotionApi { course, speed }),
+        (Some(speed), Some(course)) if settled => Some(TargetMotionApi { course, speed }),
         _ => None,
     };
 
@@ -1618,6 +1636,38 @@ mod tests {
         assert!(api.position.latitude.is_some());
         assert!(api.position.longitude.is_some());
         assert_eq!(api.acquisition, "auto");
+    }
+
+    #[test]
+    fn a_target_still_being_acquired_is_told_without_motion_or_cpa() {
+        let radar_pos = GeoPosition::new(52.0, 4.0);
+        let mut tracker = super::super::tracker::TargetTracker::new_merged();
+        let mut echo = |i: u64| {
+            tracker.process_candidate(super::super::tracker::TargetCandidate {
+                time: 1000 + i * 3000,
+                position: GeoPosition::new(52.001 + i as f64 * 0.0001, 4.001),
+                size_meters: 30.0,
+                radar_key: "test".to_string(),
+                radar_position: Some(radar_pos),
+                max_target_speed_ms: SpokeContext::max_speed_from_mode(0),
+                position_covariance: TEST_COV,
+                source: CandidateSource::GuardZone(1),
+                has_doppler: false,
+            });
+            let target = tracker.get_active_targets().next().unwrap();
+            active_target_to_api(target, Some(&radar_pos))
+        };
+
+        echo(0);
+        echo(1);
+        let acquiring = echo(2);
+        assert_eq!(acquiring.status, "acquiring");
+        assert!(acquiring.motion.is_none());
+        assert!(!acquiring.danger.is_dangerous);
+
+        let confirmed = (3..PROMOTING_HITS).map(&mut echo).last().unwrap();
+        assert_eq!(confirmed.status, "tracking");
+        assert!(confirmed.motion.is_some());
     }
 
     #[test]

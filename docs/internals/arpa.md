@@ -19,7 +19,7 @@ The tracking system is a full ARPA (Automatic Radar Plotting Aid) implementation
 2. **Acquisition** -- blobs become `TargetCandidate`s via: guard zones (automatic), Doppler (if enabled), MARPA (manual click), or matching an existing target
 3. **Association** -- candidates are matched to existing `ActiveTarget`s using physics-based distance: `max(50m, max_speed * dt * 1.5)`. Turn rejection (>130 deg) prevents false matches early in tracking
 4. **Motion estimation** -- an IMM filter runs 3 concurrent Kalman filters: Constant Velocity (60%), Constant Acceleration (20%), Coordinated Turn (20%). After each measurement, Bayesian probability update selects the best model mix
-5. **Lifecycle** -- targets go through `Acquiring` (< 4 updates) -> `Tracking` (>= 4, motion converged) -> `Lost` (3 revolutions without update, 10 for stationary). Duplicate young targets within 100m are merged
+5. **Lifecycle** -- targets go through `Acquiring` (fewer than 6 updates, or not yet settled on one echo) -> `Tracking` (confirmed) -> `Lost` (3 revolutions without update, 10 for stationary). Clients are told of an acquiring target from its third echo, without motion or CPA, and it raises no alarm until confirmed. Duplicate young targets within 100m are merged
 6. **CPA/TCPA** -- relative velocity approach computes closest point of approach and time to it; only reported when vessels are closing
 7. **Signal K output** -- tracked targets are broadcast as deltas with position, bearing, distance, SOG, COG, CPA, TCPA
 

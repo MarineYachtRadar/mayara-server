@@ -2149,6 +2149,7 @@ function controlUpdate(controlId, value) {
         ppi.removeTarget(targetId);
       }
       knownTargets.clear();
+      announcedTargets.clear();
     } else {
       const control = getControl(controlId);
       powerState = "off";
@@ -2204,7 +2205,12 @@ function controlUpdate(controlId, value) {
   }
 }
 
-// Track known targets to detect new acquisitions
+// Targets already announced by sound. A target is announced when it is first
+// reported as tracked, not while the server is still acquiring it: most
+// acquiring targets are withdrawn again within seconds.
+const announcedTargets = new Set();
+
+// Targets on the display, to clear them when the radar disconnects
 const knownTargets = new Set();
 
 // Handle stream messages (targets, navigation, etc.)
@@ -2226,17 +2232,18 @@ function handleStreamMessage(path, value) {
           // Target lost
           ppi.removeTarget(targetId);
           knownTargets.delete(targetId);
+          announcedTargets.delete(targetId);
         } else {
-          // Check if this is a NEW automatic target (guard zone detection)
-          if (!knownTargets.has(targetId) && value.sourceZone) {
-            // Play audio alert for the specific guard zone
+          knownTargets.add(targetId);
+          if (value.status === "tracking" && !announcedTargets.has(targetId)) {
+            announcedTargets.add(targetId);
+            // Play audio alert for the guard zone that acquired it
             if (value.sourceZone === 1) {
               playAudioAlert("guard_zone_1");
             } else if (value.sourceZone === 2) {
               playAudioAlert("guard_zone_2");
             }
           }
-          knownTargets.add(targetId);
 
           // Target update
           ppi.updateTarget(targetId, value);

@@ -94,6 +94,17 @@ const UPDATES_TO_JUDGE_DOPPLER: u32 = 8;
 /// See [`UPDATES_TO_JUDGE_DOPPLER`].
 const MIN_DOPPLER_SHARE_TO_GO_ON: f64 = 0.5;
 
+/// Echoes after which clients are told of a target that is still being
+/// acquired.
+///
+/// A target is confirmed on its sixth echo at the earliest, a quarter of a
+/// minute on a radar that turns in 2.5 s, and until then a vessel entering
+/// a guard zone showed nothing at all. From its third echo it is shown as
+/// acquiring: without course, speed or CPA, and raising no alarm. Earlier
+/// is too many: every echo in a guard zone starts a target, most of those
+/// get no second echo, and on waves many get a second and no third.
+const MIN_UPDATES_TO_SHOW: u32 = 3;
+
 /// Minimum number of updates before a target can be considered stationary.
 ///
 /// One update past [`MIN_UPDATES_FOR_TRACKING`]: a stationary
@@ -711,10 +722,31 @@ impl ActiveTarget {
         self.motion_model.predict(time)
     }
 
-    /// Whether clients are told about this target: one the user acquired, or
-    /// one that has been confirmed. A candidate that dies young is never
-    /// seen by a client and never alarms.
+    /// Whether clients are told about this target: one the user acquired,
+    /// one that has been confirmed, or one still being acquired that a
+    /// second echo followed; see [`MIN_UPDATES_TO_SHOW`].
+    ///
+    /// A target that loses its echo while still being acquired is shown no
+    /// longer: "lost" is for a target that was tracked.
     pub fn is_shown(&self) -> bool {
+        self.may_alarm() || (self.is_past_its_first_echo() && self.status != TargetStatus::Lost)
+    }
+
+    /// Whether clients were told of this target while it was being acquired
+    /// and never confirmed, so that they are to be told when it is gone.
+    pub fn was_shown_acquiring(&self) -> bool {
+        !self.may_alarm() && self.is_past_its_first_echo()
+    }
+
+    fn is_past_its_first_echo(&self) -> bool {
+        self.update_count >= MIN_UPDATES_TO_SHOW
+    }
+
+    /// Whether this target may raise an alarm, and has a course, speed and
+    /// CPA worth telling: one the user acquired, or one that has been
+    /// confirmed. A target still being acquired may be an echo of sea or of
+    /// a reef, and its speed anything.
+    pub fn may_alarm(&self) -> bool {
         self.is_manual || self.confirmed
     }
 
@@ -922,7 +954,10 @@ impl TargetTracker {
         self.revolution_count
     }
 
-    pub fn complete_revolution(&mut self) {
+    ///
+    /// Returns the targets it gave up that clients were told of, each with
+    /// the radar that last saw it: they are to be told that it is gone.
+    pub fn complete_revolution(&mut self) -> Vec<(u64, String)> {
         self.revolution_count += 1;
 
         // Count targets by status
@@ -938,11 +973,19 @@ impl TargetTracker {
             .count();
 
         // Merge duplicate targets before logging final counts
-        self.deduplicate_targets();
-
-        // Nobody was told of these: they were never confirmed
-        self.active_targets
-            .retain(|_, target| !target.has_lost_its_doppler());
+        let mut given_up = self.deduplicate_targets();
+        given_up.extend(
+            self.active_targets
+                .values()
+                .filter(|target| target.has_lost_its_doppler())
+                .map(|target| target.id),
+        );
+        let gone = given_up
+            .into_iter()
+            .filter_map(|id| self.active_targets.remove(&id))
+            .filter(|target| target.is_shown() || target.was_shown_acquiring())
+            .map(|target| (target.id, target.last_radar_key))
+            .collect();
 
         // Log statistics
         log::info!(
@@ -956,6 +999,7 @@ impl TargetTracker {
 
         // Reset stats
         self.stats = TrackerStats::default();
+        gone
     }
 
     /// Merge duplicate targets that are within DUPLICATE_MERGE_DISTANCE_M
@@ -974,7 +1018,9 @@ impl TargetTracker {
     /// differ by more than `DEDUP_MAX_COG_DIFF_RAD` — that's the
     /// signature of two real tracks rather than blob fragmentation
     /// from one vessel.
-    fn deduplicate_targets(&mut self) {
+    ///
+    /// Returns the targets to remove.
+    fn deduplicate_targets(&self) -> Vec<u64> {
         let ids: Vec<u64> = self.active_targets.keys().copied().collect();
         let mut to_remove: Vec<u64> = Vec::new();
 
@@ -1058,9 +1104,7 @@ impl TargetTracker {
             }
         }
 
-        for id in to_remove {
-            self.active_targets.remove(&id);
-        }
+        to_remove
     }
 
     /// Check for timed out targets.
@@ -1544,7 +1588,55 @@ mod tests {
                 .all(|r| matches!(r, ProcessResult::Updated(1))),
             "one track takes every echo, unconfirmed: {results:?}"
         );
-        assert!(!tracker.get_target(1).unwrap().is_shown());
+        assert!(!tracker.get_target(1).unwrap().may_alarm());
+    }
+
+    #[test]
+    fn a_target_is_shown_from_its_third_echo_and_may_alarm_once_confirmed() {
+        let mut tracker = TargetTracker::new_merged();
+        let north = |sweep: u64| (sweep as f64 * 25.0, 0.0);
+        let shown_and_alarming = |tracker: &TargetTracker| {
+            let target = tracker.get_target(1).unwrap();
+            (target.is_shown(), target.may_alarm())
+        };
+
+        feed_sweeps(&mut tracker, 0, &[north(0)]);
+        assert_eq!(shown_and_alarming(&tracker), (false, false), "one echo");
+
+        feed_sweeps(&mut tracker, 1, &[north(1)]);
+        assert_eq!(shown_and_alarming(&tracker), (false, false), "two echoes");
+
+        feed_sweeps(&mut tracker, 2, &[north(2)]);
+        assert_eq!(shown_and_alarming(&tracker), (true, false), "three echoes");
+
+        tracker.active_targets.get_mut(&1).unwrap().status = TargetStatus::Lost;
+        assert_eq!(shown_and_alarming(&tracker), (false, false), "echo lost");
+        tracker.active_targets.get_mut(&1).unwrap().status = TargetStatus::Acquiring;
+
+        let rest: Vec<(f64, f64)> = (3..u64::from(MIN_UPDATES_FOR_TRACKING))
+            .map(north)
+            .collect();
+        feed_sweeps(&mut tracker, 3, &rest);
+        assert_eq!(shown_and_alarming(&tracker), (true, true), "confirmed");
+    }
+
+    #[test]
+    fn a_shown_target_that_is_given_up_is_reported_gone() {
+        let mut tracker = TargetTracker::new_merged();
+        let mut gone = Vec::new();
+        for i in 0..u64::from(UPDATES_TO_JUDGE_DOPPLER) {
+            assert!(gone.is_empty(), "given up too soon, after {i} echoes");
+            let source = if i == 0 {
+                CandidateSource::Doppler
+            } else {
+                CandidateSource::Anywhere
+            };
+            let mut candidate = make_candidate_with_source(52.01, 4.0, i * 2500, source);
+            candidate.has_doppler = i == 0;
+            tracker.process_candidate(candidate);
+            gone = tracker.complete_revolution();
+        }
+        assert_eq!(gone, vec![(1, "test".to_string())]);
     }
 
     #[test]

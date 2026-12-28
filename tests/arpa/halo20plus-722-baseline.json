@@ -1,5 +1,5 @@
 {
-  "all.ids_broadcast": 3.0,
+  "all.ids_broadcast": 12.0,
   "false.track_ids": 1.0,
   "false.track_seconds": 27.176,
   "land.max_sog_ms": 0.0,
@@ -11,6 +11,7 @@
   "pair.position_error_m": 68.08061645434087,
   "pair.settled_cog_error_deg": 2.607353763182245,
   "pair.settled_sog_error_ms": 0.32189446629827057,
+  "pair.shown_delay_s": 21.169,
   "pair.sog_error_at_promotion_ms": 1.5998437487159336,
   "pair.track_ids": 1.0,
   "sailboat.coverage": 1.0,
@@ -18,6 +19,7 @@
   "sailboat.position_error_m": 143.01531022578106,
   "sailboat.settled_cog_error_deg": 15.701611439572048,
   "sailboat.settled_sog_error_ms": 0.4068628841401356,
+  "sailboat.shown_delay_s": 20.976,
   "sailboat.sog_error_at_promotion_ms": 0.2740611271428035,
   "sailboat.track_ids": 1.0
 }

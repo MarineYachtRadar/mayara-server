@@ -1,5 +1,5 @@
 {
-  "all.ids_broadcast": 29.0,
+  "all.ids_broadcast": 292.0,
   "false.track_ids": 26.0,
   "false.track_seconds": 1636.531,
   "land.max_sog_ms": 21.143652041802937,
@@ -10,6 +10,7 @@
   "ohana_ii.position_error_m": 49.42108292300027,
   "ohana_ii.settled_cog_error_deg": 4.424707091695552,
   "ohana_ii.settled_sog_error_ms": 0.1191876809689183,
+  "ohana_ii.shown_delay_s": 1.387,
   "ohana_ii.sog_error_at_promotion_ms": 0.8381901182594915,
   "ohana_ii.track_ids": 2.0,
   "own_ship.track_ids": 0.0,
@@ -18,6 +19,7 @@
   "wild_thing_2.position_error_m": 29.740795951679043,
   "wild_thing_2.settled_cog_error_deg": 17.100008544740774,
   "wild_thing_2.settled_sog_error_ms": 0.08822748933877729,
+  "wild_thing_2.shown_delay_s": 1.387,
   "wild_thing_2.sog_error_at_promotion_ms": 0.5284255995916021,
   "wild_thing_2.track_ids": 1.0
 }
