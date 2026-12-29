@@ -138,6 +138,7 @@ impl XhdEncoder {
         self.intensity = intensity_table(legend);
         self.below_motionscope = below_motionscope_table(legend);
         self.motionscope = motionscope_table(legend);
+        self.shared.settle_doppler(legend);
     }
 }
 

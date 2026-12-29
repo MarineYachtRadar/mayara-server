@@ -251,7 +251,7 @@ fn reports(shared: &Shared) -> Vec<Vec<u8>> {
         packet_u32(MSG_MAX_RANGE, *XHD_RANGES_M.last().unwrap()),
         packet_u32(MSG_SPOKE_TOTAL, SPOKE_TOTAL),
         packet_u16(MSG_INPUT_VOLTAGE, INPUT_VOLTAGE_DV),
-        capability_report(&shared.controls),
+        capability_report(shared),
         range_table(),
     ];
     // An xHD has no MotionScope and reports none.
@@ -270,8 +270,9 @@ fn percent_to_wire(percent: Option<f64>) -> u16 {
 }
 
 /// The `0x09B1` capability bitmap of the emulated radar, as five 64-bit words.
-fn capability_report(controls: &SharedControls) -> Vec<u8> {
-    packet(MSG_CAPABILITY, &emulated_capabilities(controls).to_body())
+fn capability_report(shared: &Shared) -> Vec<u8> {
+    let capabilities = emulated_capabilities(&shared.controls, shared.has_doppler());
+    packet(MSG_CAPABILITY, &capabilities.to_body())
 }
 
 /// What the emulated radar claims it can do: the class bits, plus one bit per
@@ -293,7 +294,7 @@ fn capability_report(controls: &SharedControls) -> Vec<u8> {
 /// `QUICK_ADJUST_PANEL` is left clear for a different reason: which control
 /// each of its three slots adjusts is not known, and a slot guessed wrong is a
 /// slider that moves the wrong setting.
-fn emulated_capabilities(controls: &SharedControls) -> GarminCapabilities {
+fn emulated_capabilities(controls: &SharedControls, has_doppler: bool) -> GarminCapabilities {
     let mut bits = CLASS_CAPABILITIES.to_vec();
 
     if controls.contains_key(&ControlId::Power) {
@@ -328,7 +329,7 @@ fn emulated_capabilities(controls: &SharedControls) -> GarminCapabilities {
 
     // MotionScope. Its sensitivity is left unclaimed: no other radar has a
     // setting that means the same.
-    if controls.contains_key(&ControlId::Doppler) {
+    if has_doppler {
         bits.extend([
             cap::DOPPLER_GROUP_A,
             cap::DOPPLER_GROUP_B,
@@ -533,10 +534,13 @@ mod tests {
 
     #[test]
     fn motionscope_is_claimed_and_reported_for_a_radar_that_marks_moving_targets() {
-        use crate::output::garmin_xhd::tests::controls_with_doppler;
+        use crate::output::garmin_xhd::tests::{controls_with_doppler, shared_with_doppler};
 
-        let (shared, _echo_rx) = Shared::new(controls_with_doppler());
-        let reported = claimed(controls_with_doppler());
+        let (shared, _echo_rx) = shared_with_doppler();
+        let reported = super::emulated_capabilities(&shared.controls, shared.has_doppler());
+
+        // A HALO 20 has the Doppler control but no Doppler.
+        assert!(!claimed(controls_with_doppler()).has(cap::DOPPLER_GROUP_A));
         for bit in [
             cap::DOPPLER_GROUP_A,
             cap::DOPPLER_GROUP_B,

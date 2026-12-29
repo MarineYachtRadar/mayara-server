@@ -20,6 +20,7 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use network_interface::{NetworkInterface, NetworkInterfaceConfig};
 use tokio::sync::mpsc;
@@ -28,7 +29,7 @@ use tokio_graceful_shutdown::{SubsystemBuilder, SubsystemHandle};
 use crate::brand::garmin::protocol::{DATA_ADDRESS, GMN_HEADER_LEN, REPORT_ADDRESS};
 use crate::output::{PendingRange, PlotterWatch, Running, multicast_send, stream};
 use crate::radar::settings::{ControlId, SharedControls};
-use crate::radar::{RadarError, RadarInfo, SharedRadars};
+use crate::radar::{Legend, RadarError, RadarInfo, SharedRadars};
 
 mod cdm;
 mod command;
@@ -67,6 +68,10 @@ pub(super) struct Shared {
     /// Command acknowledgements waiting to go out on the report stream, which
     /// owns the socket they have to be sent from.
     echo_tx: mpsc::Sender<Vec<u8>>,
+    /// Whether the radar's picture has colours for moving targets. A radar
+    /// may have the Doppler control without (a HALO 20), and says what it
+    /// is only some time after it is found.
+    doppler_picture: AtomicBool,
 }
 
 impl Shared {
@@ -78,6 +83,7 @@ impl Shared {
                 plotter: Arc::default(),
                 pending_range: PendingRange::default(),
                 echo_tx,
+                doppler_picture: AtomicBool::new(false),
             },
             echo_rx,
         )
@@ -115,7 +121,14 @@ impl Shared {
     /// Whether the source radar can mark moving targets, which a Garmin
     /// plotter offers as MotionScope.
     fn has_doppler(&self) -> bool {
-        self.controls.contains_key(&ControlId::Doppler)
+        self.doppler_picture.load(Ordering::Relaxed)
+            && self.controls.contains_key(&ControlId::Doppler)
+    }
+
+    fn settle_doppler(&self, legend: &Legend) {
+        let marks_moving_targets = legend.doppler_approaching.is_some();
+        self.doppler_picture
+            .store(marks_moving_targets, Ordering::Relaxed);
     }
 
     /// Whether the source radar marks moving targets right now. A radar with
@@ -337,6 +350,16 @@ pub(super) mod tests {
             &Cli::parse_from(["mayara"]),
             controls,
         )
+    }
+
+    /// A radar that marks moving targets, in its controls and its picture.
+    pub(super) fn shared_with_doppler() -> (Shared, mpsc::Receiver<Vec<u8>>) {
+        use crate::TargetMode;
+        use crate::radar::default_legend;
+
+        let (shared, echo_rx) = Shared::new(controls_with_doppler());
+        shared.settle_doppler(&default_legend(&TargetMode::None, 1, false, 16));
+        (shared, echo_rx)
     }
 
     /// Controls as a brand registers them: those in `manual` have no automatic
