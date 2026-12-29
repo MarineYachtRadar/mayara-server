@@ -1925,6 +1925,7 @@ impl NavigationData {
         // OK on close.
         SIGNALK_DELIVERED_DATA.store(false, std::sync::atomic::Ordering::SeqCst);
         SIGNALK_OWN_SHIP_NAV_SEEN.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.forget_unfinished_sentences();
         let (read_half, mut write_half) = stream.split();
         let mut lines = BufReader::new(read_half).lines();
 
@@ -2244,6 +2245,14 @@ impl NavigationData {
         self.last_heading = None;
         self.last_cog = None;
         self.last_sog = None;
+    }
+
+    /// Drop the parts of AIS messages that wait for the rest: what a next
+    /// connection sends must not complete what the last one began.
+    fn forget_unfinished_sentences(&mut self) {
+        if let Some(parser) = &mut self.nmea_parser {
+            *parser = nmea0183::Parser::new();
+        }
     }
 
     fn parse_nmea0183(&mut self, s: &str) -> Result<(), RadarError> {
@@ -3611,6 +3620,50 @@ mod tests {
         );
         assert!((placed.cog.unwrap() - 51f64.to_radians()).abs() < 1e-6);
         assert_eq!(vessel("351759000").name.as_deref(), Some("EVER DIADEM"));
+    }
+
+    /// The second half of a static report on a new connection does not
+    /// belong to the first half the connection before it left behind.
+    #[tokio::test]
+    async fn a_new_connection_does_not_complete_the_last_ones_ais_message() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        use tokio_graceful_shutdown::Toplevel;
+
+        const PARTS: [&str; 2] = [
+            "!AIVDM,2,1,1,A,55?MbV02;H;s<HtKR20EHE:0@T4@Dn2222222216L961O5Gf0NSQEp6ClRp8,0*1C\n",
+            "!AIVDM,2,2,1,A,88888888880,2*25\n",
+        ];
+        let _globals = nav_globals();
+        init_ais_store(tokio::sync::broadcast::channel(16).0);
+        let store = get_ais_store().unwrap();
+        store.evict(&ais_context(351_759_000));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sender = tokio::spawn(async move {
+            for part in PARTS {
+                let (mut connection, _) = listener.accept().await.unwrap();
+                connection.write_all(part.as_bytes()).await.unwrap();
+            }
+        });
+
+        Toplevel::new(async move |subsys: &mut SubsystemHandle| {
+            let mut receiver = nmea0183_receiver();
+            for _ in PARTS {
+                let stream = TcpStream::connect(addr).await.unwrap();
+                receiver
+                    .receive_loop(stream, subsys, Duration::from_secs(1))
+                    .await
+                    .unwrap();
+            }
+        })
+        .handle_shutdown_requests(Duration::from_secs(1))
+        .await
+        .unwrap();
+        sender.await.unwrap();
+
+        let vessels = store.get_all_active();
+        assert!(vessels.iter().all(|v| v.mmsi != "351759000"), "{vessels:?}");
     }
 
     #[test]
