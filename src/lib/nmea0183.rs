@@ -338,6 +338,13 @@ fn fill_bits(fields: &[&str], index: usize) -> Result<usize, Error> {
     Ok(fill)
 }
 
+/// Whether the sentence in `line` has a checksum, and one that matches. One
+/// in a tag block before the sentence says nothing about the sentence.
+pub(crate) fn has_checksum(line: &str) -> bool {
+    line.find(['$', '!'])
+        .is_some_and(|start| matches!(checked_body(&line[start..]), Ok((_, true))))
+}
+
 /// The sentence without its checksum, and whether it had one that matched.
 /// A sentence without a checksum, or with one cut short, is taken as it is.
 fn checked_body(sentence: &str) -> Result<(&str, bool), Error> {
@@ -1020,6 +1027,18 @@ mod tests {
             parse(&format!("{tag_block}{RMC}")),
             Ok(Sentence::Rmc(_))
         ));
+    }
+
+    #[test]
+    fn only_the_sentences_own_matching_checksum_counts_as_one() {
+        let unchecked = RMC.split('*').next().unwrap();
+
+        assert!(has_checksum(RMC));
+        assert!(has_checksum(&format!("\\s:2573535*0B\\{RMC}")));
+        assert!(!has_checksum(unchecked));
+        assert!(!has_checksum(&format!("\\s:2573535*0B\\{unchecked}")));
+        assert!(!has_checksum(&format!("{unchecked}*00")));
+        assert!(!has_checksum("no sentence*00"));
     }
 
     #[test]

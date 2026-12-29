@@ -973,7 +973,7 @@ fn carries_navigation(datagram: &[u8]) -> bool {
     };
     let mut parser = nmea0183::Parser::new();
     text.lines().map(str::trim).any(|line| {
-        line.rfind('*').is_some_and(|star| star + 3 <= line.len())
+        nmea0183::has_checksum(line)
             && match parser.parse(line) {
                 Ok(Sentence::Rmc(rmc)) => {
                     check_rmc_motion(&rmc).is_ok()
@@ -2755,6 +2755,8 @@ mod tests {
         let corrupt = NMEA_RMC.replace("*6A", "*00");
         assert!(!carries_navigation(corrupt.as_bytes()));
         assert!(!carries_navigation(b"\xff\xfe not text"));
+        let tagged_unchecked = format!("\\s:2573535*0B\\{unchecked}");
+        assert!(!carries_navigation(tagged_unchecked.as_bytes()));
     }
 
     /// A sender of only impossible or empty positions, headings, courses or
