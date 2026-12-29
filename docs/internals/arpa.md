@@ -25,7 +25,7 @@ The tracking system is a full ARPA (Automatic Radar Plotting Aid) implementation
 
 ## Multi-Radar Modes
 
-- **Merged** (`--merge-targets`) -- single shared tracker, global IDs (1-99M). The radars divide the water between them, so that a target gets one echo a sweep: the radar with the shorter reach keeps what its picture covers but for the outer 5%, and a radar that reaches farther takes the rest (`leaves_echo_to` in `manager.rs`). A radar that has sent no echo for 10 s covers nothing. An echo is not left to a radar that would not acquire it: one in a guard zone of its own radar, or a Doppler-marked one when only its own radar acquires by Doppler. There both radars still update the target, which is then confirmed sooner than six sweeps. A radar's no-transmit sector is not taken into account: the other radar does not fill it in
+- **Merged** (`--merge-targets`) -- single shared tracker, global IDs (1-99M). The radars divide the water between them, so that a target gets one echo a sweep: the radar with the shorter reach keeps what its picture covers but for the outer 5%, and a radar that reaches farther takes the rest (`leaves_echo_to` in `manager.rs`). A radar that has sent no echo for 10 s covers nothing. An echo is not left to a radar that would not acquire it: one in a guard zone of its own radar, or a Doppler-marked one when only its own radar acquires by Doppler. There both radars still update the target, which is then confirmed sooner than six sweeps. A radar's no-transmit sector is not taken into account: the other radar does not fill it in. Each radar's clients get a target's bearing and distance from that radar's own antenna (own ship's position moved by the radar's antenna offset); a radar that has said nothing for 10 s, as in standby, gets them from the antenna that reports
 - **Per-radar** -- separate tracker per radar, IDs partitioned by radar index (N * 100M)
 
 ## Design Decisions and Their Trade-offs
@@ -79,5 +79,5 @@ To compare a branch with `main`: make a worktree of `main`, check out the branch
 - **Fast vessel, Lauwersoog arrival:** confirmed about 160 s after getting under way.
 - **A vessel inside a guard zone's inner edge** is not acquired by that zone (KIAPA NUI, 141 m from the radar, zone from 300 m).
 - **Echoes merging at a buoy:** two tracks can still swap echoes when a vessel passes a tracked buoy closely (#1030).
-- **Merged tracking:** bearing and distance are not computed per radar (#1101).
+- **Merged tracking:** a target's CPA and TCPA are worked out from the antenna of the radar that reports, and the same go to every radar.
 - **Emulator:** automatic sea control erases boats within about 385 m of own ship; there are no scenarios yet for two vessels abreast, a vessel passing a buoy, or a clutter patch.
