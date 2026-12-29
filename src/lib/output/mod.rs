@@ -39,7 +39,7 @@ mod stream;
 pub enum EmulateBrand {
     /// A Garmin GMR xHD on the Garmin Marine Network
     Garmin,
-    /// A Navico Broadband 3G, for Simrad, B&G and Lowrance plotters
+    /// A Navico HALO, for Simrad, B&G and Lowrance plotters
     Navico,
     /// A Raymarine Quantum, for Axiom plotters
     Raymarine,
