@@ -8,7 +8,12 @@
 //! a real one, and its range, gain, sea, rain, Doppler and transmit controls
 //! are translated into mayara control changes on the source radar.
 //!
-//! Four tasks run concurrently, on the multicast groups a real HALO uses:
+//! A radar with two ranges is shown with both, as the dual range every HALO
+//! but the HALO 20 has: the second range has its own reports, spokes and
+//! commands on the groups a HALO uses for range B.
+//!
+//! One task answers discovery, and three run for each range, here on the
+//! groups of range A:
 //!
 //! | Task      | Direction | Endpoint          | Contents                       |
 //! |-----------|-----------|-------------------|--------------------------------|
@@ -25,19 +30,52 @@ use tokio::sync::Notify;
 use tokio_graceful_shutdown::{SubsystemBuilder, SubsystemHandle};
 
 use crate::network;
-use crate::output::{PendingRange, PlotterWatch, Running, multicast_send, stream};
+use crate::output::{MoreRanges, PendingRange, PlotterWatch, Running, multicast_send, stream};
 use crate::radar::settings::{ControlId, SharedControls};
 use crate::radar::{RadarError, RadarInfo, SharedRadars};
+use crate::replay::RadarSocket;
+use tokio::net::UdpSocket;
 
 mod beacon;
 mod command;
 mod report;
 mod spokes;
 
-/// The multicast groups of range A of a HALO 20+, as its beacon lists them.
-const SPOKE_ADDRESS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(236, 6, 7, 8), 6678);
-const REPORT_ADDRESS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(236, 6, 7, 9), 6679);
-const COMMAND_ADDRESS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(236, 6, 7, 10), 6680);
+/// The multicast groups of one range, as the beacon of a HALO 20+ lists them.
+#[derive(Clone, Copy)]
+pub(super) struct Groups {
+    pub(super) spokes: SocketAddrV4,
+    pub(super) reports: SocketAddrV4,
+    pub(super) commands: SocketAddrV4,
+}
+
+const fn group(a: u8, port: u16) -> SocketAddrV4 {
+    SocketAddrV4::new(Ipv4Addr::new(236, 6, 7, a), port)
+}
+
+pub(super) const RANGE_A: Groups = Groups {
+    spokes: group(8, 6678),
+    reports: group(9, 6679),
+    commands: group(10, 6680),
+};
+
+pub(super) const RANGE_B: Groups = Groups {
+    spokes: group(13, 6001),
+    reports: group(13, 6003),
+    commands: group(14, 6002),
+};
+
+/// What the key of the second range of a dual range radar ends with.
+const SECOND_RANGE: &str = "B";
+
+/// The groups `info` is shown on: range B for the second range of a dual
+/// range radar, range A for anything else.
+fn groups_of(info: &RadarInfo) -> Groups {
+    match info.dual.as_deref() {
+        Some(SECOND_RANGE) => RANGE_B,
+        _ => RANGE_A,
+    }
+}
 
 /// Percent, as mayara holds gain, sea and rain, against the byte a Navico
 /// radar reports and takes them as.
@@ -63,14 +101,15 @@ pub(super) enum Model {
 }
 
 impl Model {
-    /// The HALO for a radar with or without Doppler that reaches `max_range_m`.
+    /// The HALO for a radar with or without Doppler and a second range, that
+    /// reaches `max_range_m`.
     ///
-    /// A plotter offers Doppler by model, and of the HALOs only the HALO 20
-    /// has none. The others differ in how far they reach, so the smallest
+    /// A plotter offers both by model, and of the HALOs only the HALO 20 has
+    /// neither. The others differ in how far they reach, so the smallest
     /// that reaches as far as the radar is taken: the plotter then offers no
     /// range the radar lacks, as far as a HALO's own limit allows.
-    fn choose(doppler: bool, max_range_m: Option<u32>) -> Self {
-        if !doppler {
+    fn choose(doppler: bool, dual_range: bool, max_range_m: Option<u32>) -> Self {
+        if !doppler && !dual_range {
             return Self::Halo20;
         }
         let reaches = |model: Self| {
@@ -132,7 +171,11 @@ impl Model {
             .iter()
             .map(|range| range.distance() as u32)
             .max();
-        Self::choose(info.get_legend().doppler_approaching.is_some(), max_range_m)
+        Self::choose(
+            info.get_legend().doppler_approaching.is_some(),
+            info.dual.is_some(),
+            max_range_m,
+        )
     }
 }
 
@@ -259,12 +302,76 @@ fn local_addr(info: &RadarInfo) -> Option<Ipv4Addr> {
     (!info.nic_addr.is_loopback()).then_some(info.nic_addr)
 }
 
-/// Start posing as a HALO that shows `info`.
+/// The sockets of one range.
+struct RangeSockets {
+    spokes: UdpSocket,
+    reports: UdpSocket,
+    commands: RadarSocket,
+}
+
+impl RangeSockets {
+    /// Every socket is opened before anything is sent: a radar the plotter
+    /// can command but that cannot report back, or the reverse, is worse
+    /// than none.
+    fn open(groups: Groups, local_addr: Ipv4Addr) -> std::io::Result<Self> {
+        Ok(Self {
+            spokes: multicast_send(&SocketAddr::V4(groups.spokes), local_addr)?,
+            reports: multicast_send(&SocketAddr::V4(groups.reports), local_addr)?,
+            commands: command::listen(groups.commands, local_addr)?,
+        })
+    }
+}
+
+/// Start the tasks that show `info` as one range of the emulated radar.
+fn start_range(
+    info: &RadarInfo,
+    model: Model,
+    sockets: RangeSockets,
+    radars: &SharedRadars,
+    subsys: &SubsystemHandle,
+) {
+    let key = info.key();
+    let shared = Arc::new(Shared::new(info.controls.clone(), model));
+    let encoder = spokes::Encoder::new(info.picture_spokes(), &info.get_legend(), shared.clone());
+    let radars = radars.clone();
+    let RangeSockets {
+        spokes,
+        reports,
+        commands,
+    } = sockets;
+
+    let report_shared = shared.clone();
+    let report_radars = radars.clone();
+    let report_key = key.clone();
+    subsys.start(SubsystemBuilder::new(
+        format!("{key}/Report"),
+        async move |s: &mut SubsystemHandle| {
+            report::run(reports, report_shared, report_radars, report_key, s).await
+        },
+    ));
+
+    let plotter = shared.plotter.clone();
+    subsys.start(SubsystemBuilder::new(
+        format!("{key}/Spokes"),
+        async move |s: &mut SubsystemHandle| {
+            stream::run(spokes, key, radars, plotter, encoder, s).await
+        },
+    ));
+
+    subsys.start(SubsystemBuilder::new(
+        format!("{}/Command", info.key()),
+        async move |s: &mut SubsystemHandle| command::run(commands, shared, s).await,
+    ));
+}
+
+/// Start posing as a HALO that shows `info`. For a radar with two ranges
+/// this is whichever of them was found first; the other one follows through
+/// the channel returned with the emulation.
 pub(super) fn spawn(
     info: &RadarInfo,
     radars: &SharedRadars,
     subsys: &SubsystemHandle,
-) -> Option<Running> {
+) -> Option<(Running, Option<MoreRanges>)> {
     let key = info.key();
 
     let Some(local_addr) = local_addr(info) else {
@@ -274,18 +381,9 @@ pub(super) fn spawn(
         );
         return None;
     };
-    // Every socket is opened before anything is announced: a radar the
-    // plotter can command but that cannot report back, or the reverse, is
-    // worse than none.
-    let sockets = multicast_send(&SocketAddr::V4(SPOKE_ADDRESS), local_addr).and_then(|spokes| {
-        Ok((
-            spokes,
-            multicast_send(&SocketAddr::V4(REPORT_ADDRESS), local_addr)?,
-            command::listen(local_addr)?,
-            beacon::open(local_addr)?,
-        ))
-    });
-    let (spoke_socket, report_socket, command_socket, beacon_sockets) = match sockets {
+    let sockets = RangeSockets::open(groups_of(info), local_addr)
+        .and_then(|range| Ok((range, beacon::open(local_addr)?)));
+    let (range_sockets, beacon_sockets) = match sockets {
         Ok(sockets) => sockets,
         Err(e) => {
             log::error!("{key}: --emulate navico: cannot open its sockets on {local_addr}: {e}");
@@ -293,14 +391,16 @@ pub(super) fn spawn(
         }
     };
 
+    let dual_range = info.dual.is_some();
     let model = Model::for_radar(info);
     log::info!(
-        "{key}: shown to Navico chartplotters as a {} on {local_addr}",
+        "{}: shown to Navico chartplotters as a {} on {local_addr}",
+        info.antenna_key(),
         model.name()
     );
 
-    let shared = Arc::new(Shared::new(info.controls.clone(), model));
-    let encoder = spokes::Encoder::new(info.picture_spokes(), &info.get_legend(), shared.clone());
+    let (more_ranges, mut other_range) = tokio::sync::mpsc::unbounded_channel::<RadarInfo>();
+    let info = info.clone();
     let radars = radars.clone();
 
     let tasks = subsys.start(SubsystemBuilder::new(
@@ -309,42 +409,34 @@ pub(super) fn spawn(
             s.start(SubsystemBuilder::new(
                 "Beacon",
                 async move |s: &mut SubsystemHandle| {
-                    beacon::run(local_addr, beacon_sockets, s).await
+                    beacon::run(local_addr, dual_range, beacon_sockets, s).await
                 },
             ));
+            start_range(&info, model, range_sockets, &radars, s);
 
-            let report_shared = shared.clone();
-            let report_radars = radars.clone();
-            let report_key = key.clone();
-            s.start(SubsystemBuilder::new(
-                "Report",
-                async move |s: &mut SubsystemHandle| {
-                    report::run(report_socket, report_shared, report_radars, report_key, s).await
-                },
-            ));
-
-            let plotter = shared.plotter.clone();
-            s.start(SubsystemBuilder::new(
-                "Spokes",
-                async move |s: &mut SubsystemHandle| {
-                    stream::run(spoke_socket, key, radars, plotter, encoder, s).await
-                },
-            ));
-
-            s.start(SubsystemBuilder::new(
-                "Command",
-                async move |s: &mut SubsystemHandle| command::run(command_socket, shared, s).await,
-            ));
-
-            s.on_shutdown_requested().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = s.on_shutdown_requested() => break,
+                    Some(other) = other_range.recv() => {
+                        match RangeSockets::open(groups_of(&other), local_addr) {
+                            Ok(sockets) => start_range(&other, model, sockets, &radars, s),
+                            Err(e) => log::error!(
+                                "{}: --emulate navico: cannot open its sockets on {local_addr}: {e}",
+                                other.key()
+                            ),
+                        }
+                    }
+                }
+            }
             Ok::<(), RadarError>(())
         },
     ));
 
-    Some(Running {
-        tasks,
-        source: local_addr,
-    })
+    Some((
+        Running::new(tasks, local_addr),
+        dual_range.then_some(more_ranges),
+    ))
 }
 
 #[cfg(test)]
@@ -401,19 +493,26 @@ mod tests {
 
     #[test]
     fn a_radar_without_doppler_is_a_halo_20_however_far_it_reaches() {
-        assert_eq!(Model::choose(false, None), Model::Halo20);
-        assert_eq!(Model::choose(false, Some(96 * 1852)), Model::Halo20);
+        assert_eq!(Model::choose(false, false, None), Model::Halo20);
+        assert_eq!(Model::choose(false, false, Some(96 * 1852)), Model::Halo20);
     }
 
     #[test]
     fn a_radar_with_doppler_is_the_smallest_halo_that_reaches_as_far() {
-        let choose = |nm: u32| Model::choose(true, Some(nm * METERS_PER_NAUTICAL_MILE));
+        let choose = |nm: u32| Model::choose(true, false, Some(nm * METERS_PER_NAUTICAL_MILE));
         assert_eq!(choose(24), Model::Halo20Plus);
         assert_eq!(choose(36), Model::Halo20Plus);
         assert_eq!(choose(48), Model::Halo24);
         assert_eq!(choose(72), Model::Halo3000);
         assert_eq!(choose(120), Model::Halo3000);
-        assert_eq!(Model::choose(true, None), Model::Halo20Plus);
+        assert_eq!(Model::choose(true, false, None), Model::Halo20Plus);
+    }
+
+    #[test]
+    fn a_radar_with_two_ranges_is_no_halo_20_even_without_doppler() {
+        assert_eq!(Model::choose(false, true, None), Model::Halo20Plus);
+        let far = Some(48 * METERS_PER_NAUTICAL_MILE);
+        assert_eq!(Model::choose(false, true, far), Model::Halo24);
     }
 
     /// A Raymarine Quantum is found, and shown, before it has said that it

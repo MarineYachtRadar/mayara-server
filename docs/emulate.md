@@ -24,7 +24,7 @@ Radars that were shown on a real plotter this way, and what was checked:
 | ----------------- | -------------------- | ------------------------------------------- | ------------------------------------------- | ------------------------------------------- |
 | Mayara's emulator | picture, controls    | picture, controls                           | not tried                                   | not tried                                   |
 | Garmin Fantom 18x | its own plotter      | picture, controls, distance of fixed echoes | picture, controls, distance of fixed echoes | not tried                                   |
-| Furuno DRS2D-NXT  | picture, transmit and range from the plotter, distance of fixed echoes | picture, transmit, range and moving targets from the plotter, distance of fixed echoes | picture, transmit from the plotter, distance of a fixed echo | its own display                             |
+| Furuno DRS2D-NXT  | picture, transmit and range from the plotter, distance of fixed echoes | picture, transmit, range and moving targets from the plotter, both ranges, distance of fixed echoes | picture, transmit from the plotter, distance of a fixed echo | its own display                             |
 | Navico 4G         | picture, controls, distance of fixed echoes | its own plotter                             | not tried                                   | picture, controls, distance of fixed echoes |
 | Raymarine Quantum Q24D | picture, distance of a fixed echo | not tried | its own plotter | picture, distance of fixed echoes |
 | ONWA KRA1009 | warm-up countdown | picture, controls, warm-up countdown | picture, controls | not tried |
@@ -46,8 +46,8 @@ not been tried.
 ## Which radar is shown
 
 A plotter gets one emulated radar. When Mayara finds a single radar, that is
-the one. When it finds several — and a dual range radar counts as two — it
-shows none and says so in the log, with the id of each:
+the one. When it finds several it shows none and says so in the log, with the
+id of each:
 
 ```text
 --emulate: found several radars (nav1034A, nav1034B), showing none of them; say which with --emulate-radar <id>
@@ -57,9 +57,15 @@ Start it again with the one you want: `--emulate garmin --emulate-radar nav1034A
 The other radars stay available through Mayara's own GUI and the Signal K API
 as usual.
 
+A dual range radar is two radars to Mayara, `fur1234A` and `fur1234B`. A
+Navico plotter is shown both, as the two ranges of one HALO, so there it
+counts as one radar: alone it needs no naming, and next to another radar any
+of `fur1234A`, `fur1234B` and `fur1234` names it. The other plotter brands are
+shown one range, which has to be named.
+
 Without `--multiple-radar` Mayara stops looking once it has found a radar, so
 it does not see a second antenna and shows the first; the two ranges of a dual
-range radar are found together and still need one to be named. Naming a radar
+range radar are found together. Naming a radar
 keeps Mayara listening until that one is found. It goes on asking for radars
 of the brands it has none of yet; if the named radar is of the same brand as
 one already found and does not turn up, add `--multiple-radar`.
@@ -246,13 +252,15 @@ radar it shows:
 
 | The radar has | Mayara poses as | Longest range on the plotter |
 | ------------- | --------------- | ---------------------------- |
-| no Doppler | HALO 20 | 24 NM |
-| Doppler, and reaches 36 NM at most | HALO 20+ | 36 NM |
-| Doppler, and reaches 48 NM at most | HALO 24 | 48 NM |
-| Doppler, and reaches further | HALO 3000 | 96 NM |
+| no Doppler and one range | HALO 20 | 24 NM |
+| Doppler or two ranges, and reaches 36 NM at most | HALO 20+ | 36 NM |
+| Doppler or two ranges, and reaches 48 NM at most | HALO 24 | 48 NM |
+| Doppler or two ranges, and reaches further | HALO 3000 | 96 NM |
 
-A plotter offers its moving-target colours (VelocityTrack) by the model of the
-radar, and the HALO 20 is the one HALO without them.
+A plotter offers its moving-target colours (VelocityTrack) and a second range
+by the model of the radar, and the HALO 20 is the one HALO without either. A
+radar with two ranges is therefore shown as a HALO 20+ or larger even without
+Doppler.
 
 ## What you need
 
@@ -274,7 +282,9 @@ fur1234: shown to Navico chartplotters as a HALO 24 on 169.254.1.2
 A plotter that had another radar before keeps asking for that one and says
 "No Radar". Choose the new one on the plotter: on the radar page, open the
 menu, then **Sources**, and pick the radar named after the model, such as
-`Halo24-001 A`.
+`Halo24-001 A`. A radar with two ranges is listed twice, as `Halo24-001 A` and
+`Halo24-001 B`: each is a range with its own picture and settings, as on a
+real HALO.
 
 Do not use `--emulate navico` on a network that also has a real Navico radar:
 the emulated one uses the multicast addresses a real 4G or HALO does.
@@ -338,8 +348,9 @@ Limits that apply to several radars:
   off: Target Analyzer on a Furuno, MotionScope on a Garmin. The radar decides
   what counts as moving; the plotter's speed threshold is not passed on. A
   Furuno switches its gain to automatic while Target Analyzer is on.
-- **Two ranges.** A radar with two ranges (Furuno DRS-NXT, some Garmin)
-  shows one of them, the one named with `--emulate-radar`.
+- **Two ranges.** Both ranges of a Furuno DRS-NXT or a dual range Garmin are
+  shown, as ranges A and B of the HALO. Switching the second range on and off
+  is the radar's own setting, in Mayara's GUI.
 - **Sea clutter modes.** The plotter's automatic sea clutter is the radar's;
   the offset a HALO lets you give it is not passed on. The automatic modes of a Furuno or Koden stay as they are set
   on the radar.

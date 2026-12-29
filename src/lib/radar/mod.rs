@@ -812,7 +812,7 @@ impl RadarInfo {
         for task in self.tasks.0.lock().unwrap().drain(..) {
             task.initiate_shutdown();
         }
-        crate::output::forget(&self.key);
+        crate::output::forget(&self.key, self.antenna_key());
     }
 
     fn mark_watched_at(&self, now: u64) {
@@ -1543,14 +1543,27 @@ impl SharedRadars {
     ///
     /// It stops at the first radar found unless told to find them all. A radar
     /// named with `--emulate-radar` is one the user is waiting for, so finding
-    /// a different one first does not end the search.
+    /// a different one first does not end the search. Where both ranges of
+    /// a dual range radar are shown, it may be named by its antenna, without
+    /// the "A" or "B" of a range.
     pub(crate) fn keep_looking(&self, args: &Cli) -> bool {
+        let by_antenna = args.emulate.is_some_and(EmulateBrand::shows_both_ranges);
         args.multiple_radar
             || !self.have_discovered()
             || args
                 .emulate_radar
                 .as_deref()
-                .is_some_and(|key| self.get_by_key(key).is_none())
+                .is_some_and(|named| !self.is_found(named, by_antenna))
+    }
+
+    /// Whether a radar with this key, or `by_antenna` with a range of this
+    /// antenna, is known.
+    fn is_found(&self, named: &str, by_antenna: bool) -> bool {
+        let radars = self.radars.read().unwrap();
+        radars
+            .info
+            .values()
+            .any(|info| info.key == named || (by_antenna && info.antenna_key() == named))
     }
 
     /// The alarms of the errors that radars report right now, as far as
@@ -3265,7 +3278,7 @@ fn antenna_position(lat: f64, lon: f64, heading: f64, controls: &SharedControls)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::response::IntoResponse;
 
@@ -3714,6 +3727,31 @@ mod tests {
 
         radars.add(wanted.clone()).unwrap();
         assert!(!radars.keep_looking(&named(&wanted.key())));
+    }
+
+    /// An antenna's name finds its ranges only on a plotter brand that is
+    /// shown both: elsewhere it names no radar, and the search goes on.
+    #[test]
+    fn an_antenna_name_ends_the_search_only_where_both_ranges_are_shown() {
+        use clap::Parser;
+        let radars = SharedRadars::new();
+        let range = radars
+            .add(test_helpers::radar_info(&radars, "0001", Some("A")))
+            .unwrap();
+        let antenna = range.antenna_key();
+        assert_ne!(antenna, range.key());
+
+        let named = |brand: &str| {
+            Cli::parse_from([
+                "mayara-server",
+                "--emulate",
+                brand,
+                "--emulate-radar",
+                antenna,
+            ])
+        };
+        assert!(!radars.keep_looking(&named("navico")));
+        assert!(radars.keep_looking(&named("garmin")));
     }
 
     const NOW: u64 = 10 * 60 * 60 * 1000;
@@ -4645,7 +4683,7 @@ mod tests {
         assert!(0 < between && between < 100, "{between}");
     }
 
-    mod test_helpers {
+    pub(crate) mod test_helpers {
         use super::*;
         use crate::radar::settings::new_auto_standby;
         use clap::Parser;
@@ -4659,7 +4697,7 @@ mod tests {
 
         /// A radar with the `AutoStandby` control at its default, keyed on
         /// `serial` plus the optional dual-range suffix.
-        pub(super) fn radar_info(
+        pub(crate) fn radar_info(
             radars: &SharedRadars,
             serial: &str,
             dual: Option<&str>,
