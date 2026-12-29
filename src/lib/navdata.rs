@@ -3668,6 +3668,26 @@ mod tests {
         assert!(vessels.iter().all(|v| v.mmsi != "351759000"), "{vessels:?}");
     }
 
+    /// An extended class B report carries position and name in one.
+    #[test]
+    fn an_extended_class_b_report_places_and_names_a_vessel() {
+        let _globals = nav_globals();
+        init_ais_store(tokio::sync::broadcast::channel(16).0);
+        let store = get_ais_store().unwrap();
+        store.evict(&ais_context(367_059_850));
+
+        nmea0183_receiver()
+            .parse_nmea0183(
+                "!AIVDM,1,1,,B,C5N3SRgPEnJGEBT>NhWAwwo862PaLELTBJ:V00000000S0D:R220,0*0B",
+            )
+            .unwrap();
+
+        let vessels = store.get_all_active();
+        let vessel = vessels.iter().find(|v| v.mmsi == "367059850").unwrap();
+        assert!(vessel.position.is_some());
+        assert_eq!(vessel.name.as_deref(), Some("CAPT.J.RIMES"));
+    }
+
     #[test]
     fn an_ais_speed_that_is_not_known_is_passed_on_as_such() {
         let position = AisPosition {

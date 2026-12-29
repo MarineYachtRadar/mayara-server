@@ -674,6 +674,17 @@ fn ais_message(payload: &str, fill: usize, own_vessel: bool) -> Result<Sentence,
         }
         // Class B position report.
         18 => (ais_position(&bits, &CLASS_B_POSITION)?, None),
+        // Extended class B position report: a position as in the plain one,
+        // with name and size, sent when a base station asks for it.
+        19 => {
+            const NAME: usize = 143;
+            const DIMENSIONS: DimensionsLayout = DimensionsLayout(271);
+            bits.require(DIMENSIONS.end())?;
+            (
+                ais_position(&bits, &CLASS_B_POSITION)?,
+                Some(ais_particulars(&bits, Some(NAME), Some(&DIMENSIONS))),
+            )
+        }
         // Class B static data, sent as two messages: the name, and the rest.
         24 => (None, Some(ais_class_b_static(&bits, mmsi)?)),
         _ => return Err(Error::Unsupported),
@@ -962,8 +973,6 @@ mod tests {
             "$GPGSV,3,1,11,03,03,111,00,04,15,270,00,06,01,010,00,13,06,292,00*74",
             // An AIS base station report.
             "!AIVDM,1,1,,A,403OviQuMGCqWrRO9>E6fE700@GO,0*4D",
-            // An extended class B position report.
-            "!AIVDM,1,1,,B,C5N3SRgPEnJGEBT>NhWAwwo862PaLELTBJ:V00000000S0D:R220,0*0B",
             // A long-range AIS report: its position is too coarse to place a
             // vessel on a radar picture.
             "!AIVDM,1,1,,B,KC5E2b@U19PFdLbMuc5=ROv62<7m,0*16",
@@ -1074,6 +1083,31 @@ mod tests {
         assert!(close(position.sog_knots.unwrap(), 0.1));
         assert!(close(position.cog_true.unwrap(), 79.6));
         assert_eq!(position.heading_true, None);
+    }
+
+    #[test]
+    fn an_extended_class_b_report_places_names_and_sizes_a_vessel() {
+        let report = ais("!AIVDM,1,1,,B,C5N3SRgPEnJGEBT>NhWAwwo862PaLELTBJ:V00000000S0D:R220,0*0B");
+
+        assert_eq!(report.mmsi, 367_059_850);
+        let position = report.position.unwrap();
+        assert!(close(position.latitude, 29.543695), "{position:?}");
+        assert!(close(position.longitude, -88.810392), "{position:?}");
+        assert!(close(position.sog_knots.unwrap(), 8.7));
+        assert!(close(position.cog_true.unwrap(), 335.9));
+        assert_eq!(position.heading_true, None);
+        let particulars = report.particulars.unwrap();
+        assert_eq!(particulars.name.as_deref(), Some("CAPT.J.RIMES"));
+        assert_eq!(particulars.length, Some(26.0));
+        assert_eq!(particulars.beam, Some(8.0));
+    }
+
+    #[test]
+    fn an_extended_class_b_report_cut_short_is_invalid() {
+        assert!(matches!(
+            parse("!AIVDM,1,1,,B,C5N3SRgPEnJGEBT>NhWAwwo862PaLELTBJ:V00000000S0,0"),
+            Err(Error::Invalid(_))
+        ));
     }
 
     #[test]
