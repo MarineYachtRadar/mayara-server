@@ -4,7 +4,9 @@
 //! chartplotter can display the picture of any radar mayara supports. The
 //! plotter discovers the emulated radar exactly as it would a real xHD, and
 //! the controls it offers (range, gain, sea, rain, transmit) are translated
-//! into mayara control changes on the source radar.
+//! into mayara control changes on the source radar. A radar that marks moving
+//! targets is shown with MotionScope, which a real xHD does not have: the
+//! plotter goes by the capabilities the radar claims, not by its model.
 //!
 //! Five tasks run concurrently:
 //!
@@ -18,6 +20,7 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use network_interface::{NetworkInterface, NetworkInterfaceConfig};
 use tokio::sync::mpsc;
@@ -26,7 +29,7 @@ use tokio_graceful_shutdown::{SubsystemBuilder, SubsystemHandle};
 use crate::brand::garmin::protocol::{DATA_ADDRESS, GMN_HEADER_LEN, REPORT_ADDRESS};
 use crate::output::{PendingRange, PlotterWatch, Running, multicast_send, stream};
 use crate::radar::settings::{ControlId, SharedControls};
-use crate::radar::{RadarError, RadarInfo, SharedRadars};
+use crate::radar::{Legend, RadarError, RadarInfo, SharedRadars};
 
 mod cdm;
 mod command;
@@ -65,6 +68,10 @@ pub(super) struct Shared {
     /// Command acknowledgements waiting to go out on the report stream, which
     /// owns the socket they have to be sent from.
     echo_tx: mpsc::Sender<Vec<u8>>,
+    /// Whether the radar's picture has colours for moving targets. A radar
+    /// may have the Doppler control without (a HALO 20), and says what it
+    /// is only some time after it is found.
+    doppler_picture: AtomicBool,
 }
 
 impl Shared {
@@ -76,6 +83,7 @@ impl Shared {
                 plotter: Arc::default(),
                 pending_range: PendingRange::default(),
                 echo_tx,
+                doppler_picture: AtomicBool::new(false),
             },
             echo_rx,
         )
@@ -108,6 +116,26 @@ impl Shared {
             .get(&id)
             .filter(|c| c.has_enabled())
             .map(|c| c.enabled.unwrap_or_default())
+    }
+
+    /// Whether the source radar can mark moving targets, which a Garmin
+    /// plotter offers as MotionScope.
+    fn has_doppler(&self) -> bool {
+        self.doppler_picture.load(Ordering::Relaxed)
+            && self.controls.contains_key(&ControlId::Doppler)
+    }
+
+    fn settle_doppler(&self, legend: &Legend) {
+        let marks_moving_targets = legend.doppler_approaching.is_some();
+        self.doppler_picture
+            .store(marks_moving_targets, Ordering::Relaxed);
+    }
+
+    /// Whether the source radar marks moving targets right now. A radar with
+    /// several Doppler modes has it on in any of them.
+    fn doppler_on(&self) -> bool {
+        self.control(ControlId::Doppler)
+            .is_some_and(|mode| mode > 0.0)
     }
 
     /// Range to report to the plotter, always an entry of the xHD range table.
@@ -305,6 +333,33 @@ pub(super) mod tests {
             &[ControlId::Range],
             &[ControlId::Gain, ControlId::Sea, ControlId::Rain],
         )
+    }
+
+    /// Controls of a radar that also marks moving targets, with the modes a
+    /// Furuno NXT has.
+    pub(super) fn controls_with_doppler() -> SharedControls {
+        use crate::radar::settings::{HAS_AUTO_NOT_ADJUSTABLE, new_auto, new_list, new_numeric};
+
+        let mut controls = HashMap::new();
+        new_numeric(ControlId::Range, 0., 100_000.).build(&mut controls);
+        new_auto(ControlId::Gain, 0., 100., HAS_AUTO_NOT_ADJUSTABLE).build(&mut controls);
+        new_list(ControlId::Doppler, &["Off", "Target", "Rain"]).build(&mut controls);
+        SharedControls::new(
+            "test".to_string(),
+            tokio::sync::broadcast::Sender::new(1),
+            &Cli::parse_from(["mayara"]),
+            controls,
+        )
+    }
+
+    /// A radar that marks moving targets, in its controls and its picture.
+    pub(super) fn shared_with_doppler() -> (Shared, mpsc::Receiver<Vec<u8>>) {
+        use crate::TargetMode;
+        use crate::radar::default_legend;
+
+        let (shared, echo_rx) = Shared::new(controls_with_doppler());
+        shared.settle_doppler(&default_legend(&TargetMode::None, 1, false, 16));
+        (shared, echo_rx)
     }
 
     /// Controls as a brand registers them: those in `manual` have no automatic

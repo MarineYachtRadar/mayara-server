@@ -199,7 +199,7 @@ fn reports(shared: &Shared) -> Vec<Vec<u8>> {
     let rain = percent_to_wire(shared.control(ControlId::Rain));
     let rain_mode = u8::from(shared.control_enabled(ControlId::Rain).unwrap_or(rain > 0));
 
-    vec![
+    let mut reports = vec![
         packet_u8(MSG_SCANNER_STATE, scanner_state),
         packet_u32(MSG_STATE_CHANGE, state_change),
         packet_u8(MSG_TRANSMIT_MODE, u8::from(transmitting)),
@@ -251,9 +251,17 @@ fn reports(shared: &Shared) -> Vec<Vec<u8>> {
         packet_u32(MSG_MAX_RANGE, *XHD_RANGES_M.last().unwrap()),
         packet_u32(MSG_SPOKE_TOTAL, SPOKE_TOTAL),
         packet_u16(MSG_INPUT_VOLTAGE, INPUT_VOLTAGE_DV),
-        capability_report(&shared.controls),
+        capability_report(shared),
         range_table(),
-    ]
+    ];
+    // An xHD has no MotionScope and reports none.
+    if shared.has_doppler() {
+        reports.push(packet_u8(
+            MSG_RANGE_A_DOPPLER_MODE,
+            u8::from(shared.doppler_on()),
+        ));
+    }
+    reports
 }
 
 /// A control value in percent as the enhanced protocol carries it.
@@ -262,8 +270,9 @@ fn percent_to_wire(percent: Option<f64>) -> u16 {
 }
 
 /// The `0x09B1` capability bitmap of the emulated radar, as five 64-bit words.
-fn capability_report(controls: &SharedControls) -> Vec<u8> {
-    packet(MSG_CAPABILITY, &emulated_capabilities(controls).to_body())
+fn capability_report(shared: &Shared) -> Vec<u8> {
+    let capabilities = emulated_capabilities(&shared.controls, shared.has_doppler());
+    packet(MSG_CAPABILITY, &capabilities.to_body())
 }
 
 /// What the emulated radar claims it can do: the class bits, plus one bit per
@@ -285,7 +294,7 @@ fn capability_report(controls: &SharedControls) -> Vec<u8> {
 /// `QUICK_ADJUST_PANEL` is left clear for a different reason: which control
 /// each of its three slots adjusts is not known, and a slot guessed wrong is a
 /// slider that moves the wrong setting.
-fn emulated_capabilities(controls: &SharedControls) -> GarminCapabilities {
+fn emulated_capabilities(controls: &SharedControls, has_doppler: bool) -> GarminCapabilities {
     let mut bits = CLASS_CAPABILITIES.to_vec();
 
     if controls.contains_key(&ControlId::Power) {
@@ -315,6 +324,16 @@ fn emulated_capabilities(controls: &SharedControls) -> GarminCapabilities {
             cap::RANGE_A_RAIN_CONTROL,
             cap::RANGE_A_RAIN_MODE,
             cap::RANGE_A_RAIN_GAIN,
+        ]);
+    }
+
+    // MotionScope. Its sensitivity is left unclaimed: no other radar has a
+    // setting that means the same.
+    if has_doppler {
+        bits.extend([
+            cap::DOPPLER_GROUP_A,
+            cap::DOPPLER_GROUP_B,
+            cap::DOPPLER_RANGE_A,
         ]);
     }
 
@@ -511,6 +530,44 @@ mod tests {
         let (shared, _echo_rx) = Shared::new(controls);
         let broadcast = report_of(&super::reports(&shared), MSG_CAPABILITY);
         GarminCapabilities::parse(&broadcast).expect("valid capabilities")
+    }
+
+    #[test]
+    fn motionscope_is_claimed_and_reported_for_a_radar_that_marks_moving_targets() {
+        use crate::output::garmin_xhd::tests::{controls_with_doppler, shared_with_doppler};
+
+        let (shared, _echo_rx) = shared_with_doppler();
+        let reported = super::emulated_capabilities(&shared.controls, shared.has_doppler());
+
+        // A HALO 20 has the Doppler control but no Doppler.
+        assert!(!claimed(controls_with_doppler()).has(cap::DOPPLER_GROUP_A));
+        for bit in [
+            cap::DOPPLER_GROUP_A,
+            cap::DOPPLER_GROUP_B,
+            cap::DOPPLER_RANGE_A,
+        ] {
+            assert!(reported.has(bit), "capability 0x{bit:02x} not claimed");
+        }
+        assert!(!reported.has(cap::DOPPLER_RANGE_B));
+        assert!(!reported.has(cap::DOPPLER_SENSITIVITY_A));
+
+        let mode = |shared: &Shared| report_of(&super::reports(shared), MSG_RANGE_A_DOPPLER_MODE);
+        assert_eq!(mode(&shared), [0]);
+        // On in any mode the radar has it on in.
+        shared.controls.set(&ControlId::Doppler, 2., None).unwrap();
+        assert_eq!(mode(&shared), [1]);
+    }
+
+    #[test]
+    fn a_radar_without_doppler_is_a_plain_xhd() {
+        let (shared, _echo_rx) = Shared::new(controls());
+        let reported = claimed(controls());
+        assert!(!reported.has(cap::DOPPLER_RANGE_A));
+        assert!(
+            super::reports(&shared)
+                .iter()
+                .all(|report| !report.starts_with(&MSG_RANGE_A_DOPPLER_MODE.to_le_bytes()))
+        );
     }
 
     #[test]
