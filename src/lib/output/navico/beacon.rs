@@ -1,8 +1,8 @@
-//! Discovery of the emulated 3G (`236.6.7.5:6878`).
+//! Discovery of the emulated HALO (`236.6.7.5:6878`).
 //!
 //! A plotter looking for radars sends a two-byte query to the discovery
 //! group, and every radar answers there with a beacon that lists where its
-//! services are. The emulated radar answers with the beacon of a 3G.
+//! services are. The emulated radar answers with the beacon of a HALO.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
@@ -21,29 +21,28 @@ use crate::replay::RadarSocket;
 use super::{COMMAND_ADDRESS, REPORT_ADDRESS, SPOKE_ADDRESS};
 
 /// Serial number the emulated radar gives. Ten digits, as a real one has.
-const SERIAL_NO: &[u8] = b"0000000001";
+pub(super) const SERIAL_NO: &[u8] = b"0000000001";
 const SERIAL_NO_LENGTH: usize = 16;
 
-/// Port in the beacon's own address field, as every 3G and 4G sends it.
-const RADAR_PORT: u16 = 0x0101;
+/// The two bytes after the radar's address. What they say is not known:
+/// a HALO 20+ sends these, a HALO 24 `31 31` and a 3G or 4G `01 01`.
+const ADDRESS_TAIL: [u8; 2] = [0x01, 0x33];
 
 /// The byte between a group's service type and its scanner, constant in
 /// every capture.
 const GROUP_MARKER: u8 = 0x20;
 
-/// The scanner a 3G's services belong to: it has only an A.
-const SCANNER_A: u8 = 1;
+/// The range a group's services belong to. A dual range HALO lists a second
+/// set of them for range B.
+const RANGE_A: u8 = 1;
 
-/// Service types of the groups a 3G lists besides its radar service. What
+/// Service types of the groups a HALO lists besides its radar service. What
 /// they serve is not all known: the plotter's heading and speed go to the
 /// last one, and nothing mayara needs comes from any of them. They are
 /// listed because a real radar lists them.
 const SERVICE_TYPE_UNKNOWN_FFFD: u16 = 0xfffd;
 const SERVICE_TYPE_UNKNOWN_1F: u16 = 0x001f;
 const SERVICE_TYPE_NAVIGATION: u16 = 0x0012;
-
-/// Port of the one service a 3G lists at its own address.
-const OWN_SERVICE_PORT: u16 = 5984;
 
 const fn group(a: u8, port: u16) -> SocketAddrV4 {
     SocketAddrV4::new(Ipv4Addr::new(236, 6, 7, a), port)
@@ -52,24 +51,23 @@ const fn group(a: u8, port: u16) -> SocketAddrV4 {
 /// One device group: its service type and its `(subtype, address)` entries.
 type Group<'a> = (u16, &'a [(u16, SocketAddrV4)]);
 
-/// Build the `0xB201` beacon of a 3G at `local_addr`.
+/// Build the `0xB201` beacon of a HALO at `local_addr`.
 ///
 /// ```text
-///   [opcode: 2] [serial: 16] [radar ip: 4] [radar port: 2] [groups: 2]
+///   [opcode: 2] [serial: 16] [radar ip: 4] [tail: 2] [groups: 2]
 ///   For each device group:
-///     [service_type: 2] [marker: 1] [scanner: 1] [services: 2]
+///     [service_type: 2] [marker: 1] [range: 1] [services: 2]
 ///     For each service:
 ///       [subtype: 2] [zero: 2] [ip: 4] [port: 2]
 /// ```
 ///
 /// Addresses are in network order, everything else is little-endian.
 pub(super) fn beacon(local_addr: Ipv4Addr) -> Vec<u8> {
-    let own = SocketAddrV4::new(local_addr, OWN_SERVICE_PORT);
     let groups: [Group; 4] = [
         (
             SERVICE_TYPE_UNKNOWN_FFFD,
             &[
-                (SPOKE_DATA_SUBTYPE, own),
+                (SPOKE_DATA_SUBTYPE, group(12, 6000)),
                 (COMMAND_SUBTYPE, group(22, 6694)),
             ],
         ),
@@ -103,13 +101,13 @@ pub(super) fn beacon(local_addr: Ipv4Addr) -> Vec<u8> {
     serial[..SERIAL_NO.len()].copy_from_slice(SERIAL_NO);
     packet.extend_from_slice(&serial);
     packet.extend_from_slice(&local_addr.octets());
-    packet.extend_from_slice(&RADAR_PORT.to_be_bytes());
+    packet.extend_from_slice(&ADDRESS_TAIL);
     packet.extend_from_slice(&(groups.len() as u16).to_le_bytes());
 
     for (service_type, services) in groups {
         packet.extend_from_slice(&service_type.to_le_bytes());
         packet.push(GROUP_MARKER);
-        packet.push(SCANNER_A);
+        packet.push(RANGE_A);
         packet.extend_from_slice(&(services.len() as u16).to_le_bytes());
         for (subtype, addr) in services {
             packet.extend_from_slice(&subtype.to_le_bytes());
@@ -154,7 +152,7 @@ pub(super) async fn run(
                     continue;
                 }
                 if let Err(e) = send.send(&beacon).await {
-                    log::warn!("Navico 3G beacon: send failed: {e}");
+                    log::warn!("Navico HALO beacon: send failed: {e}");
                 }
             }
         }
@@ -165,12 +163,23 @@ pub(super) async fn run(
 mod tests {
     use super::*;
 
-    /// The beacon of a real Broadband 3G at 169.254.57.197.
-    const REAL_3G_BEACON: &str = "01b231383034343031383132000000000000a9fe39c501010400\
-        fdff2001020010000000a9fe39c5176011000000ec0607161a26\
+    /// The beacon of a real HALO 20+ at 192.168.1.10, which lists a second
+    /// set of services for range B.
+    const REAL_HALO_20_PLUS_BEACON: &str = "01b2313239383438373730000000000000 00c0a8010a01330600\
+        fdff2001020010000000ec06070c177011000000ec0607161a26\
         1f002001020010000000ec0607171a1c11000000ec0607181a1d\
         10002001030010000000ec0607081a1611000000ec06070a1a1812000000ec0607091a17\
-        12002001030010000000ec0607121a2011000000ec0607141a2212000000ec0607131a21";
+        10002002030010000000ec06070d177111000000ec06070e177212000000ec06070d1773\
+        12002001030010000000ec0607121a2011000000ec0607141a2212000000ec0607131a21\
+        12002002030010000000ec06070d177411000000ec06070f177512000000ec06070d1776";
+
+    /// Length of a device group with three services.
+    const GROUP_LENGTH: usize = 6 + 3 * 10;
+    /// Where the groups of range B start: after the first radar group, and
+    /// at the end.
+    const RADAR_GROUP_B: usize = 26 + 2 * 26 + GROUP_LENGTH;
+    const NAVIGATION_GROUP_B: usize = RADAR_GROUP_B + 2 * GROUP_LENGTH;
+    const GROUP_COUNT: usize = 24;
 
     fn hex(s: &str) -> Vec<u8> {
         let digits: Vec<u8> = s.bytes().filter(u8::is_ascii_hexdigit).collect();
@@ -181,9 +190,13 @@ mod tests {
     }
 
     #[test]
-    fn the_beacon_is_a_real_3gs_but_for_the_serial_number() {
-        let mut real = hex(REAL_3G_BEACON);
-        let ours = beacon(Ipv4Addr::new(169, 254, 57, 197));
+    fn the_beacon_is_a_real_halos_but_for_range_b_and_the_serial_number() {
+        let mut real = hex(REAL_HALO_20_PLUS_BEACON);
+        assert_eq!(real.len(), 222);
+        real.truncate(NAVIGATION_GROUP_B);
+        real.drain(RADAR_GROUP_B..RADAR_GROUP_B + GROUP_LENGTH);
+        real[GROUP_COUNT] = 4;
+        let ours = beacon(Ipv4Addr::new(192, 168, 1, 10));
 
         // Bytes 2..18 hold the serial number.
         real[2..18].copy_from_slice(&ours[2..18]);

@@ -22,8 +22,8 @@ pub(super) fn intensity_table(legend: &Legend) -> [u8; 256] {
         }
     }
 
-    // The radars posed as have no Doppler, so a moving target has to be shown
-    // as an echo. Approaching and receding targets are solid returns; the
+    // Where the radar posed as has no Doppler, a moving target has to be
+    // shown as an echo. Approaching and receding targets are solid returns; the
     // rain class that Furuno's NXT reports is a soft one, and painting it at
     // full strength would turn a rain shower into a coastline.
     let bands = [

@@ -1,13 +1,14 @@
-//! Posing as a Navico Broadband 3G.
+//! Posing as a Navico HALO.
 //!
-//! Emulates a Broadband 3G radar so a Simrad, B&G or Lowrance chartplotter
-//! can display the picture of any radar mayara supports. A 3G is the plainest
-//! Navico radar a current plotter knows: one range, no Doppler. The plotter
-//! finds the emulated radar the way it finds a real one, and its range, gain,
-//! sea, rain and transmit controls are translated into mayara control changes
-//! on the source radar.
+//! Emulates a HALO radar so a Simrad, B&G or Lowrance chartplotter can
+//! display the picture of any radar mayara supports. Which HALO depends on
+//! the radar shown: a HALO 20 for one without Doppler, and for one with
+//! Doppler the smallest of the HALO 20+, HALO 24 and HALO 3000 that reaches
+//! as far as it does. The plotter finds the emulated radar the way it finds
+//! a real one, and its range, gain, sea, rain, Doppler and transmit controls
+//! are translated into mayara control changes on the source radar.
 //!
-//! Four tasks run concurrently, on the multicast groups a real 3G uses:
+//! Four tasks run concurrently, on the multicast groups a real HALO uses:
 //!
 //! | Task      | Direction | Endpoint          | Contents                       |
 //! |-----------|-----------|-------------------|--------------------------------|
@@ -18,6 +19,7 @@
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tokio::sync::Notify;
 use tokio_graceful_shutdown::{SubsystemBuilder, SubsystemHandle};
@@ -32,7 +34,7 @@ mod command;
 mod report;
 mod spokes;
 
-/// The multicast groups of scanner A of a 3G or 4G, as its beacon lists them.
+/// The multicast groups of range A of a HALO 20+, as its beacon lists them.
 const SPOKE_ADDRESS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(236, 6, 7, 8), 6678);
 const REPORT_ADDRESS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(236, 6, 7, 9), 6679);
 const COMMAND_ADDRESS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(236, 6, 7, 10), 6680);
@@ -49,24 +51,159 @@ fn wire_to_percent(wire: u8) -> f64 {
     (wire as f64 / WIRE_PER_PERCENT).round()
 }
 
+const METERS_PER_NAUTICAL_MILE: u32 = 1852;
+
+/// The HALO the emulated radar says it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Model {
+    Halo20,
+    Halo20Plus,
+    Halo24,
+    Halo3000,
+}
+
+impl Model {
+    /// The HALO for a radar with or without Doppler that reaches `max_range_m`.
+    ///
+    /// A plotter offers Doppler by model, and of the HALOs only the HALO 20
+    /// has none. The others differ in how far they reach, so the smallest
+    /// that reaches as far as the radar is taken: the plotter then offers no
+    /// range the radar lacks, as far as a HALO's own limit allows.
+    fn choose(doppler: bool, max_range_m: Option<u32>) -> Self {
+        if !doppler {
+            return Self::Halo20;
+        }
+        let reaches = |model: Self| {
+            max_range_m
+                .is_none_or(|meters| meters <= model.max_range_nm() * METERS_PER_NAUTICAL_MILE)
+        };
+        [Self::Halo20Plus, Self::Halo24]
+            .into_iter()
+            .find(|model| reaches(*model))
+            .unwrap_or(Self::Halo3000)
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Halo20 => "HALO 20",
+            Self::Halo20Plus => "HALO 20+",
+            Self::Halo24 => "HALO 24",
+            Self::Halo3000 => "HALO 3000",
+        }
+    }
+
+    /// The scanner type in `0xC403`, by which a plotter knows the model.
+    fn scanner_type(self) -> u32 {
+        match self {
+            Self::Halo20 => 17,
+            Self::Halo20Plus => 18,
+            Self::Halo24 => 16,
+            Self::Halo3000 => 20,
+        }
+    }
+
+    fn max_range_nm(self) -> u32 {
+        match self {
+            Self::Halo20 => 24,
+            Self::Halo20Plus => 36,
+            Self::Halo24 => 48,
+            Self::Halo3000 => 96,
+        }
+    }
+
+    fn has_doppler(self) -> bool {
+        self != Self::Halo20
+    }
+
+    const ALL: [Self; 4] = [Self::Halo20, Self::Halo20Plus, Self::Halo24, Self::Halo3000];
+
+    fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|model| *model == self)
+            .expect("every model is listed")
+    }
+
+    /// The HALO for what `info` says the radar can do.
+    fn for_radar(info: &RadarInfo) -> Self {
+        let max_range_m = info
+            .ranges
+            .all
+            .iter()
+            .map(|range| range.distance() as u32)
+            .max();
+        Self::choose(info.get_legend().doppler_approaching.is_some(), max_range_m)
+    }
+}
+
 /// State the outgoing tasks share with the command listener.
 struct Shared {
     controls: SharedControls,
+    /// Which HALO the radar is shown as, as a place in [`Model::ALL`]. It
+    /// can change: a radar is found before it has said what it can do.
+    model: AtomicUsize,
     /// Fed by everything a plotter sends the emulated radar.
     plotter: Arc<PlotterWatch>,
     pending_range: PendingRange,
+    /// The plotter asked for approaching targets only. Few radars can do
+    /// that themselves, so the receding ones are taken out here.
+    approaching_only: AtomicBool,
     /// Wakes the report task, so a plotter sees its command confirmed at
     /// once and not at the next periodic report.
     report_now: Notify,
 }
 
+/// How the emulated radar marks moving targets, as a HALO reports it in
+/// `0xC408` and takes it in `0xC123`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Doppler {
+    Off = 0,
+    Both = 1,
+    Approaching = 2,
+}
+
 impl Shared {
-    fn new(controls: SharedControls) -> Self {
+    fn new(controls: SharedControls, model: Model) -> Self {
         Self {
             controls,
+            model: AtomicUsize::new(model.index()),
             plotter: Arc::default(),
             pending_range: PendingRange::default(),
+            approaching_only: AtomicBool::new(false),
             report_now: Notify::new(),
+        }
+    }
+
+    fn model(&self) -> Model {
+        Model::ALL[self.model.load(Ordering::Relaxed)]
+    }
+
+    /// Show the radar `key` as `model`, the HALO that fits what it says it
+    /// can do now.
+    ///
+    /// A radar is shown from the moment it is found, and some say only later
+    /// that they have Doppler (a Raymarine Quantum) or how far they reach.
+    fn settle_model(&self, key: &str, model: Model) {
+        let was = Model::ALL[self.model.swap(model.index(), Ordering::Relaxed)];
+        if was != model {
+            log::info!(
+                "{key}: shown to Navico chartplotters as a {} now, not a {}",
+                model.name(),
+                was.name()
+            );
+        }
+    }
+
+    /// What moving targets the picture marks now.
+    fn doppler(&self) -> Doppler {
+        let on = self.model().has_doppler()
+            && self
+                .control(ControlId::Doppler)
+                .is_some_and(|mode| mode > 0.);
+        match (on, self.approaching_only.load(Ordering::Relaxed)) {
+            (false, _) => Doppler::Off,
+            (true, false) => Doppler::Both,
+            (true, true) => Doppler::Approaching,
         }
     }
 
@@ -122,7 +259,7 @@ fn local_addr(info: &RadarInfo) -> Option<Ipv4Addr> {
     (!info.nic_addr.is_loopback()).then_some(info.nic_addr)
 }
 
-/// Start posing as a Broadband 3G that shows `info`.
+/// Start posing as a HALO that shows `info`.
 pub(super) fn spawn(
     info: &RadarInfo,
     radars: &SharedRadars,
@@ -156,14 +293,18 @@ pub(super) fn spawn(
         }
     };
 
-    log::info!("{key}: shown to Navico chartplotters as a Broadband 3G on {local_addr}");
+    let model = Model::for_radar(info);
+    log::info!(
+        "{key}: shown to Navico chartplotters as a {} on {local_addr}",
+        model.name()
+    );
 
-    let shared = Arc::new(Shared::new(info.controls.clone()));
-    let encoder = spokes::Encoder::new(info.picture_spokes(), &info.get_legend());
+    let shared = Arc::new(Shared::new(info.controls.clone(), model));
+    let encoder = spokes::Encoder::new(info.picture_spokes(), &info.get_legend(), shared.clone());
     let radars = radars.clone();
 
     let tasks = subsys.start(SubsystemBuilder::new(
-        format!("{key}/Navico3G"),
+        format!("{key}/NavicoHalo"),
         async move |s: &mut SubsystemHandle| {
             s.start(SubsystemBuilder::new(
                 "Beacon",
@@ -173,10 +314,12 @@ pub(super) fn spawn(
             ));
 
             let report_shared = shared.clone();
+            let report_radars = radars.clone();
+            let report_key = key.clone();
             s.start(SubsystemBuilder::new(
                 "Report",
                 async move |s: &mut SubsystemHandle| {
-                    report::run(report_socket, report_shared, s).await
+                    report::run(report_socket, report_shared, report_radars, report_key, s).await
                 },
             ));
 
@@ -230,7 +373,7 @@ mod tests {
     }
 
     pub(super) fn controls() -> SharedControls {
-        use crate::radar::settings::{HAS_AUTO_NOT_ADJUSTABLE, new_auto, new_numeric};
+        use crate::radar::settings::{HAS_AUTO_NOT_ADJUSTABLE, new_auto, new_list, new_numeric};
 
         let mut controls = HashMap::new();
         new_numeric(ControlId::Range, 0., 100_000.).build(&mut controls);
@@ -238,6 +381,7 @@ mod tests {
         for id in [ControlId::Gain, ControlId::Sea, ControlId::Rain] {
             new_auto(id, 0., 100., HAS_AUTO_NOT_ADJUSTABLE).build(&mut controls);
         }
+        new_list(ControlId::Doppler, &["Off", "On"]).build(&mut controls);
         SharedControls::new(
             "test".to_string(),
             tokio::sync::broadcast::Sender::new(1),
@@ -256,8 +400,52 @@ mod tests {
     }
 
     #[test]
+    fn a_radar_without_doppler_is_a_halo_20_however_far_it_reaches() {
+        assert_eq!(Model::choose(false, None), Model::Halo20);
+        assert_eq!(Model::choose(false, Some(96 * 1852)), Model::Halo20);
+    }
+
+    #[test]
+    fn a_radar_with_doppler_is_the_smallest_halo_that_reaches_as_far() {
+        let choose = |nm: u32| Model::choose(true, Some(nm * METERS_PER_NAUTICAL_MILE));
+        assert_eq!(choose(24), Model::Halo20Plus);
+        assert_eq!(choose(36), Model::Halo20Plus);
+        assert_eq!(choose(48), Model::Halo24);
+        assert_eq!(choose(72), Model::Halo3000);
+        assert_eq!(choose(120), Model::Halo3000);
+        assert_eq!(Model::choose(true, None), Model::Halo20Plus);
+    }
+
+    /// A Raymarine Quantum is found, and shown, before it has said that it
+    /// has Doppler.
+    #[test]
+    fn a_radar_that_says_later_what_it_can_do_becomes_another_halo() {
+        let shared = Shared::new(controls(), Model::Halo20);
+        shared.controls.set(&ControlId::Doppler, 1., None).unwrap();
+        assert_eq!(shared.doppler(), Doppler::Off, "a HALO 20 has none");
+
+        shared.settle_model("ray1", Model::Halo24);
+        assert_eq!(shared.model(), Model::Halo24);
+        assert_eq!(shared.doppler(), Doppler::Both);
+    }
+
+    #[test]
+    fn moving_targets_are_marked_when_the_radar_marks_them() {
+        let shared = Shared::new(controls(), Model::Halo20Plus);
+        assert_eq!(shared.doppler(), Doppler::Off);
+
+        shared.controls.set(&ControlId::Doppler, 1., None).unwrap();
+        assert_eq!(shared.doppler(), Doppler::Both);
+        shared.approaching_only.store(true, Ordering::Relaxed);
+        assert_eq!(shared.doppler(), Doppler::Approaching);
+
+        let plain = Shared::new(shared.controls.clone(), Model::Halo20);
+        assert_eq!(plain.doppler(), Doppler::Off);
+    }
+
+    #[test]
     fn no_range_is_reported_until_the_radar_has_one() {
-        let shared = Shared::new(controls());
+        let shared = Shared::new(controls(), Model::Halo20Plus);
         assert_eq!(shared.range_m(), None);
 
         shared.controls.set(&ControlId::Range, 5000., None).unwrap();
