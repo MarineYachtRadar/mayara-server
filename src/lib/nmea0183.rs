@@ -211,7 +211,12 @@ impl Parser {
         const SEQUENCE: usize = 3;
         const CHANNEL: usize = 4;
         let head: Vec<&str> = sentence.split(',').take(CHANNEL + 1).collect();
-        if head.len() <= CHANNEL || !head[0].starts_with('!') || head[COUNT] == "1" {
+        // The count is read as `ais` reads it: "01" is a single part too,
+        // which is no part of any message that waits.
+        let single_part = head
+            .get(COUNT)
+            .is_some_and(|count| count.parse() == Ok(1u8));
+        if head.len() <= CHANNEL || !head[0].starts_with('!') || single_part {
             return;
         }
         let own_vessel = match formatter(&head[0][1..]) {
@@ -975,6 +980,21 @@ mod tests {
         assert_eq!(parser.parse(STATIC_DATA_PARTS[0]), Ok(Sentence::AisPart));
         assert!(matches!(parser.parse(&too_long), Err(Error::Invalid(_))));
         assert_eq!(parser.parse(STATIC_DATA_PARTS[1]), Ok(Sentence::AisPart));
+    }
+
+    #[test]
+    fn a_single_part_too_long_to_read_leaves_a_waiting_message_alone() {
+        let mut parser = Parser::new();
+
+        for count in ["1", "01"] {
+            let too_long = format!("!AIVDM,{count},1,1,A,{},0", "5".repeat(MAX_SENTENCE_LENGTH));
+            assert_eq!(parser.parse(STATIC_DATA_PARTS[0]), Ok(Sentence::AisPart));
+            assert!(matches!(parser.parse(&too_long), Err(Error::Invalid(_))));
+            assert!(
+                matches!(parser.parse(STATIC_DATA_PARTS[1]), Ok(Sentence::Ais(_))),
+                "{count}"
+            );
+        }
     }
 
     #[test]
