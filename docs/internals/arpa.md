@@ -52,7 +52,9 @@ Things that hold across these:
 
 ## Scoring
 
-Each `tests/arpa_*.rs` replays a recording, or runs the emulator, through the whole server and compares the scores with a committed baseline in `tests/arpa/*-baseline.json`. A test fails when a score gets worse, and also when it gets better or goes missing, so that every change to a score is seen and committed.
+Each `tests/arpa_*.rs` replays a recording, or runs the emulator, through the whole server and compares the scores with a committed baseline in `tests/arpa/*-baseline.json`. A test fails when a score gets worse by more than its tolerance, and also when it gets better at all or goes missing, so that every gain is committed and held.
+
+The tolerances are in `tolerance()` in `tests/arpa/rig.rs`: 10 m on a position error, 5 s on a delay, 2 deg on a course error, 0.2 m/s on a speed error, 0.02 on coverage, 30 s on track time, and none on counts of tracks. A passing test therefore does not show that nothing got worse: a position error may have grown by 9 m. The line a test prints for each score shows its value beside the baseline's.
 
 ```sh
 export MAYARA_RADAR_RECORDINGS=~/src/radar-recordings   # a checkout of the radar-recordings repo
