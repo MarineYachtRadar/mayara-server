@@ -3751,7 +3751,7 @@ pub(crate) mod tests {
             ])
         };
         assert!(!radars.keep_looking(&named("navico")));
-        assert!(radars.keep_looking(&named("garmin")));
+        assert!(radars.keep_looking(&named("raymarine")));
     }
 
     const NOW: u64 = 10 * 60 * 60 * 1000;

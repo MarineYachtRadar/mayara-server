@@ -7,6 +7,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use serde_json::json;
 use socket2::SockAddr;
@@ -20,7 +21,8 @@ use crate::radar::{Power, RadarError};
 
 use super::convert::nearest_xhd_range;
 use super::{
-    GAIN_MODE_AUTO, SEA_MODE_AUTO, SEA_MODE_MANUAL, SEA_MODE_OFF, Shared, packet_u8, parse,
+    GAIN_MODE_AUTO, Range, RangeIds, SEA_MODE_AUTO, SEA_MODE_MANUAL, SEA_MODE_OFF, Shared,
+    packet_u8, parse,
 };
 
 /// Rain clutter gain used when the plotter switches rain filtering on without
@@ -84,8 +86,13 @@ fn log_rejection(reply: &ControlValue) {
 /// longer reported to the plotter as the one in use.
 fn range_answered(shared: &Shared, reply: &ControlValue) {
     log_rejection(reply);
+    // A request for the second range is answered here too; clearing the
+    // range held for the other one only makes the radar's own show sooner.
     if reply.error.is_some() {
-        shared.clear_pending_range();
+        shared.first().clear_pending_range();
+        if let Some(second) = shared.second() {
+            second.clear_pending_range();
+        }
     }
 }
 
@@ -130,6 +137,36 @@ fn handle(
     // Percent as the enhanced protocol carries it: percent × 100.
     let percent = || word.map(|w| w as f64 / GAIN_SCALE as f64);
 
+    // Which ranges the plotter shows. A Garmin radar transmits on both or
+    // on one with this; a radar whose second range is switched on and off
+    // by itself (Furuno) has it follow the first.
+    if message_id == MSG_RANGE_MODE
+        && let Some(second) = shared.second()
+    {
+        let both = byte.is_some_and(|mode| mode != 0);
+        shared.both_ranges.store(both, Ordering::Relaxed);
+        shared.plotter.heard();
+        log::debug!("Garmin xHD command: 0x{message_id:04x} -> both ranges {both}");
+        let transmitting = shared.control(ControlId::Power) == Some(Power::Transmit as u32 as f64);
+        if transmitting {
+            let power = if both {
+                Power::Transmit
+            } else {
+                Power::Standby
+            };
+            set_power(second, power, reply_tx);
+        }
+        shared.echo(datagram.to_vec());
+        return None;
+    }
+
+    // The settings of a range have ids of their own for each range.
+    let second = shared
+        .second()
+        .filter(|second| is_of_range(second.ids, message_id));
+    let range = second.unwrap_or(shared.first());
+    let ids = range.ids;
+
     let control = match message_id {
         MSG_TRANSMIT_MODE => byte.map(|on| {
             let power = if on != 0 {
@@ -140,17 +177,17 @@ fn handle(
             ControlValue::new(ControlId::Power, json!(power as u32))
         }),
 
-        MSG_RANGE_A => long.map(|meters| {
+        id if id == ids.range => long.map(|meters| {
             // The plotter can only pick a range mayara offered it, but a
             // radar with a range table of its own will land on whatever it
             // has that is closest.
             ControlValue::new(ControlId::Range, json!(meters))
         }),
 
-        MSG_RANGE_A_GAIN_MODE => byte.map(|mode| auto(ControlId::Gain, mode == GAIN_MODE_AUTO)),
-        MSG_RANGE_A_GAIN => percent().map(|p| manual(ControlId::Gain, p)),
+        id if id == ids.gain_mode => byte.map(|mode| auto(ControlId::Gain, mode == GAIN_MODE_AUTO)),
+        id if id == ids.gain => percent().map(|p| manual(ControlId::Gain, p)),
 
-        MSG_RANGE_A_SEA_MODE => byte.and_then(|mode| match mode {
+        id if id == ids.sea_mode => byte.and_then(|mode| match mode {
             SEA_MODE_AUTO => Some(auto(ControlId::Sea, true)),
             SEA_MODE_MANUAL => Some(auto(ControlId::Sea, false)),
             SEA_MODE_OFF => Some(manual(ControlId::Sea, 0.0)),
@@ -161,16 +198,16 @@ fn handle(
                 None
             }
         }),
-        MSG_RANGE_A_SEA_GAIN => percent().map(|p| manual(ControlId::Sea, p)),
+        id if id == ids.sea_gain => percent().map(|p| manual(ControlId::Sea, p)),
 
         // Rain filtering has no automatic mode on an xHD: it is off, or it is
         // set to a level. Switching it on before the user has picked a level
         // has to mean something, so it means half. A radar with a switch of
         // its own for rain filtering keeps its level while switched off.
-        MSG_RANGE_A_RAIN_MODE => byte.map(|mode| {
+        id if id == ids.rain_mode => byte.map(|mode| {
             let on = mode != 0;
-            let has_switch = shared.control_enabled(ControlId::Rain).is_some();
-            let level = shared.control(ControlId::Rain).filter(|&v| v > 0.0);
+            let has_switch = range.control_enabled(ControlId::Rain).is_some();
+            let level = range.control(ControlId::Rain).filter(|&v| v > 0.0);
             let percent = match (on, has_switch) {
                 (true, _) => level.unwrap_or(RAIN_DEFAULT_PERCENT),
                 (false, true) => level.unwrap_or_default(),
@@ -185,17 +222,17 @@ fn handle(
         // level says the switch is on too. Reading the switch from the radar
         // instead would switch it off again when the level follows the
         // switch command faster than the radar reports back.
-        MSG_RANGE_A_RAIN_GAIN => percent().map(|p| ControlValue {
-            enabled: shared.control_enabled(ControlId::Rain).map(|_| true),
+        id if id == ids.rain_gain => percent().map(|p| ControlValue {
+            enabled: range.control_enabled(ControlId::Rain).map(|_| true),
             ..manual(ControlId::Rain, p)
         }),
 
         // MotionScope is on or off, and a real radar refuses anything else.
         // A radar with more Doppler modes than that is switched to its
         // first, and keeps the one it is in when it is on already.
-        MSG_RANGE_A_DOPPLER_MODE if shared.has_doppler() => {
+        id if id == ids.doppler_mode && range.has_doppler() => {
             byte.filter(|&on| on <= MOTIONSCOPE_ON).map(|on| {
-                let mode = match (on == MOTIONSCOPE_ON, shared.control(ControlId::Doppler)) {
+                let mode = match (on == MOTIONSCOPE_ON, range.control(ControlId::Doppler)) {
                     (false, _) => DOPPLER_OFF,
                     (true, Some(mode)) if mode > DOPPLER_OFF => mode,
                     (true, _) => DOPPLER_FIRST_MODE,
@@ -222,20 +259,42 @@ fn handle(
     shared.plotter.heard();
 
     log::debug!("Garmin xHD command: 0x{message_id:04x} -> {control:?}");
-    let range = (message_id == MSG_RANGE_A).then_some(long).flatten();
-    let (reply_tx, replies) = match range {
+    let asked_range = (message_id == ids.range).then_some(long).flatten();
+    let (control_reply_tx, replies) = match asked_range {
         Some(_) => {
             let (tx, rx) = tokio::sync::mpsc::channel(1);
             (tx, Some(rx))
         }
         None => (reply_tx.clone(), None),
     };
-    if let Err(e) = shared.controls.process_plotter_request(control, reply_tx) {
+    if let Err(e) = range
+        .controls
+        .process_plotter_request(control, control_reply_tx)
+    {
         log::warn!("Garmin xHD command: 0x{message_id:04x} cannot be forwarded: {e}");
         return None;
     }
-    if let Some(meters) = range {
-        shared.set_pending_range(nearest_xhd_range(meters));
+    if let Some(meters) = asked_range {
+        range.set_pending_range(nearest_xhd_range(meters));
+    }
+    // The plotter has one Transmit for the radar, so the second range goes
+    // with it while the plotter shows both, and to standby with it always.
+    if message_id == MSG_TRANSMIT_MODE
+        && let Some(second) = shared.second()
+    {
+        let follow = |power| {
+            crate::output::second_range_follows(
+                shared.controls.clone(),
+                second.controls.clone(),
+                power,
+                reply_tx.clone(),
+            );
+        };
+        if byte.is_some_and(|on| on == 0) {
+            follow(Power::Standby);
+        } else if shared.both_ranges() {
+            follow(Power::Transmit);
+        }
     }
 
     // Acknowledge by echoing the command, exactly as a real radar reports
@@ -251,6 +310,32 @@ fn handle(
         shared.echo(packet_u8(MSG_SCANNER_STATE, state as u8));
     }
     replies
+}
+
+/// Put one range of the source radar in transmit or standby.
+fn set_power(range: Range, power: Power, reply_tx: &tokio::sync::mpsc::Sender<ControlValue>) {
+    let control = ControlValue::new(ControlId::Power, json!(power as u32));
+    if let Err(e) = range
+        .controls
+        .process_plotter_request(control, reply_tx.clone())
+    {
+        log::warn!("Garmin xHD command: {power:?} of the second range cannot be forwarded: {e}");
+    }
+}
+
+/// Whether `message_id` is a setting of the range with these ids.
+fn is_of_range(ids: &RangeIds, message_id: u32) -> bool {
+    [
+        ids.range,
+        ids.gain_mode,
+        ids.gain,
+        ids.sea_mode,
+        ids.sea_gain,
+        ids.rain_mode,
+        ids.rain_gain,
+        ids.doppler_mode,
+    ]
+    .contains(&message_id)
 }
 
 /// A control set to a value, in whatever units mayara models it in.
@@ -312,7 +397,7 @@ mod tests {
         let control = command(&shared, &packet_u32(MSG_RANGE_A, 5556)).expect("control change");
         assert_eq!(control.id, ControlId::Range);
         assert_eq!(control.as_f64().unwrap(), 5556.0);
-        assert_eq!(shared.range_m(), 5556);
+        assert_eq!(shared.first().range_m(), 5556);
     }
 
     #[test]
@@ -426,7 +511,7 @@ mod tests {
 
         handle(&packet_u32(MSG_RANGE_A, 5556), &shared, &reply_tx);
 
-        assert_eq!(shared.range_m(), super::super::DEFAULT_RANGE_M);
+        assert_eq!(shared.first().range_m(), super::super::DEFAULT_RANGE_M);
         assert!(echo_rx.try_recv().is_err(), "nothing to acknowledge");
     }
 
@@ -444,18 +529,22 @@ mod tests {
             replies.is_some(),
             "a range request has an answer of its own"
         );
-        assert_eq!(shared.range_m(), 11112);
+        assert_eq!(shared.first().range_m(), 11112);
 
         let accepted = ControlValue::new(ControlId::Range, json!(11112));
         range_answered(&shared, &accepted);
-        assert_eq!(shared.range_m(), 11112, "still waiting for the radar");
+        assert_eq!(
+            shared.first().range_m(),
+            11112,
+            "still waiting for the radar"
+        );
 
         let refused = ControlValue {
             error: Some("cannot reach the radar".to_string()),
             ..accepted
         };
         range_answered(&shared, &refused);
-        assert_eq!(shared.range_m(), 3704);
+        assert_eq!(shared.first().range_m(), 3704);
     }
 
     /// The radar may still answer a range request the plotter has replaced,
@@ -530,6 +619,103 @@ mod tests {
 
         let (shared, _echo_rx) = Shared::new(controls_with_doppler());
         assert!(command(&shared, &packet_u8(MSG_RANGE_A_DOPPLER_MODE, 1)).is_none());
+    }
+
+    #[test]
+    fn the_settings_of_the_second_range_reach_that_range() {
+        use crate::output::garmin_xhd::tests::shared_with_two_ranges;
+
+        let (shared, second, _echo_rx) = shared_with_two_ranges();
+        let mut first_updates = shared.controls.control_update_subscribe();
+        let mut second_updates = second.control_update_subscribe();
+        let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(1);
+
+        handle(&packet_u16(MSG_RANGE_B_GAIN, 4000), &shared, &reply_tx);
+        let control = second_updates.try_recv().expect("sent to the second range");
+        assert_eq!(control.control_value.id, ControlId::Gain);
+        assert!(first_updates.try_recv().is_err(), "and not to the first");
+
+        handle(&packet_u32(MSG_RANGE_B, 926), &shared, &reply_tx);
+        assert_eq!(shared.second().unwrap().range_m(), 926);
+        assert_ne!(shared.first().range_m(), 926);
+    }
+
+    /// A Furuno's second range is put in transmit by itself. The plotter has
+    /// one Transmit, so the second range follows it while both are shown.
+    #[tokio::test(start_paused = true)]
+    async fn the_second_range_transmits_with_the_first_while_both_are_shown() {
+        use crate::output::garmin_xhd::tests::shared_with_two_ranges;
+
+        let (shared, second, _echo_rx) = shared_with_two_ranges();
+        let mut second_updates = second.control_update_subscribe();
+        let mut asked_of_second = || {
+            second_updates
+                .try_recv()
+                .ok()
+                .map(|update| update.control_value.value)
+        };
+        let (transmit, standby) = (
+            json!(Power::Transmit as u32 as f64),
+            json!(Power::Standby as u32 as f64),
+        );
+
+        // One range shown: the second is left in standby.
+        command(&shared, &packet_u8(MSG_TRANSMIT_MODE, 1));
+        assert_eq!(asked_of_second(), None);
+
+        // Both asked for while transmitting.
+        shared
+            .controls
+            .set(&ControlId::Power, Power::Transmit as u32 as f64, None)
+            .unwrap();
+        command(&shared, &packet_u8(MSG_RANGE_MODE, 1));
+        assert_eq!(asked_of_second(), Some(Some(transmit.clone())));
+
+        // Standby is the first range's to pass on; a second range that
+        // then still transmits is stood down.
+        command(&shared, &packet_u8(MSG_TRANSMIT_MODE, 0));
+        assert_eq!(asked_of_second(), None);
+        let set = |controls: &crate::radar::settings::SharedControls, power: Power| {
+            controls
+                .set(&ControlId::Power, power as u32 as f64, None)
+                .unwrap();
+        };
+        set(&shared.controls, Power::Standby);
+        set(&second, Power::Transmit);
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        assert_eq!(asked_of_second(), Some(Some(standby.clone())));
+        set(&second, Power::Standby);
+
+        // The second range is asked to transmit once the first does: a
+        // radar that is still starting up ignores it.
+        command(&shared, &packet_u8(MSG_TRANSMIT_MODE, 1));
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(asked_of_second(), None);
+        set(&shared.controls, Power::Transmit);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(asked_of_second(), Some(Some(transmit)));
+
+        // Back to one range while transmitting.
+        command(&shared, &packet_u8(MSG_RANGE_MODE, 0));
+        assert_eq!(asked_of_second(), Some(Some(standby)));
+    }
+
+    #[test]
+    fn the_plotter_says_whether_it_shows_both_ranges() {
+        use crate::output::garmin_xhd::tests::shared_with_two_ranges;
+
+        let (shared, _second, mut echo_rx) = shared_with_two_ranges();
+        assert!(!shared.both_ranges());
+        assert!(command(&shared, &packet_u8(MSG_RANGE_MODE, 1)).is_none());
+        assert!(shared.both_ranges());
+        assert_eq!(echo_rx.try_recv().unwrap(), packet_u8(MSG_RANGE_MODE, 1));
+        command(&shared, &packet_u8(MSG_RANGE_MODE, 0));
+        assert!(!shared.both_ranges());
+
+        // A radar with one range has nothing to switch.
+        let (single, _echo_rx) = Shared::new(controls());
+        command(&single, &packet_u8(MSG_RANGE_MODE, 1));
+        assert!(!single.both_ranges());
     }
 
     #[test]

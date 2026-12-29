@@ -5,6 +5,7 @@
 //! plotter fed the bursts draws a sweep that jumps and then stalls, so packets
 //! are buffered and paced out at the rate they come in.
 
+use std::borrow::Borrow;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -49,18 +50,20 @@ const MIN_INTERVAL: Duration = Duration::from_micros(100);
 /// radar's geometry or legend changed.
 const CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Send `key`'s picture through `socket` for as long as mayara runs.
+/// Send `key`'s picture through `socket` for as long as mayara runs. The
+/// two ranges of a radar that sends both from one address share the socket.
 ///
 /// mayara's auto standby counts who subscribes to a radar's spokes, so the
 /// subscription is held only while a plotter is listening.
 pub(super) async fn run(
-    socket: UdpSocket,
+    socket: impl Borrow<UdpSocket>,
     key: String,
     radars: SharedRadars,
     plotter: Arc<PlotterWatch>,
     mut encoder: impl SpokeEncoder,
     subsys: &mut SubsystemHandle,
 ) -> Result<(), RadarError> {
+    let socket = socket.borrow();
     loop {
         while !plotter.is_listening() {
             tokio::select! {
@@ -79,7 +82,7 @@ pub(super) async fn run(
 
         log::info!("{key}: a chartplotter is listening, sending it the picture");
         let sender = Sender {
-            socket: &socket,
+            socket,
             key: &key,
             radars: &radars,
             plotter: &plotter,

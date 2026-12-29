@@ -19,15 +19,16 @@
 //! | `command` | in        | `<local addr>:50101` | control changes from plotter |
 
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use network_interface::{NetworkInterface, NetworkInterfaceConfig};
 use tokio::sync::mpsc;
 use tokio_graceful_shutdown::{SubsystemBuilder, SubsystemHandle};
 
-use crate::brand::garmin::protocol::{DATA_ADDRESS, GMN_HEADER_LEN, REPORT_ADDRESS};
-use crate::output::{PendingRange, PlotterWatch, Running, multicast_send, stream};
+use crate::brand::garmin::capabilities::cap;
+use crate::brand::garmin::protocol::*;
+use crate::output::{MoreRanges, PendingRange, PlotterWatch, Running, multicast_send, stream};
 use crate::radar::settings::{ControlId, SharedControls};
 use crate::radar::{Legend, RadarError, RadarInfo, SharedRadars};
 
@@ -59,43 +60,82 @@ pub(super) const SEA_MODE_AUTO: u8 = 2;
 /// round to them. The plotter cannot change more settings at once than this.
 const ECHO_DEPTH: usize = 32;
 
-/// State the outgoing tasks share with the command listener.
-pub(super) struct Shared {
-    controls: SharedControls,
-    /// Fed by everything a plotter sends the emulated radar.
-    plotter: Arc<PlotterWatch>,
-    pending_range: PendingRange,
-    /// Command acknowledgements waiting to go out on the report stream, which
-    /// owns the socket they have to be sent from.
-    echo_tx: mpsc::Sender<Vec<u8>>,
-    /// Whether the radar's picture has colours for moving targets. A radar
-    /// may have the Doppler control without (a HALO 20), and says what it
-    /// is only some time after it is found.
-    doppler_picture: AtomicBool,
+/// The message ids and capability bits of one range. A Garmin radar reports
+/// and takes the settings of its two ranges under ids of their own.
+pub(super) struct RangeIds {
+    range: u32,
+    gain_mode: u32,
+    gain: u32,
+    sea_mode: u32,
+    sea_gain: u32,
+    sea_state: u32,
+    rain_mode: u32,
+    rain_gain: u32,
+    doppler_mode: u32,
+    cap_range: u32,
+    cap_gain_mode: u32,
+    cap_gain: u32,
+    cap_sea_mode: u32,
+    cap_sea_gain: u32,
+    cap_rain_control: u32,
+    cap_rain_mode: u32,
+    cap_rain_gain: u32,
+    cap_doppler: u32,
 }
 
-impl Shared {
-    fn new(controls: SharedControls) -> (Self, mpsc::Receiver<Vec<u8>>) {
-        let (echo_tx, echo_rx) = mpsc::channel(ECHO_DEPTH);
-        (
-            Self {
-                controls,
-                plotter: Arc::default(),
-                pending_range: PendingRange::default(),
-                echo_tx,
-                doppler_picture: AtomicBool::new(false),
-            },
-            echo_rx,
-        )
-    }
+pub(super) static RANGE_A: RangeIds = RangeIds {
+    range: MSG_RANGE_A,
+    gain_mode: MSG_RANGE_A_GAIN_MODE,
+    gain: MSG_RANGE_A_GAIN,
+    sea_mode: MSG_RANGE_A_SEA_MODE,
+    sea_gain: MSG_RANGE_A_SEA_GAIN,
+    sea_state: MSG_RANGE_A_SEA_STATE,
+    rain_mode: MSG_RANGE_A_RAIN_MODE,
+    rain_gain: MSG_RANGE_A_RAIN_GAIN,
+    doppler_mode: MSG_RANGE_A_DOPPLER_MODE,
+    cap_range: cap::RANGE_A,
+    cap_gain_mode: cap::RANGE_A_GAIN_MODE,
+    cap_gain: cap::RANGE_A_GAIN,
+    cap_sea_mode: cap::RANGE_A_SEA_MODE,
+    cap_sea_gain: cap::RANGE_A_SEA_GAIN,
+    cap_rain_control: cap::RANGE_A_RAIN_CONTROL,
+    cap_rain_mode: cap::RANGE_A_RAIN_MODE,
+    cap_rain_gain: cap::RANGE_A_RAIN_GAIN,
+    cap_doppler: cap::DOPPLER_RANGE_A,
+};
 
-    /// Acknowledge a command by having the report stream send `packet`.
-    fn echo(&self, packet: Vec<u8>) {
-        if self.echo_tx.try_send(packet).is_err() {
-            log::warn!("Garmin xHD: dropped a command acknowledgement");
-        }
-    }
+pub(super) static RANGE_B: RangeIds = RangeIds {
+    range: MSG_RANGE_B,
+    gain_mode: MSG_RANGE_B_GAIN_MODE,
+    gain: MSG_RANGE_B_GAIN,
+    sea_mode: MSG_RANGE_B_SEA_MODE,
+    sea_gain: MSG_RANGE_B_SEA_GAIN,
+    sea_state: MSG_RANGE_B_SEA_STATE,
+    rain_mode: MSG_RANGE_B_RAIN_MODE,
+    rain_gain: MSG_RANGE_B_RAIN_GAIN,
+    doppler_mode: MSG_RANGE_B_DOPPLER_MODE,
+    cap_range: cap::RANGE_B,
+    cap_gain_mode: cap::RANGE_B_GAIN_MODE,
+    cap_gain: cap::RANGE_B_GAIN,
+    cap_sea_mode: cap::RANGE_B_SEA_MODE,
+    cap_sea_gain: cap::RANGE_B_SEA_GAIN,
+    cap_rain_control: cap::RANGE_B_RAIN_CONTROL,
+    cap_rain_mode: cap::RANGE_B_RAIN_MODE,
+    cap_rain_gain: cap::RANGE_B_RAIN_GAIN,
+    cap_doppler: cap::DOPPLER_RANGE_B,
+};
 
+/// One range of the emulated radar: the controls of that range of the source
+/// radar, and the range the plotter was last told.
+#[derive(Clone, Copy)]
+pub(super) struct Range<'a> {
+    pub(super) ids: &'static RangeIds,
+    pub(super) controls: &'a SharedControls,
+    pending_range: &'a PendingRange,
+    doppler_picture: &'a AtomicBool,
+}
+
+impl Range<'_> {
     /// Value of a numeric control on the source radar.
     fn control(&self, id: ControlId) -> Option<f64> {
         self.controls.get(&id).and_then(|c| c.value)
@@ -125,12 +165,6 @@ impl Shared {
             && self.controls.contains_key(&ControlId::Doppler)
     }
 
-    fn settle_doppler(&self, legend: &Legend) {
-        let marks_moving_targets = legend.doppler_approaching.is_some();
-        self.doppler_picture
-            .store(marks_moving_targets, Ordering::Relaxed);
-    }
-
     /// Whether the source radar marks moving targets right now. A radar with
     /// several Doppler modes has it on in any of them.
     fn doppler_on(&self) -> bool {
@@ -158,6 +192,93 @@ impl Shared {
 
     fn clear_pending_range(&self) {
         self.pending_range.clear();
+    }
+}
+
+/// State the outgoing tasks share with the command listener.
+pub(super) struct Shared {
+    /// The first range of the source radar, or its only one.
+    controls: SharedControls,
+    pending_range: PendingRange,
+    /// The second range of a radar that has two, once it is found.
+    second: OnceLock<(SharedControls, PendingRange)>,
+    /// Whether the plotter asked for both ranges. It asks for the second one
+    /// only on a page that shows it.
+    both_ranges: AtomicBool,
+    /// Fed by everything a plotter sends the emulated radar.
+    plotter: Arc<PlotterWatch>,
+    /// Command acknowledgements waiting to go out on the report stream, which
+    /// owns the socket they have to be sent from.
+    echo_tx: mpsc::Sender<Vec<u8>>,
+    /// Whether the radar's picture has colours for moving targets. A radar
+    /// may have the Doppler control without (a HALO 20), and says what it
+    /// is only some time after it is found.
+    doppler_picture: AtomicBool,
+}
+
+impl Shared {
+    fn new(controls: SharedControls) -> (Self, mpsc::Receiver<Vec<u8>>) {
+        let (echo_tx, echo_rx) = mpsc::channel(ECHO_DEPTH);
+        (
+            Self {
+                controls,
+                pending_range: PendingRange::default(),
+                second: OnceLock::new(),
+                both_ranges: AtomicBool::new(false),
+                plotter: Arc::default(),
+                echo_tx,
+                doppler_picture: AtomicBool::new(false),
+            },
+            echo_rx,
+        )
+    }
+
+    /// Acknowledge a command by having the report stream send `packet`.
+    fn echo(&self, packet: Vec<u8>) {
+        if self.echo_tx.try_send(packet).is_err() {
+            log::warn!("Garmin xHD: dropped a command acknowledgement");
+        }
+    }
+
+    fn first(&self) -> Range<'_> {
+        Range {
+            ids: &RANGE_A,
+            controls: &self.controls,
+            pending_range: &self.pending_range,
+            doppler_picture: &self.doppler_picture,
+        }
+    }
+
+    /// The second range, for a radar that has one.
+    fn second(&self) -> Option<Range<'_>> {
+        self.second.get().map(|(controls, pending_range)| Range {
+            ids: &RANGE_B,
+            controls,
+            pending_range,
+            doppler_picture: &self.doppler_picture,
+        })
+    }
+
+    /// The second range of the source radar was found.
+    fn add_second(&self, controls: SharedControls) {
+        let _ = self.second.set((controls, PendingRange::default()));
+    }
+
+    fn settle_doppler(&self, legend: &Legend) {
+        let marks_moving_targets = legend.doppler_approaching.is_some();
+        self.doppler_picture
+            .store(marks_moving_targets, Ordering::Relaxed);
+    }
+
+    /// Whether both ranges are sent: the radar has two and the plotter asked
+    /// for them.
+    fn both_ranges(&self) -> bool {
+        self.second.get().is_some() && self.both_ranges.load(Ordering::Relaxed)
+    }
+
+    /// Value of a numeric control of the source radar's first range.
+    fn control(&self, id: ControlId) -> Option<f64> {
+        self.first().control(id)
     }
 }
 
@@ -235,7 +356,7 @@ pub(super) fn spawn(
     info: &RadarInfo,
     radars: &SharedRadars,
     subsys: &SubsystemHandle,
-) -> Option<Running> {
+) -> Option<(Running, Option<MoreRanges>)> {
     let key = info.key();
 
     let Some(local_addr) = local_addr(info.nic_addr) else {
@@ -272,8 +393,16 @@ pub(super) fn spawn(
 
     let (shared, echo_rx) = Shared::new(info.controls.clone());
     let shared = Arc::new(shared);
-    let encoder = XhdEncoder::new(shared.clone(), info.picture_spokes(), &info.get_legend());
+    let encoder = XhdEncoder::new(
+        shared.clone(),
+        &RANGE_A,
+        info.picture_spokes(),
+        &info.get_legend(),
+    );
     let radars = radars.clone();
+    let spoke_socket = Arc::new(spoke_socket);
+    let dual_range = info.dual.is_some();
+    let (more_ranges, mut second_range) = tokio::sync::mpsc::unbounded_channel::<RadarInfo>();
 
     let tasks = subsys.start(SubsystemBuilder::new(
         format!("{key}/GarminXhd"),
@@ -300,24 +429,58 @@ pub(super) fn spawn(
             ));
 
             let plotter = shared.plotter.clone();
+            let first_socket = spoke_socket.clone();
+            let first_radars = radars.clone();
             s.start(SubsystemBuilder::new(
                 "Spokes",
                 async move |s: &mut SubsystemHandle| {
-                    stream::run(spoke_socket, key, radars, plotter, encoder, s).await
+                    stream::run(first_socket, key, first_radars, plotter, encoder, s).await
                 },
             ));
 
+            let command_shared = shared.clone();
             s.start(SubsystemBuilder::new(
                 "Command",
-                async move |s: &mut SubsystemHandle| command::run(command_socket, shared, s).await,
+                async move |s: &mut SubsystemHandle| {
+                    command::run(command_socket, command_shared, s).await
+                },
             ));
 
-            s.on_shutdown_requested().await;
+            // The second range of a radar that has two: it reports and is
+            // commanded with the first, and sends its picture next to it.
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = s.on_shutdown_requested() => break,
+                    Some(second) = second_range.recv() => {
+                        shared.add_second(second.controls.clone());
+                        let encoder = XhdEncoder::new(
+                            shared.clone(),
+                            &RANGE_B,
+                            second.picture_spokes(),
+                            &second.get_legend(),
+                        );
+                        let plotter = shared.plotter.clone();
+                        let socket = spoke_socket.clone();
+                        let radars = radars.clone();
+                        let key = second.key();
+                        s.start(SubsystemBuilder::new(
+                            "SpokesB",
+                            async move |s: &mut SubsystemHandle| {
+                                stream::run(socket, key, radars, plotter, encoder, s).await
+                            },
+                        ));
+                    }
+                }
+            }
             Ok::<(), RadarError>(())
         },
     ));
 
-    Some(Running::new(tasks, local_addr))
+    Some((
+        Running::new(tasks, local_addr),
+        dual_range.then_some(more_ranges),
+    ))
 }
 
 #[cfg(test)]
@@ -362,6 +525,15 @@ pub(super) mod tests {
         (shared, echo_rx)
     }
 
+    /// The state of a radar with two ranges, both found, and the controls of
+    /// its second range.
+    pub(super) fn shared_with_two_ranges() -> (Shared, SharedControls, mpsc::Receiver<Vec<u8>>) {
+        let (shared, echo_rx) = shared_with_doppler();
+        let second = controls_with_doppler();
+        shared.add_second(second.clone());
+        (shared, second, echo_rx)
+    }
+
     /// Controls as a brand registers them: those in `manual` have no automatic
     /// mode, those in `automatic` do. `Power` comes with every radar, added by
     /// [`SharedControls::new`].
@@ -403,14 +575,14 @@ pub(super) mod tests {
     #[test]
     fn range_falls_back_until_the_radar_reports_one() {
         let (shared, _echo_rx) = Shared::new(controls());
-        assert_eq!(shared.range_m(), DEFAULT_RANGE_M);
+        assert_eq!(shared.first().range_m(), DEFAULT_RANGE_M);
     }
 
     #[test]
     fn reported_range_is_snapped_to_the_xhd_table() {
         let (shared, _echo_rx) = Shared::new(controls());
         shared.controls.set(&ControlId::Range, 5000., None).unwrap();
-        assert_eq!(shared.range_m(), 5556);
+        assert_eq!(shared.first().range_m(), 5556);
     }
 
     #[test]
@@ -418,18 +590,22 @@ pub(super) mod tests {
         let (shared, _echo_rx) = Shared::new(controls());
         shared.controls.set(&ControlId::Range, 3704., None).unwrap();
 
-        shared.set_pending_range(11112);
-        assert_eq!(shared.range_m(), 11112, "the radar has not acted yet");
+        shared.first().set_pending_range(11112);
+        assert_eq!(
+            shared.first().range_m(),
+            11112,
+            "the radar has not acted yet"
+        );
 
         shared
             .controls
             .set(&ControlId::Range, 11112., None)
             .unwrap();
-        assert_eq!(shared.range_m(), 11112);
+        assert_eq!(shared.first().range_m(), 11112);
 
         // Once confirmed, the radar is back in charge of what is reported.
         shared.controls.set(&ControlId::Range, 3704., None).unwrap();
-        assert_eq!(shared.range_m(), 3704);
+        assert_eq!(shared.first().range_m(), 3704);
     }
 
     #[test]
@@ -437,9 +613,9 @@ pub(super) mod tests {
         let (shared, _echo_rx) = Shared::new(controls());
         shared.controls.set(&ControlId::Range, 3704., None).unwrap();
 
-        shared.set_pending_range(11112);
+        shared.first().set_pending_range(11112);
         shared.pending_range.expire();
-        assert_eq!(shared.range_m(), 3704);
+        assert_eq!(shared.first().range_m(), 3704);
     }
 
     #[test]
