@@ -1125,6 +1125,13 @@ mod tests {
         }]);
         store.update("vessels.urn:mrn:imo:mmsi:123456789", &updates);
         store.pending_broadcast.write().unwrap().clear();
+        store
+            .vessels
+            .write()
+            .unwrap()
+            .get_mut("123456789")
+            .unwrap()
+            .news();
 
         let changed = store.update("vessels.urn:mrn:imo:mmsi:123456789", &updates);
 
