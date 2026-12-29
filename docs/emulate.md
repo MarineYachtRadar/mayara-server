@@ -22,9 +22,9 @@ Radars that were shown on a real plotter this way, and what was checked:
 
 | Radar             | Garmin GPSMAP 723xsv | B&G Vulcan 12                               | Raymarine Axiom+ 7 RV                       | TimeZero Professional                       |
 | ----------------- | -------------------- | ------------------------------------------- | ------------------------------------------- | ------------------------------------------- |
-| Mayara's emulator | picture, controls    | picture, controls                           | not tried                                   | not tried                                   |
+| Mayara's emulator | picture, controls, moving targets with MotionScope | picture, controls                           | not tried                                   | not tried                                   |
 | Garmin Fantom 18x | its own plotter      | picture, controls, distance of fixed echoes | picture, controls, distance of fixed echoes | not tried                                   |
-| Furuno DRS2D-NXT  | picture, transmit and range from the plotter, distance of fixed echoes | picture, transmit, range and moving targets from the plotter, both ranges, distance of fixed echoes | picture, transmit from the plotter, distance of a fixed echo | its own display                             |
+| Furuno DRS2D-NXT  | picture, transmit, range and MotionScope on/off from the plotter, distance of fixed echoes | picture, transmit, range and moving targets from the plotter, both ranges, distance of fixed echoes | picture, transmit from the plotter, distance of a fixed echo | its own display                             |
 | Navico 4G         | picture, controls, distance of fixed echoes | its own plotter                             | not tried                                   | picture, controls, distance of fixed echoes |
 | Raymarine Quantum Q24D | picture, distance of a fixed echo | not tried | its own plotter | picture, distance of fixed echoes |
 | ONWA KRA1009 | warm-up countdown | picture, controls, warm-up countdown | picture, controls | not tried |
@@ -129,8 +129,9 @@ controls an xHD has:
 | Gain          | Gain, manual or automatic                                       |
 | Sea clutter   | Sea clutter: off, manual, or automatic                          |
 | Rain clutter  | Rain clutter: off, or a level. Switching it on uses the level the radar had, or 50% |
+| MotionScope   | Doppler on or off, for a radar that has it                      |
 
-Those five are all the plotter offers. The emulated radar reports only the
+Those are all the plotter offers. The emulated radar reports only the
 features Mayara can actually pass on, so a control that would do nothing —
 timed transmit, no-transmit zones, antenna rotation speed, a second range — is
 absent rather than dead. Use Mayara's GUI or the Signal K API for those.
@@ -154,10 +155,12 @@ each as long as the radar makes it, up to the 1024 samples a GPSMAP draws. It
 fills in between the spokes of a radar that sends few of them, so a Quantum's
 250 spokes a turn give a full picture, only a coarser one.
 
-Radars that classify moving targets — Navico Doppler, Furuno Target Analyzer,
-Garmin MotionScope — have nowhere to put that on an xHD, which knows only echo
-strength. Approaching and receding targets are drawn as strong echoes, and
-Furuno's rain classification as a moderate one.
+A radar that marks moving targets — Navico VelocityTrack, Furuno Target
+Analyzer, Raymarine Doppler — is shown with MotionScope, although a real xHD
+has none: the plotter goes by what the radar says it can do. With MotionScope
+on, the plotter draws approaching and receding targets in its own colours.
+Furuno's rain classification has no place there and is drawn as a moderate
+echo.
 
 ## What works with which radar
 
@@ -166,22 +169,22 @@ can do with each radar. Which radars were tried on a real plotter is in the
 table at the top of this page.
 
 Every radar: **Transmit** and **Standby** work, the plotter chooses ranges
-from 1/8 NM to 48 NM, and moving-target colours are not shown.
+from 1/8 NM to 48 NM.
 
 | Radar | Range | Gain | Sea clutter | Rain clutter | Picture |
 | ----- | ----- | ---- | ----------- | ------------ | ------- |
 | Navico BR24, 3G, 4G | up to the radar's longest | manual, auto | off, manual, auto | off, level | 16 levels of echo strength |
-| Navico HALO | up to the radar's longest | manual, auto | off, manual, auto | off, level | 16 levels; moving targets as strong echoes (a HALO 20 has none) |
-| Furuno DRS-NXT | to 48 NM | manual, auto | off, manual, auto | off, level | full; moving targets as strong echoes, rain as moderate ones |
+| Navico HALO | up to the radar's longest | manual, auto | off, manual, auto | off, level | 16 levels; moving targets with MotionScope (a HALO 20 has none) |
+| Furuno DRS-NXT | to 48 NM | manual, auto | off, manual, auto | off, level | full; moving targets with MotionScope, rain as moderate echoes |
 | Furuno DRS, DRS X-Class, DRS4DL | to 36 NM | manual, auto | off, manual, auto | off, level | full |
 | Furuno DRS4W | to 24 NM | manual, auto | off, manual, auto | off, level | full |
 | Furuno FAR-15x3, FAR-3000 | to 48 NM | manual only | off, manual, auto | off, level | full |
 | Furuno FAR-21x7, FAR-14x7, FAR-14x6 | to 48 NM | manual only | off, manual | off, level | full |
-| Raymarine Quantum, Cyclone | to 48 NM | manual, auto | off, manual, auto | off, level; the level is kept while off | coarse: 250 spokes a turn; moving targets (Q24D, Cyclone) as strong echoes |
+| Raymarine Quantum, Cyclone | to 48 NM | manual, auto | off, manual, auto | off, level; the level is kept while off | coarse: 250 spokes a turn; moving targets (Q24D, Cyclone) with MotionScope |
 | Raymarine RD, HD, Magnum, open array | to 48 NM | manual, auto | off, manual, auto | off, level; the level is kept while off | full; 16 levels from an analogue radome |
 | Koden | to 48 NM; MDS-51R to 36 NM | manual, auto | off, manual, auto | off, level | 8 levels of echo strength |
 | ONWA KRA-1009 | to 36 NM | manual only | off, level | off, level | full |
-| Built-in emulator | to 48 NM | manual, auto | off, manual, auto | off, level | 16 levels; moving targets as strong echoes |
+| Built-in emulator | to 48 NM | manual, auto | off, manual, auto | off, level | 16 levels; moving targets with MotionScope |
 | Garmin | not emulated: the plotter shows a Garmin radar as it is | | | | |
 
 Limits that apply to several radars:
@@ -191,6 +194,12 @@ Limits that apply to several radars:
   range longer than the radar has gives the radar's longest.
 - **Two ranges.** A radar with two ranges (Navico 4G and HALO except the HALO 20, Furuno
   DRS-NXT) shows one of them, the one named with `--emulate-radar`.
+- **MotionScope.** On and off switch the radar's own Doppler. A radar with
+  several Doppler modes (a HALO's approaching only, a Furuno's rain mode) is
+  switched to its first and keeps the mode it is in when already on; choose
+  another in Mayara's GUI. The plotter's MotionScope sensitivity is not
+  offered: no other radar has a setting that means the same. A Furuno
+  switches its gain to automatic while Target Analyzer is on.
 - **Sea clutter modes.** Harbor and offshore on a Navico 4G, the sea state
   and the automatic offset on a HALO, and the automatic modes of a Furuno or
   Koden stay as they are set on the radar. The plotter only switches between

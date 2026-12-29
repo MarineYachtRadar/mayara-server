@@ -98,6 +98,11 @@ pub(super) fn listen(local_addr: Ipv4Addr) -> std::io::Result<UdpSocket> {
     UdpSocket::from_std(socket.into())
 }
 
+/// Values of mayara's Doppler control: off, and the first of the modes a
+/// radar has it on in.
+const DOPPLER_OFF: f64 = 0.0;
+const DOPPLER_FIRST_MODE: f64 = 1.0;
+
 /// Decode one command packet and act on it. A range request returns the
 /// channel its answer comes on.
 fn handle(
@@ -181,6 +186,18 @@ fn handle(
         MSG_RANGE_A_RAIN_GAIN => percent().map(|p| ControlValue {
             enabled: shared.control_enabled(ControlId::Rain).map(|_| true),
             ..manual(ControlId::Rain, p)
+        }),
+
+        // MotionScope is on or off. A radar with more Doppler modes than
+        // that is switched to its first, and keeps the one it is in when it
+        // is on already.
+        MSG_RANGE_A_DOPPLER_MODE if shared.has_doppler() => byte.map(|on| {
+            let mode = match (on != 0, shared.control(ControlId::Doppler)) {
+                (false, _) => DOPPLER_OFF,
+                (true, Some(mode)) if mode > DOPPLER_OFF => mode,
+                (true, _) => DOPPLER_FIRST_MODE,
+            };
+            ControlValue::new(ControlId::Doppler, json!(mode))
         }),
 
         _ => {
@@ -479,6 +496,30 @@ mod tests {
 
         command(&shared, &packet_u8(MSG_TRANSMIT_MODE, 1));
         assert!(shared.plotter.is_listening());
+    }
+
+    #[test]
+    fn motionscope_switches_the_radars_doppler_on_and_off() {
+        use crate::output::garmin_xhd::tests::controls_with_doppler;
+
+        let (shared, _echo_rx) = Shared::new(controls_with_doppler());
+        let doppler = |on: u8| {
+            command(&shared, &packet_u8(MSG_RANGE_A_DOPPLER_MODE, on))
+                .expect("control change")
+                .value
+        };
+        assert_eq!(doppler(1), Some(json!(1.0)), "the radar's first mode");
+        assert_eq!(doppler(0), Some(json!(0.0)));
+
+        // Switched on again while on, the mode the radar is in is kept.
+        shared.controls.set(&ControlId::Doppler, 2., None).unwrap();
+        assert_eq!(doppler(1), Some(json!(2.0)));
+    }
+
+    #[test]
+    fn a_radar_without_doppler_is_not_asked_for_it() {
+        let (shared, _echo_rx) = Shared::new(controls());
+        assert!(command(&shared, &packet_u8(MSG_RANGE_A_DOPPLER_MODE, 1)).is_none());
     }
 
     #[test]

@@ -4,7 +4,9 @@
 //! chartplotter can display the picture of any radar mayara supports. The
 //! plotter discovers the emulated radar exactly as it would a real xHD, and
 //! the controls it offers (range, gain, sea, rain, transmit) are translated
-//! into mayara control changes on the source radar.
+//! into mayara control changes on the source radar. A radar that marks moving
+//! targets is shown with MotionScope, which a real xHD does not have: the
+//! plotter goes by the capabilities the radar claims, not by its model.
 //!
 //! Five tasks run concurrently:
 //!
@@ -108,6 +110,19 @@ impl Shared {
             .get(&id)
             .filter(|c| c.has_enabled())
             .map(|c| c.enabled.unwrap_or_default())
+    }
+
+    /// Whether the source radar can mark moving targets, which a Garmin
+    /// plotter offers as MotionScope.
+    fn has_doppler(&self) -> bool {
+        self.controls.contains_key(&ControlId::Doppler)
+    }
+
+    /// Whether the source radar marks moving targets right now. A radar with
+    /// several Doppler modes has it on in any of them.
+    fn doppler_on(&self) -> bool {
+        self.control(ControlId::Doppler)
+            .is_some_and(|mode| mode > 0.0)
     }
 
     /// Range to report to the plotter, always an entry of the xHD range table.
@@ -304,6 +319,23 @@ pub(super) mod tests {
         controls_with(
             &[ControlId::Range],
             &[ControlId::Gain, ControlId::Sea, ControlId::Rain],
+        )
+    }
+
+    /// Controls of a radar that also marks moving targets, with the modes a
+    /// Furuno NXT has.
+    pub(super) fn controls_with_doppler() -> SharedControls {
+        use crate::radar::settings::{HAS_AUTO_NOT_ADJUSTABLE, new_auto, new_list, new_numeric};
+
+        let mut controls = HashMap::new();
+        new_numeric(ControlId::Range, 0., 100_000.).build(&mut controls);
+        new_auto(ControlId::Gain, 0., 100., HAS_AUTO_NOT_ADJUSTABLE).build(&mut controls);
+        new_list(ControlId::Doppler, &["Off", "Target", "Rain"]).build(&mut controls);
+        SharedControls::new(
+            "test".to_string(),
+            tokio::sync::broadcast::Sender::new(1),
+            &Cli::parse_from(["mayara"]),
+            controls,
         )
     }
 
