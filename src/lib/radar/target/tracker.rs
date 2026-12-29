@@ -437,11 +437,14 @@ pub struct ActiveTarget {
     /// Whether `clicked_in_zones` still waits for the first echo from
     /// `click_radar`, which tells the zones the target was clicked in
     pub awaiting_click_echo: bool,
-    /// Radar whose alarm announced this target in `source_zone`. The target
-    /// holds that radar's zone occupied even when another radar of a merged
-    /// set saw it last; cleared when it goes Lost, so a target found again in
-    /// that zone alarms again
-    pub zone_alarm_radar: Option<String>,
+    /// Radar whose guard zone `source_zone` is: the one that acquired the
+    /// target in it, or that last raised the alarm for it. The target holds
+    /// that radar's zone even when another radar of a merged set saw it
+    /// last, and after it is lost
+    pub zone_radar: Option<String>,
+    /// Whether the alarm for `source_zone` has announced this target; reset
+    /// when it goes Lost, so a target found again in that zone alarms again
+    pub zone_announced: bool,
     /// Reached Tracking at least once: confirmed, whatever its status now
     pub confirmed: bool,
     /// Acquired because its echo approached or receded, not by a guard zone
@@ -499,7 +502,8 @@ impl ActiveTarget {
             clicked_in_zones: [false; GUARD_ZONE_COUNT as usize],
             click_radar: is_manual.then(|| candidate.radar_key.clone()),
             awaiting_click_echo: is_manual,
-            zone_alarm_radar: None,
+            zone_radar: source_zone.map(|_| candidate.radar_key.clone()),
+            zone_announced: false,
             confirmed: false,
             by_doppler: candidate.source == CandidateSource::Doppler,
             // A click is no echo: the echo under it, though it arrive in
@@ -749,12 +753,9 @@ impl ActiveTarget {
         self.shown_acquiring && self.update_count >= MIN_UPDATES_TO_SHOW
     }
 
-    /// The radar whose guard zone `source_zone` is: the one that raised
-    /// the alarm for it, or until then the one that saw the target last.
+    /// The radar whose guard zone `source_zone` is.
     pub fn zone_owner(&self) -> &str {
-        self.zone_alarm_radar
-            .as_deref()
-            .unwrap_or(&self.last_radar_key)
+        self.zone_radar.as_deref().unwrap_or(&self.last_radar_key)
     }
 
     /// Whether this target may raise an alarm, and has a course, speed and
@@ -1197,7 +1198,7 @@ impl TargetTracker {
                 if revolutions_since_update >= lost_revolutions {
                     target.status = TargetStatus::Lost;
                     target.lost_revolution = current_revolution;
-                    target.zone_alarm_radar = None;
+                    target.zone_announced = false;
                     lost_ids.push(*id);
                     log::info!(
                         "Target {} marked as lost after {} revolutions without update{}",

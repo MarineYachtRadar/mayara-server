@@ -240,7 +240,8 @@ impl TrackerManager {
             self.per_radar_trackers.get_mut(radar_key)
         };
         if let Some(target) = tracker.and_then(|t| t.get_target_mut(target_id)) {
-            target.zone_alarm_radar = Some(radar_key.to_string());
+            target.zone_radar = Some(radar_key.to_string());
+            target.zone_announced = true;
         }
         self.guard_zone_alarm
             .entry(radar_key.to_string())
@@ -272,10 +273,7 @@ impl TrackerManager {
                 continue;
             }
             if let Some(idx) = target.source_zone.and_then(guard_zone_index) {
-                let radar_key = target
-                    .zone_alarm_radar
-                    .as_deref()
-                    .unwrap_or(&target.last_radar_key);
+                let radar_key = target.zone_owner();
                 occupied
                     .entry(radar_key)
                     .or_insert([false; GUARD_ZONE_COUNT as usize])[idx] = true;
@@ -606,7 +604,7 @@ impl TrackerManager {
             //
             // A manual target can enter a zone, and alarm, before it has the
             // updates to promote; its promotion is then no second alarm.
-            let already_announced = target.zone_alarm_radar.is_some();
+            let already_announced = target.zone_announced;
             promoted_in_zone = target
                 .source_zone
                 .filter(|zone| !already_announced && msg.blob.in_guard_zones.contains(zone))
@@ -692,7 +690,7 @@ impl TrackerManager {
         };
         let entered = match target.source_zone {
             None => true,
-            Some(own) => own == zone && target.zone_alarm_radar.is_none(),
+            Some(own) => own == zone && !target.zone_announced,
         };
         if !target.may_alarm() || !entered {
             return;
@@ -2291,12 +2289,43 @@ mod tests {
         assert!(!with_zone("nav1"), "{sent:?}");
     }
 
+    /// A lost target's alarm state is reset, but its zone stays that of the
+    /// radar it was announced on, whichever radar saw it last.
+    #[test]
+    fn a_lost_merged_target_keeps_its_zone_on_the_radar_that_owns_it() {
+        let (mut manager, _rx) = make_test_manager_with_rx_mode(true);
+        feed_guard_zone_target(&mut manager, "nav1", 0, 1, PROMOTING_HITS);
+        hit_in_zones(&mut manager, "nav2", 0, &[], PROMOTING_HITS);
+        for _ in 0..LOST_REVOLUTION_COUNT {
+            manager.process_revolution("nav1", None);
+        }
+        let target_id = first_target_id(&manager, "nav1");
+        let target = manager
+            .shared_tracker
+            .as_ref()
+            .unwrap()
+            .get_target(target_id)
+            .unwrap();
+        assert_eq!(target.status, TargetStatus::Lost);
+        assert_eq!(target.last_radar_key, "nav2");
+        assert_eq!(target.zone_owner(), "nav1");
+
+        let zone_for = |radar: &str| {
+            manager
+                .get_targets_api(Some(radar), None)
+                .iter()
+                .find(|t| t.id == target_id)
+                .map(|t| t.source_zone)
+        };
+        assert_eq!(zone_for("nav1"), Some(Some(1)));
+        assert_eq!(zone_for("nav2"), Some(None));
+    }
+
     #[test]
     fn guard_zone_alarms_work_in_merged_mode() {
         // Merged mode routes every radar through one shared tracker, so
-        // occupancy is keyed by the radar that raised the target's alarm,
-        // or its last_radar_key before one is raised, rather than by
-        // which tracker it came from.
+        // occupancy is keyed by the radar whose zone the target holds
+        // rather than by which tracker it came from.
         let (mut manager, rx) = make_test_manager_with_rx_mode(true);
         feed_guard_zone_target(&mut manager, "nav1", 0, 1, PROMOTING_HITS);
 
