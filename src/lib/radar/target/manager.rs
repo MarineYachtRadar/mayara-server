@@ -619,6 +619,11 @@ impl TrackerManager {
                     zone
                 );
             }
+            // The zone is the confirming radar's own, which the alarm below
+            // is raised for; the report must already say so.
+            if promoted_in_zone.is_some() {
+                target.zone_radar = Some(msg.radar_key.clone());
+            }
             promoted = Some((
                 target_id,
                 active_target_to_api(target, radar_position.as_ref()),
@@ -2279,6 +2284,38 @@ mod tests {
         }
 
         // The guard zone is nav2's own: nav1's viewer must not sound for it
+        let with_zone = |radar: &str| {
+            let path = format!("radars.{radar}.targets.{target_id}");
+            sent.iter()
+                .flat_map(|delta| delta.split("{\"path\":"))
+                .any(|update| update.contains(&path) && update.contains("sourceZone"))
+        };
+        assert!(with_zone("nav2"), "{sent:?}");
+        assert!(!with_zone("nav1"), "{sent:?}");
+    }
+
+    /// One radar acquires a target in its zone and another confirms it in
+    /// its own: the zone reported and the alarm raised are both the
+    /// confirming radar's, from the first report on.
+    #[test]
+    fn a_merged_target_is_reported_in_the_zone_of_the_radar_that_confirms_it() {
+        let (mut manager, rx) = make_test_manager_with_rx_mode(true);
+        feed_guard_zone_target(&mut manager, "nav1", 0, 1, PROMOTING_HITS - 1);
+        hit_in_zone(&mut manager, "nav2", 0, 1, PROMOTING_HITS - 1);
+        let target_id = first_target_id(&manager, "nav1");
+
+        let deltas = drain_sk_deltas(rx);
+        assert_eq!(
+            notifications(&deltas),
+            vec![(
+                "notifications.radar.nav2.guardZone.1".to_string(),
+                "alert".to_string()
+            )]
+        );
+        let sent: Vec<String> = deltas
+            .iter()
+            .map(|delta| serde_json::to_string(delta).unwrap())
+            .collect();
         let with_zone = |radar: &str| {
             let path = format!("radars.{radar}.targets.{target_id}");
             sent.iter()
