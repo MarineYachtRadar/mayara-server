@@ -2964,9 +2964,9 @@ impl CommonRadar {
             self.spoke_count += 1;
             self.max_spoke_length = max(self.max_spoke_length, spoke.data.len() as u32);
             self.last_spoke_had_radar_heading = heading.is_some();
-            if let (Some(lat), Some(lon)) = (spoke.lat, spoke.lon) {
-                self.last_spoke_position = Some(GeoPosition::new(lat, lon));
-            }
+            // `None` when the position is lost: a report must not go on
+            // from where the antenna was.
+            self.last_spoke_position = spoke_position(&spoke);
 
             // Feed spoke to blob detector for target tracking
             if let Some(ref mut detector) = self.blob_detector {
@@ -3198,6 +3198,16 @@ impl CommonRadar {
     }
 }
 
+/// Where a spoke puts the antenna, if it has a position.
+fn spoke_position(
+    spoke: &crate::protos::RadarMessage::radar_message::Spoke,
+) -> Option<GeoPosition> {
+    match (spoke.lat, spoke.lon) {
+        (Some(lat), Some(lon)) => Some(GeoPosition::new(lat, lon)),
+        _ => None,
+    }
+}
+
 /// Adjust a spoke's lat/lon by the antenna offset (forward/starboard of GPS).
 /// Requires both a valid position and heading to compute the offset.
 fn apply_antenna_offset(
@@ -3258,6 +3268,20 @@ fn antenna_position(lat: f64, lon: f64, heading: f64, controls: &SharedControls)
 mod tests {
     use super::*;
     use axum::response::IntoResponse;
+
+    /// A spoke received after the position was lost has no antenna
+    /// position, so that the report at the next revolution has none either.
+    #[test]
+    fn a_spoke_without_a_position_gives_no_antenna_position() {
+        let mut spoke = crate::protos::RadarMessage::radar_message::Spoke {
+            lat: Some(52.0),
+            lon: Some(4.0),
+            ..Default::default()
+        };
+        assert_eq!(spoke_position(&spoke), Some(GeoPosition::new(52.0, 4.0)));
+        spoke.lon = None;
+        assert_eq!(spoke_position(&spoke), None);
+    }
 
     /// An antenna 20 m forward of the position fix lies 20 m north of it
     /// heading north and 20 m east of it heading east.
