@@ -940,7 +940,11 @@ function handleAisDelta(context, update) {
       break;
     }
 
-    agg.lastSeen = Date.now();
+    // Only a position says the vessel is still there: its name or
+    // dimensions come on their own and say nothing of where it is now.
+    if (leafPath === "navigation.position" || agg.lastSeen === undefined) {
+      agg.lastSeen = Date.now();
+    }
     aisVesselState.set(mmsi, agg);
     if (ppi) {
       ppi.updateAisVessel(mmsi, agg);

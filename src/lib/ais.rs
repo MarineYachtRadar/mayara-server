@@ -340,11 +340,13 @@ impl AisVesselStore {
 
         let changed = vessel.update_from_signalk(updates);
 
-        // A report that changes nothing is passed on too: it is how a client
-        // knows the vessel is still there, as it ages vessels out by itself.
-        // The broadcast is delayed, not immediate, to take rapid reports
-        // together.
-        self.schedule_broadcast(&mmsi);
+        // A position report that changes nothing is passed on too: it is
+        // how a client knows the vessel is still there, as it ages vessels
+        // out by itself. The broadcast is delayed, not immediate, to take
+        // rapid reports together.
+        if changed || vessel.position_to_tell {
+            self.schedule_broadcast(&mmsi);
+        }
 
         changed
     }
@@ -1032,6 +1034,30 @@ mod tests {
         // Should have received a broadcast
         let delta = rx.try_recv();
         assert!(delta.is_ok());
+    }
+
+    /// A name that is said again tells nothing new, and not that the vessel
+    /// is still where it was.
+    #[test]
+    fn an_unchanged_report_without_a_position_is_not_passed_on() {
+        let (tx, _rx) = broadcast::channel(16);
+        let store = AisVesselStore::new(tx);
+        let context = "vessels.urn:mrn:imo:mmsi:123456789";
+        store.update(context, &position_report());
+        store.update(context, &name_report());
+        // As after the broadcast of both.
+        store.pending_broadcast.write().unwrap().clear();
+        store
+            .vessels
+            .write()
+            .unwrap()
+            .get_mut("123456789")
+            .unwrap()
+            .news();
+
+        store.update(context, &name_report());
+
+        assert!(store.pending_broadcast.read().unwrap().is_empty());
     }
 
     #[test]
