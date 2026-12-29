@@ -177,7 +177,9 @@ impl ArpaTargetApi {
 /// `from` to `to`.
 pub(crate) fn bearing_and_distance(from: &GeoPosition, to: &GeoPosition) -> (f64, i32) {
     let north = (to.lat() - from.lat()) * METERS_PER_DEGREE_LATITUDE;
-    let east = (to.lon() - from.lon()) * meters_per_degree_longitude(&from.lat());
+    // The short way round, also across the antimeridian
+    let lon_difference = (to.lon() - from.lon() + 180.0).rem_euclid(360.0) - 180.0;
+    let east = lon_difference * meters_per_degree_longitude(&from.lat());
     let bearing = east.atan2(north);
     let bearing = if bearing < 0.0 {
         bearing + std::f64::consts::TAU
@@ -270,6 +272,21 @@ impl TargetDangerApi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two positions either side of the antimeridian are close together.
+    #[test]
+    fn bearing_and_distance_take_the_short_way_across_the_antimeridian() {
+        let west_of_it = GeoPosition::new(0.0, 179.999);
+        let east_of_it = GeoPosition::new(0.0, -179.999);
+
+        let (bearing, distance) = bearing_and_distance(&west_of_it, &east_of_it);
+        assert!((bearing - std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+        assert!((221..=223).contains(&distance), "{distance}");
+
+        let (bearing, distance) = bearing_and_distance(&east_of_it, &west_of_it);
+        assert!((bearing - 3.0 * std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+        assert!((221..=223).contains(&distance), "{distance}");
+    }
 
     #[test]
     fn target_danger_api_flags_imminent_close_pass() {
