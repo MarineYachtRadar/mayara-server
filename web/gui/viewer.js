@@ -45,6 +45,7 @@ import { TargetDataBoxes } from "./data-boxes.js";
 import { COURSE_PATHS, routeId, routePoints, coursePlot } from "./route.js";
 import { startTourIfFirstVisit } from "./tour.js";
 import { BannerDismissal } from "./status-banner.js";
+import { silentAisVessels } from "./ais-age.js";
 import "./app-dock.js";
 
 var webSocket;
@@ -65,6 +66,16 @@ function reconnectDelay(attempts) {
   return Math.min(RECONNECT_BASE_MS * Math.pow(2, attempts), RECONNECT_MAX_MS);
 }
 const aisVesselState = new Map(); // mmsi → aggregated vessel snapshot
+
+// No server says when a vessel is gone, so one that is heard of no more is
+// taken off the picture here.
+const AIS_AGE_CHECK_MS = 30000;
+setInterval(() => {
+  for (const mmsi of silentAisVessels(aisVesselState, Date.now())) {
+    aisVesselState.delete(mmsi);
+    if (ppi) ppi.removeAisVessel(mmsi);
+  }
+}, AIS_AGE_CHECK_MS);
 // Own-ship identifiers learned from Signal K's REST snapshot (`tree.self`)
 // and via the vessel.mmsi field. Deltas matching either are dropped so the
 // operator's own MMSI never shows up as an AIS target on top of own ship.
@@ -824,6 +835,7 @@ async function primeAisFromRestSnapshot() {
       if (nav?.headingTrue?.value != null)
         agg.heading = nav.headingTrue.value;
       if (!agg.position) continue;
+      agg.lastSeen = Date.now();
       aisVesselState.set(mmsi, agg);
       if (ppi) ppi.updateAisVessel(mmsi, agg);
     }
@@ -928,6 +940,11 @@ function handleAisDelta(context, update) {
       break;
     }
 
+    // Only a position says the vessel is still there: its name or
+    // dimensions come on their own and say nothing of where it is now.
+    if (leafPath === "navigation.position" || agg.lastSeen === undefined) {
+      agg.lastSeen = Date.now();
+    }
     aisVesselState.set(mmsi, agg);
     if (ppi) {
       ppi.updateAisVessel(mmsi, agg);
