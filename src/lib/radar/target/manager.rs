@@ -12,6 +12,7 @@ use super::availability::MissingInputs;
 use super::blob::CompletedBlob;
 use super::tracker::{
     CandidateSource, ProcessResult, TargetCandidate, TargetStatus, TargetTracker,
+    calculate_distance,
 };
 use super::{
     ArpaTargetApi, PositionCovariance, TargetDangerApi, TargetMotionApi, TargetPositionApi,
@@ -23,6 +24,42 @@ use crate::stream::{NotificationMethod, NotificationState, NotificationValue, Si
 /// before another radar is allowed to take it over. Long enough that a
 /// slow antenna between sweeps is never mistaken for a departed radar.
 const MERGED_CLOCK_TAKEOVER: Duration = Duration::from_secs(30);
+
+/// How long after its last echo a radar still counts as sweeping when the
+/// radars that share a tracker divide the water between them, by the echoes'
+/// own clock. Four revolutions of a 24 rpm antenna: a radar that goes to
+/// standby hands its water to the others that soon.
+const COVERAGE_FRESH_MS: u64 = 10_000;
+
+/// The outer share of a radar's picture that it leaves to a radar that sees
+/// farther. An echo at the edge of a picture is cut off there, which moves
+/// its mean inward; the other radar sees it whole.
+const COVERAGE_EDGE_MARGIN: f64 = 0.05;
+
+/// What a radar that shares a tracker was last seen to cover
+struct Coverage {
+    /// Where its antenna was
+    position: GeoPosition,
+    /// How far its picture reaches, in metres
+    reach_m: f64,
+    /// The time of its last echo
+    time: u64,
+    /// Whether it acquires by Doppler
+    doppler_auto_track: bool,
+}
+
+impl Coverage {
+    /// Whether `position` lies in the part of the picture this radar keeps
+    /// when a radar that sees farther is there to take the rest.
+    fn keeps(&self, position: &GeoPosition) -> bool {
+        calculate_distance(&self.position, position) < self.reach_m * (1.0 - COVERAGE_EDGE_MARGIN)
+    }
+
+    /// Whether `position` lies in the picture at all.
+    fn reaches(&self, position: &GeoPosition) -> bool {
+        calculate_distance(&self.position, position) < self.reach_m
+    }
+}
 
 /// Position variance (m²) of a manually acquired target. 1250 m² in each
 /// axis is a ~100 m uncertainty, which is about how well a user can place a
@@ -193,6 +230,8 @@ pub struct TrackerManager {
     /// The radars that feed the shared tracker. Its targets belong to all
     /// of them alike, so each target is reported under every one.
     merged_radars: BTreeSet<String>,
+    /// What each of those radars covers; see [`Self::leaves_echo_to`].
+    coverage: HashMap<String, Coverage>,
 }
 
 impl TrackerManager {
@@ -220,6 +259,7 @@ impl TrackerManager {
             missing_inputs: HashMap::new(),
             show_acquiring: HashMap::new(),
             merged_radars: BTreeSet::new(),
+            coverage: HashMap::new(),
         };
 
         (manager, command_tx)
@@ -524,6 +564,53 @@ impl TrackerManager {
         self.send_targets(radar_key, now_shown);
     }
 
+    /// The radar that an echo of `radar_key` at `position` is left to, if
+    /// any, when radars share a tracker.
+    ///
+    /// Two radars that see the same water, as the two ranges of one antenna
+    /// do, would each give a target an echo per sweep: the target would be
+    /// confirmed in half the sweeps, and the rule that a target takes one
+    /// echo a sweep, which holds per radar, would let a second echo beside a
+    /// vessel through from the other radar. So the water is divided: the
+    /// radar with the shorter reach, which has the finer picture, keeps what
+    /// it covers but for its outer edge, and a radar that reaches farther
+    /// takes the rest. A radar that has sent no echo for
+    /// [`COVERAGE_FRESH_MS`] covers nothing.
+    ///
+    /// An echo is never left to a radar that would not acquire it: one in a
+    /// guard zone of its own radar, as zones are each radar's own, or one
+    /// marked by Doppler when only its own radar acquires by Doppler. There
+    /// both radars still update the target.
+    fn leaves_echo_to(
+        &self,
+        radar_key: &str,
+        position: &GeoPosition,
+        source: CandidateSource,
+    ) -> Option<&str> {
+        let own = self.coverage.get(radar_key)?;
+        if matches!(
+            source,
+            CandidateSource::GuardZone(_) | CandidateSource::OwnShip
+        ) {
+            return None;
+        }
+        self.coverage
+            .iter()
+            .filter(|(key, other)| {
+                key.as_str() != radar_key && own.time.abs_diff(other.time) < COVERAGE_FRESH_MS
+            })
+            .filter(|(_, other)| source != CandidateSource::Doppler || other.doppler_auto_track)
+            .find(|(key, other)| {
+                let finer = (other.reach_m, key.as_str()) < (own.reach_m, radar_key);
+                if finer {
+                    other.keeps(position)
+                } else {
+                    !own.keeps(position) && other.reaches(position)
+                }
+            })
+            .map(|(key, _)| key.as_str())
+    }
+
     /// Process a blob message
     pub fn process_blob(&mut self, msg: BlobMessage) {
         self.join_merged_tracker(&msg.radar_key);
@@ -557,6 +644,30 @@ impl TrackerManager {
         } else {
             CandidateSource::Anywhere
         };
+
+        if self.merge_mode
+            && let Some(radar_position) = radar_position
+        {
+            self.coverage.insert(
+                msg.radar_key.clone(),
+                Coverage {
+                    position: radar_position,
+                    reach_m: f64::from(ctx.range),
+                    time: ctx.time,
+                    doppler_auto_track: ctx.doppler_auto_track,
+                },
+            );
+            if let Some(other) = self.leaves_echo_to(&msg.radar_key, &position, source) {
+                log::trace!(
+                    "{}: echo at ({:.6}, {:.6}) left to {}",
+                    msg.radar_key,
+                    position.lat(),
+                    position.lon(),
+                    other
+                );
+                return;
+            }
+        }
 
         // Create target candidate
         let candidate = TargetCandidate {
@@ -2326,13 +2437,136 @@ mod tests {
         assert!(!with_zone("nav1"), "{sent:?}");
     }
 
+    /// One Doppler-marked echo `distance` metres north of a radar whose
+    /// picture reaches `reach` metres, on sweep `sweep`.
+    fn doppler_echo(
+        manager: &mut TrackerManager,
+        radar_key: &str,
+        reach: u32,
+        distance: f64,
+        sweep: u64,
+    ) {
+        echo_of(manager, radar_key, reach, distance, sweep, true, &[]);
+    }
+
+    fn echo_of(
+        manager: &mut TrackerManager,
+        radar_key: &str,
+        reach: u32,
+        distance: f64,
+        sweep: u64,
+        doppler_auto_track: bool,
+        zones: &[u8],
+    ) {
+        let mut blob = make_blob(0, 0, 30.0);
+        blob.center_pixel = distance / f64::from(reach) * 512.0;
+        blob.in_guard_zones = zones.to_vec();
+        blob.has_doppler = true;
+        let mut context = make_context(1000 + sweep * 2500, 0);
+        context.range = reach;
+        context.doppler_auto_track = doppler_auto_track;
+        manager.process_blob(BlobMessage {
+            radar_key: radar_key.to_string(),
+            blob,
+            context,
+        });
+    }
+
+    /// The radar that last saw each target of the shared tracker.
+    fn merged_targets(manager: &TrackerManager) -> Vec<String> {
+        manager
+            .shared_tracker
+            .iter()
+            .flat_map(|tracker| tracker.get_active_targets())
+            .map(|target| target.last_radar_key.clone())
+            .collect()
+    }
+
+    /// Two ranges of one antenna both see a vessel 500 m out. She gets one
+    /// echo a sweep, from the short range, and is confirmed no sooner than
+    /// one radar would confirm her.
+    #[test]
+    fn a_vessel_two_merged_radars_see_gets_one_echo_a_sweep() {
+        let (mut manager, _rx) = make_test_manager_with_rx_mode(true);
+        for sweep in 0..3 {
+            doppler_echo(&mut manager, "short", 1000, 500.0, sweep);
+            doppler_echo(&mut manager, "long", 8000, 500.0, sweep);
+        }
+        assert_eq!(merged_targets(&manager), ["short"]);
+        let tracker = manager.shared_tracker.as_ref().unwrap();
+        let target = tracker.get_active_targets().next().unwrap();
+        assert_eq!(target.update_count, 3);
+        assert_eq!(target.status, TargetStatus::Acquiring);
+    }
+
+    /// An echo the long range sees beside a vessel within the short range's
+    /// picture starts no target: the short range did not see it.
+    #[test]
+    fn a_merged_radar_starts_no_target_in_water_a_finer_radar_covers() {
+        let (mut manager, _rx) = make_test_manager_with_rx_mode(true);
+        doppler_echo(&mut manager, "short", 1000, 500.0, 0);
+        doppler_echo(&mut manager, "long", 8000, 700.0, 0);
+        assert_eq!(merged_targets(&manager), ["short"]);
+    }
+
+    /// Past the short range's picture, and in its outer edge where an echo
+    /// is cut off, the long range tracks and the short range does not.
+    #[test]
+    fn the_radar_that_reaches_farther_has_the_water_beyond_the_finer_one() {
+        let (mut manager, _rx) = make_test_manager_with_rx_mode(true);
+        doppler_echo(&mut manager, "long", 8000, 3000.0, 0);
+        assert_eq!(merged_targets(&manager), ["long"]);
+
+        doppler_echo(&mut manager, "short", 1000, 980.0, 0);
+        assert_eq!(merged_targets(&manager), ["long"], "the edge is left");
+        doppler_echo(&mut manager, "long", 8000, 980.0, 0);
+        assert_eq!(merged_targets(&manager), ["long", "long"]);
+    }
+
+    /// A radar that stopped sweeping covers nothing: the other takes over.
+    #[test]
+    fn a_merged_radar_takes_over_the_water_of_one_that_fell_silent() {
+        let (mut manager, _rx) = make_test_manager_with_rx_mode(true);
+        doppler_echo(&mut manager, "short", 1000, 500.0, 0);
+        doppler_echo(&mut manager, "long", 8000, 700.0, 3);
+        assert_eq!(merged_targets(&manager), ["short"], "3 sweeps is 7.5 s");
+        doppler_echo(&mut manager, "long", 8000, 700.0, 5);
+        assert_eq!(merged_targets(&manager), ["long"], "the target is its");
+    }
+
+    /// Guard zones are each radar's own, and so is Doppler acquisition: an
+    /// echo is not left to a radar that would not acquire it.
+    #[test]
+    fn a_merged_radar_keeps_an_echo_the_finer_radar_would_not_acquire() {
+        let (mut manager, _rx) = make_test_manager_with_rx_mode(true);
+        echo_of(&mut manager, "short", 1000, 300.0, 0, false, &[]);
+        assert!(merged_targets(&manager).is_empty());
+        // The long range acquires by Doppler, the short range does not
+        doppler_echo(&mut manager, "long", 8000, 500.0, 0);
+        assert_eq!(merged_targets(&manager), ["long"]);
+        // The long range has a guard zone there
+        echo_of(&mut manager, "long", 8000, 800.0, 0, false, &[1]);
+        assert_eq!(merged_targets(&manager), ["long", "long"]);
+    }
+
+    /// Radars that each have their own tracker do not divide the water.
+    #[test]
+    fn radars_with_their_own_tracker_each_track_what_they_see() {
+        let (mut manager, _rx) = make_test_manager_with_rx_mode(false);
+        doppler_echo(&mut manager, "short", 1000, 500.0, 0);
+        doppler_echo(&mut manager, "long", 8000, 500.0, 0);
+        assert_eq!(manager.per_radar_trackers["short"].active_count(), 1);
+        assert_eq!(manager.per_radar_trackers["long"].active_count(), 1);
+    }
+
     /// A lost target's alarm state is reset, but its zone stays that of the
     /// radar it was announced on, whichever radar saw it last.
     #[test]
     fn a_lost_merged_target_keeps_its_zone_on_the_radar_that_owns_it() {
         let (mut manager, _rx) = make_test_manager_with_rx_mode(true);
         feed_guard_zone_target(&mut manager, "nav1", 0, 1, PROMOTING_HITS);
-        hit_in_zones(&mut manager, "nav2", 0, &[], PROMOTING_HITS);
+        // nav1 has been silent for long enough that nav2 has its water
+        hit_in_zones(&mut manager, "nav2", 0, &[], PROMOTING_HITS + 3);
         for _ in 0..LOST_REVOLUTION_COUNT {
             manager.process_revolution("nav1", None);
         }
