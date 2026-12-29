@@ -96,7 +96,9 @@ pub struct Cli {
 
     /// Run as a helper process of a chart plotter such as OpenCPN, given its
     /// process id. The web server then listens on localhost only and is not
-    /// advertised on mDNS, and mayara exits once that process is gone.
+    /// advertised on mDNS, mayara exits once that process is gone, and
+    /// navigation and AIS the plotter sends are used while no other source
+    /// gives them.
     #[arg(long, value_name = "PID")]
     pub parent: Option<u32>,
 

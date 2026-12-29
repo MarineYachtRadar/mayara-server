@@ -272,11 +272,23 @@ In this mode mayara:
 - does not advertise itself on mDNS, so it does not turn up in other machines'
   network browsers,
 - exits as soon as process 12345 is gone, so a plotter that crashes or is killed
-  does not leave mayara behind holding the radar sockets and the server port.
+  does not leave mayara behind holding the radar sockets and the server port,
+- takes position, heading and AIS from the plotter when it has nothing of its
+  own (see below).
 
 Radar discovery itself is unaffected and still uses the real network interfaces.
 The parent is checked every two seconds; mayara exits straight away if the pid is
 already gone at startup.
+
+The plotter may send its own navigation as Signal K deltas on the
+`/signalk/v1/stream` WebSocket, as a Signal K server would: own-ship
+`navigation.position`, `navigation.headingTrue`, `navigation.courseOverGroundTrue`,
+`navigation.speedOverGround` and `navigation.magneticVariation` under the
+context `vessels.self`, and AIS vessels under their own
+`vessels.urn:mrn:imo:mmsi:<mmsi>` context. mayara uses them only as a
+fallback: own-ship navigation while no Signal K server or NMEA 0183 source it
+found itself has given a position or heading in the last ten seconds, and AIS
+while none has given AIS. Without `--parent` such deltas are ignored.
 
 ## Web Interface
 

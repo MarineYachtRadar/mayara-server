@@ -99,6 +99,8 @@ async fn main() -> Result<()> {
         warn!(" * The web server listens on localhost only");
         warn!(" * The web server is not advertised on mDNS");
         warn!(" * Mayara stops as soon as process {} is gone", pid);
+        warn!(" * Navigation and AIS sent by it are used while no other source gives them");
+        mayara::navdata::enable_parent_feed();
     }
     if args.nmea0183 {
         warn!(

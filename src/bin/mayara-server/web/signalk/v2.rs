@@ -2067,6 +2067,17 @@ async fn handle_client_request(
     meta_sent: &mut HashSet<String>,
     raised_error_alarms: &mut HashSet<String>,
 ) {
+    // A Signal K delta rather than a request: navigation from the chart
+    // plotter that started us. Sent every second or so, so it is neither
+    // logged at info nor answered, as Signal K servers do not answer deltas.
+    if let Ok(delta) = serde_json::from_str::<Value>(message)
+        && delta.get("updates").is_some()
+    {
+        let outcome = mayara::navdata::apply_parent_delta(&delta);
+        log::trace!("Delta from client: {outcome:?}");
+        return;
+    }
+
     log::info!("Stream request: {}", message);
 
     let stream_request = serde_json::from_str::<StreamRequest>(message);
