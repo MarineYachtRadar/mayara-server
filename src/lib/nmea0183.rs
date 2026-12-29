@@ -150,6 +150,11 @@ const MAX_AIS_PARTS: u8 = 9;
 /// messages that happen to share a sequence number.
 const AIS_PARTS_LIFETIME: Duration = Duration::from_secs(5);
 
+/// The longest sentence that is read. The standard allows 82 characters and
+/// some equipment goes a little over; a line far longer is not a sentence,
+/// and its parts must not be kept waiting as if it were.
+const MAX_SENTENCE_LENGTH: usize = 255;
+
 impl Parser {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -165,7 +170,15 @@ impl Parser {
         let start = line
             .find(['$', '!'])
             .ok_or_else(|| Error::Invalid("no sentence found".to_string()))?;
-        let (body, checksummed) = checked_body(&line[start..])?;
+        let sentence = &line[start..];
+        if sentence.len() > MAX_SENTENCE_LENGTH {
+            self.forget_ais_message_of(sentence);
+            return Err(Error::Invalid(format!(
+                "sentence of {} characters is too long",
+                sentence.len()
+            )));
+        }
+        let (body, checksummed) = checked_body(sentence)?;
         let fields: Vec<&str> = body.split(',').collect();
         if fields.len() < 2 {
             return Err(Error::Invalid("sentence has no fields".to_string()));
@@ -188,6 +201,40 @@ impl Parser {
             (true, "VDO") => self.ais(&fields, true, now),
             _ => Err(Error::Unsupported),
         }
+    }
+
+    /// Drop the parts that wait for the AIS message `sentence` says it is a
+    /// part of. A sentence that is not read still marks a next message
+    /// under its key, so what waited there must not be completed.
+    fn forget_ais_message_of(&mut self, sentence: &str) {
+        const COUNT: usize = 1;
+        const SEQUENCE: usize = 3;
+        const CHANNEL: usize = 4;
+        // The key is read from what lies before the checksum, as it is in a
+        // sentence that is read; the checksum itself is not looked at.
+        let body = sentence
+            .rfind('*')
+            .map_or(sentence, |star| &sentence[..star]);
+        let head: Vec<&str> = body.split(',').take(CHANNEL + 1).collect();
+        // The count is read as `ais` reads it: "01" is a single part too,
+        // which is no part of any message that waits.
+        let single_part = head
+            .get(COUNT)
+            .is_some_and(|count| count.parse() == Ok(1u8));
+        if head.len() <= CHANNEL || !head[0].starts_with('!') || single_part {
+            return;
+        }
+        let own_vessel = match formatter(&head[0][1..]) {
+            "VDM" => false,
+            "VDO" => true,
+            _ => return,
+        };
+        let key = AisPartsKey {
+            own_vessel,
+            sequence: head[SEQUENCE].to_string(),
+            channel: head[CHANNEL].to_string(),
+        };
+        self.ais_parts.retain(|message| message.key != key);
     }
 
     fn ais(&mut self, fields: &[&str], own_vessel: bool, now: Instant) -> Result<Sentence, Error> {
@@ -916,6 +963,63 @@ mod tests {
         ] {
             assert_eq!(parse(sentence), Err(Error::Unsupported), "{sentence}");
         }
+    }
+
+    #[test]
+    fn a_sentence_far_longer_than_the_standard_allows_is_invalid() {
+        let payload = "5".repeat(MAX_SENTENCE_LENGTH);
+        let mut parser = Parser::new();
+
+        assert!(matches!(
+            parser.parse(&format!("!AIVDM,2,1,1,A,{payload},0")),
+            Err(Error::Invalid(_))
+        ));
+        assert!(parser.ais_parts.is_empty());
+    }
+
+    #[test]
+    fn a_part_too_long_to_read_ends_the_message_that_waited_under_its_key() {
+        let too_long = format!("!AIVDM,2,1,1,A,{},0", "5".repeat(MAX_SENTENCE_LENGTH));
+        let mut parser = Parser::new();
+
+        assert_eq!(parser.parse(STATIC_DATA_PARTS[0]), Ok(Sentence::AisPart));
+        assert!(matches!(parser.parse(&too_long), Err(Error::Invalid(_))));
+        assert_eq!(parser.parse(STATIC_DATA_PARTS[1]), Ok(Sentence::AisPart));
+    }
+
+    #[test]
+    fn a_part_too_long_to_read_is_known_by_its_key_without_the_checksum() {
+        let too_long = format!("!AIVDM,2,1,1,A*6E{}", ",".repeat(MAX_SENTENCE_LENGTH));
+        let mut parser = Parser::new();
+
+        assert_eq!(parser.parse(STATIC_DATA_PARTS[0]), Ok(Sentence::AisPart));
+        assert!(matches!(parser.parse(&too_long), Err(Error::Invalid(_))));
+        assert_eq!(parser.parse(STATIC_DATA_PARTS[1]), Ok(Sentence::AisPart));
+    }
+
+    #[test]
+    fn a_single_part_too_long_to_read_leaves_a_waiting_message_alone() {
+        let mut parser = Parser::new();
+
+        for count in ["1", "01"] {
+            let too_long = format!("!AIVDM,{count},1,1,A,{},0", "5".repeat(MAX_SENTENCE_LENGTH));
+            assert_eq!(parser.parse(STATIC_DATA_PARTS[0]), Ok(Sentence::AisPart));
+            assert!(matches!(parser.parse(&too_long), Err(Error::Invalid(_))));
+            assert!(
+                matches!(parser.parse(STATIC_DATA_PARTS[1]), Ok(Sentence::Ais(_))),
+                "{count}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tag_block_does_not_count_towards_the_length_of_a_sentence() {
+        let tag_block = format!("\\s:{}*00\\", "a".repeat(MAX_SENTENCE_LENGTH));
+
+        assert!(matches!(
+            parse(&format!("{tag_block}{RMC}")),
+            Ok(Sentence::Rmc(_))
+        ));
     }
 
     #[test]
