@@ -16,8 +16,8 @@ use serde_json::json;
 use tokio_graceful_shutdown::SubsystemHandle;
 
 use crate::brand::raymarine::protocol::{
-    CMD_Q_GAIN_MODE, CMD_Q_GAIN_VALUE, CMD_Q_POWER, CMD_Q_RAIN_ENABLE, CMD_Q_RAIN_VALUE,
-    CMD_Q_RANGE, CMD_Q_SEA_MODE, CMD_Q_SEA_VALUE,
+    CMD_Q_DOPPLER, CMD_Q_GAIN_MODE, CMD_Q_GAIN_VALUE, CMD_Q_POWER, CMD_Q_RAIN_ENABLE,
+    CMD_Q_RAIN_VALUE, CMD_Q_RANGE, CMD_Q_SEA_MODE, CMD_Q_SEA_VALUE,
 };
 use crate::network::{self, SocketType};
 use crate::output::{Replies, next_reply, supersede};
@@ -25,7 +25,7 @@ use crate::radar::settings::{ControlId, ControlValue};
 use crate::radar::{Power, RadarError};
 use crate::replay::RadarSocket;
 
-use super::{COMMAND_PORT, Shared, range_index_to_meters};
+use super::{COMMAND_PORT, Model, Shared, range_index_to_meters};
 
 /// Replies to forwarded commands that may queue up before they are read.
 const REPLY_CHANNEL_DEPTH: usize = 16;
@@ -38,6 +38,10 @@ const COMMAND_LENGTH: usize = 8;
 const VALUE_FIRST: usize = 4;
 /// Where a setting with a channel has its value.
 const VALUE_SECOND: usize = 5;
+
+/// The Doppler control of a source radar: off, and the first of its modes.
+const DOPPLER_OFF: f64 = 0.;
+const DOPPLER_FIRST_MODE: f64 = 1.;
 
 const POWER_STANDBY: u8 = 0;
 const POWER_TRANSMIT: u8 = 1;
@@ -190,6 +194,8 @@ fn decode(datagram: &[u8], shared: &Shared) -> Option<ControlValue> {
             enabled: shared.control_enabled(ControlId::Rain).map(|_| true),
             ..level(ControlId::Rain, percent)
         })
+    } else if lead == CMD_Q_DOPPLER && shared.model() == Model::Q24d {
+        Some(doppler(second != 0, shared))
     } else {
         None
     }
@@ -216,6 +222,17 @@ fn automatic(id: ControlId, automatic: bool, shared: &Shared) -> ControlValue {
     }
 }
 
+/// Doppler switched on or off. A radar with several Doppler modes keeps the
+/// one it is in when it is on already.
+fn doppler(on: bool, shared: &Shared) -> ControlValue {
+    let mode = match shared.control(ControlId::Doppler) {
+        _ if !on => DOPPLER_OFF,
+        Some(mode) if mode >= DOPPLER_FIRST_MODE => mode,
+        _ => DOPPLER_FIRST_MODE,
+    };
+    ControlValue::new(ControlId::Doppler, json!(mode))
+}
+
 /// Rain filtering switched on or off. A radar without such a switch stops
 /// filtering at level zero, and is left alone when asked to switch on: the
 /// level that follows does that.
@@ -236,7 +253,7 @@ mod tests {
     use crate::output::raymarine::tests::{controls, controls_with_rain_switch};
 
     fn decoded(packet: &[u8; 8]) -> Option<ControlValue> {
-        decode(packet, &Shared::new(controls()))
+        decode(packet, &Shared::new(controls(), Model::Q24c))
     }
 
     #[test]
@@ -285,7 +302,7 @@ mod tests {
 
     #[test]
     fn leaving_automatic_keeps_the_level_the_radar_had() {
-        let shared = Shared::new(controls());
+        let shared = Shared::new(controls(), Model::Q24c);
         shared.controls.set(&ControlId::Gain, 61., None).unwrap();
 
         let manual = decode(&[0x01, 0x03, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00], &shared).unwrap();
@@ -295,7 +312,7 @@ mod tests {
 
     #[test]
     fn the_rain_switch_is_level_zero_on_a_radar_without_one() {
-        let shared = Shared::new(controls());
+        let shared = Shared::new(controls(), Model::Q24c);
         shared.controls.set(&ControlId::Rain, 30., None).unwrap();
 
         let off = decode(&[0x0b, 0x03, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00], &shared).unwrap();
@@ -308,7 +325,7 @@ mod tests {
 
     #[test]
     fn the_rain_switch_is_passed_on_to_a_radar_that_has_one() {
-        let shared = Shared::new(controls_with_rain_switch());
+        let shared = Shared::new(controls_with_rain_switch(), Model::Q24c);
         shared.controls.set(&ControlId::Rain, 30., None).unwrap();
 
         let off = decode(&[0x0b, 0x03, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00], &shared).unwrap();
@@ -321,10 +338,29 @@ mod tests {
     }
 
     #[test]
+    fn doppler_is_switched_on_a_q24d_and_keeps_the_mode_the_radar_is_in() {
+        use crate::output::raymarine::tests::controls_with_doppler;
+
+        // As an Axiom sent them to a Q24D.
+        const ON: [u8; 8] = [0x17, 0x03, 0x28, 0x00, 0x00, 0x03, 0x00, 0x00];
+        const OFF: [u8; 8] = [0x17, 0x03, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let shared = Shared::new(controls_with_doppler(), Model::Q24d);
+        let mode = |packet| decode(packet, &shared).and_then(|c| c.as_f64().ok());
+
+        assert_eq!(mode(&ON), Some(1.));
+        assert_eq!(mode(&OFF), Some(0.));
+        shared.controls.set(&ControlId::Doppler, 2., None).unwrap();
+        assert_eq!(mode(&ON), Some(2.));
+
+        // A Q24C has no Doppler to switch.
+        assert!(decode(&ON, &Shared::new(controls(), Model::Q24c)).is_none());
+    }
+
+    #[test]
     fn a_heartbeat_says_a_plotter_is_listening_and_changes_nothing() {
         use crate::brand::raymarine::protocol::HEARTBEAT_QUANTUM_1S;
 
-        let shared = Shared::new(controls());
+        let shared = Shared::new(controls(), Model::Q24c);
         let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(1);
         assert!(!shared.plotter.is_listening());
 
@@ -339,7 +375,7 @@ mod tests {
 
     #[test]
     fn a_range_is_forwarded_in_meters_and_remembered() {
-        let shared = Shared::new(controls());
+        let shared = Shared::new(controls(), Model::Q24c);
         let mut updates = shared.controls.control_update_subscribe();
         let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(1);
 
@@ -359,7 +395,7 @@ mod tests {
     /// it. A radar that refuses the request must not leave that standing.
     #[test]
     fn a_range_the_radar_refuses_is_dropped_at_once() {
-        let shared = Shared::new(controls());
+        let shared = Shared::new(controls(), Model::Q24c);
         let _updates = shared.controls.control_update_subscribe();
         let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(1);
 
@@ -381,7 +417,7 @@ mod tests {
     /// Nobody takes commands for the radar: its receiver is gone.
     #[test]
     fn a_range_that_cannot_be_forwarded_is_not_reported() {
-        let shared = Shared::new(controls());
+        let shared = Shared::new(controls(), Model::Q24c);
         let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(1);
 
         handle(&RANGE_THREE_QUARTER_NM, &shared, &reply_tx);

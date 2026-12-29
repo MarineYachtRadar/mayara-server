@@ -1,11 +1,13 @@
 //! Posing as a Raymarine Quantum.
 //!
-//! Emulates a wired Quantum Q24C so a Raymarine Axiom can display the picture
-//! of any radar mayara supports. A first-generation Quantum is the plainest
-//! radar a current Raymarine plotter knows: one range, no Doppler, and a
-//! spoke to a packet. The plotter finds the emulated radar the way it finds a
-//! real one, and its range, gain, sea, rain and transmit controls are
-//! translated into mayara control changes on the source radar.
+//! Emulates a wired Quantum so a Raymarine Axiom can display the picture of
+//! any radar mayara supports. A first-generation Quantum, the Q24C, is the
+//! plainest radar a current Raymarine plotter knows: one range, no Doppler,
+//! and a spoke to a packet. A radar that marks moving targets is shown as a
+//! Quantum 2, the Q24D, which is the same radar with Doppler. The plotter
+//! finds the emulated radar the way it finds a real one, and its range, gain,
+//! sea, rain, Doppler and transmit controls are translated into mayara
+//! control changes on the source radar.
 //!
 //! Four tasks run concurrently:
 //!
@@ -21,6 +23,7 @@
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::net::UdpSocket;
 use tokio::sync::Notify;
@@ -71,6 +74,32 @@ fn range_index(meters: u32) -> u8 {
         })
         .map(|(index, _)| index as u8)
         .unwrap_or_default()
+}
+
+/// The Quantum the emulated radar says it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Model {
+    Q24c,
+    Q24d,
+}
+
+impl Model {
+    /// The Quantum for what `info` says the radar can do: a plotter offers
+    /// Doppler on a Q24D and not on a Q24C.
+    fn for_radar(info: &RadarInfo) -> Self {
+        if info.get_legend().doppler_approaching.is_some() {
+            Self::Q24d
+        } else {
+            Self::Q24c
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Q24c => "Quantum",
+            Self::Q24d => "Quantum 2 Doppler",
+        }
+    }
 }
 
 /// The serial number of the emulated radar, as Raymarine builds one: the
@@ -128,6 +157,8 @@ fn report_address(local_addr: Ipv4Addr) -> SocketAddrV4 {
 /// State the outgoing tasks share with the command listener.
 struct Shared {
     controls: SharedControls,
+    /// Whether the radar is shown as a Q24D, see [`Shared::settle_model`].
+    q24d: AtomicBool,
     /// Fed by everything a plotter sends the emulated radar.
     plotter: Arc<PlotterWatch>,
     pending_range: PendingRange,
@@ -137,13 +168,44 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(controls: SharedControls) -> Self {
+    fn new(controls: SharedControls, model: Model) -> Self {
         Self {
             controls,
+            q24d: AtomicBool::new(model == Model::Q24d),
             plotter: Arc::default(),
             pending_range: PendingRange::default(),
             report_now: Notify::new(),
         }
+    }
+
+    fn model(&self) -> Model {
+        if self.q24d.load(Ordering::Relaxed) {
+            Model::Q24d
+        } else {
+            Model::Q24c
+        }
+    }
+
+    /// Take the model the source radar turns out to be shown as. Some radars
+    /// say only after they were found, once they report what they are, that
+    /// they have Doppler. A plotter reads the model from the beacons and
+    /// lists the radar anew when it changes.
+    fn settle_model(&self, key: &str, model: Model) {
+        let was = self.model();
+        self.q24d.store(model == Model::Q24d, Ordering::Relaxed);
+        if was != model {
+            log::info!(
+                "{key}: shown to Raymarine chartplotters as a {} now, not a {}",
+                model.name(),
+                was.name()
+            );
+        }
+    }
+
+    /// Whether the source radar marks moving targets right now.
+    fn doppler_on(&self) -> bool {
+        self.control(ControlId::Doppler)
+            .is_some_and(|mode| mode >= 1.)
     }
 
     /// Value of a numeric control on the source radar.
@@ -250,19 +312,25 @@ pub(super) fn spawn(
         }
     };
 
-    log::info!("{key}: shown to Raymarine chartplotters as a Quantum on {local_addr}");
+    let model = Model::for_radar(info);
+    log::info!(
+        "{key}: shown to Raymarine chartplotters as a {} on {local_addr}",
+        model.name()
+    );
 
-    let shared = Arc::new(Shared::new(info.controls.clone()));
+    let shared = Arc::new(Shared::new(info.controls.clone(), model));
     let encoder = spokes::Encoder::new(info.picture_spokes(), &info.get_legend(), shared.clone());
     let radars = radars.clone();
 
     let tasks = subsys.start(SubsystemBuilder::new(
         format!("{key}/Quantum"),
         async move |s: &mut SubsystemHandle| {
+            let beacon_shared = shared.clone();
+            let beacon_radars = (radars.clone(), key.clone());
             s.start(SubsystemBuilder::new(
                 "Beacon",
                 async move |s: &mut SubsystemHandle| {
-                    beacon::run(local_addr, beacon_socket, s).await
+                    beacon::run(local_addr, beacon_socket, beacon_shared, beacon_radars, s).await
                 },
             ));
 
@@ -327,6 +395,16 @@ mod tests {
         shared_controls(controls)
     }
 
+    /// The same for a radar that marks moving targets.
+    pub(super) fn controls_with_doppler() -> SharedControls {
+        use crate::radar::settings::{new_list, new_numeric};
+
+        let mut controls = HashMap::new();
+        new_numeric(ControlId::Range, 0., 100_000.).build(&mut controls);
+        new_list(ControlId::Doppler, &["Off", "Normal", "Approaching"]).build(&mut controls);
+        shared_controls(controls)
+    }
+
     /// Controls of a radar that switches rain filtering on and off apart from
     /// its level, as a Quantum itself does.
     pub(super) fn controls_with_rain_switch() -> SharedControls {
@@ -362,7 +440,7 @@ mod tests {
 
     #[test]
     fn no_range_is_reported_until_the_radar_has_one() {
-        let shared = Shared::new(controls());
+        let shared = Shared::new(controls(), Model::Q24c);
         assert_eq!(shared.range_index(), None);
 
         shared.controls.set(&ControlId::Range, 1852., None).unwrap();

@@ -12,14 +12,15 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::brand::raymarine::protocol::{
-    MSG_QUANTUM_SPOKE, QUANTUM_MAX_SPOKE_LEN, QUANTUM_SPOKES_PER_REVOLUTION, RLE_MARKER,
+    DOPPLER_APPROACHING, DOPPLER_RECEDING, MSG_QUANTUM_SPOKE, QUANTUM_MAX_SPOKE_LEN,
+    QUANTUM_SPOKES_PER_REVOLUTION, RLE_MARKER,
 };
 use crate::output::samples::{intensity_table, rescale};
 use crate::output::stream::SpokeEncoder;
 use crate::protos::RadarMessage::radar_message::Spoke;
 use crate::radar::{Legend, RadarInfo};
 
-use super::{Shared, range_index_to_meters};
+use super::{Model, Shared, range_index_to_meters};
 
 /// Samples of a spoke that fall within the range the radar is set to.
 const RETURNS_PER_RANGE: usize = 168;
@@ -28,7 +29,8 @@ const RETURNS_PER_RANGE: usize = 168;
 const COMPRESSED: u8 = 1;
 const HEADER_UNKNOWN_7: u8 = 1;
 const BITS_PER_SAMPLE: u8 = 8;
-/// The range a spoke belongs to; a Q24C has the one.
+/// The range a spoke belongs to; a Q24C has the one, and the second of a
+/// Q24D is not shown.
 const CHANNEL: u8 = 0;
 
 /// The strongest echo. The two values above it mark moving targets on a
@@ -38,10 +40,48 @@ const STRONGEST: u8 = 0xfd;
 /// Runs from this length on are shortened: a run takes three bytes.
 const SHORTEST_RUN: usize = 4;
 
+/// Maps mayara legend indices to Quantum sample values while the radar
+/// marks moving targets: echoes as [`samples`], and a moving target as the
+/// value a Q24D has for its direction. The larger value is the target that
+/// comes closer, so that one wins where several samples become one.
+fn doppler_table(legend: &Legend) -> [u8; 256] {
+    let mut table = samples(legend);
+    let bands = [
+        (legend.doppler_approaching, DOPPLER_APPROACHING),
+        (legend.doppler_receding, DOPPLER_RECEDING),
+    ];
+    for (band, value) in bands {
+        if let Some((first, count)) = band {
+            for index in first..first.saturating_add(count) {
+                table[index as usize] = value;
+            }
+        }
+    }
+    table
+}
+
+/// Maps mayara legend indices to Quantum sample values without moving
+/// targets marked: those are strong echoes.
+fn samples(legend: &Legend) -> [u8; 256] {
+    let mut table = intensity_table(legend).map(|strength| strength.min(STRONGEST));
+    for (first, count) in [legend.doppler_approaching, legend.doppler_receding]
+        .into_iter()
+        .flatten()
+    {
+        for index in first..first.saturating_add(count) {
+            table[index as usize] = STRONGEST;
+        }
+    }
+    table
+}
+
 /// Turns mayara spokes into Quantum spoke packets.
 pub(super) struct Encoder {
     spokes_per_revolution: u32,
-    intensity: [u8; 256],
+    /// Sample values with Doppler off, and with it on.
+    intensity: [[u8; 256]; 2],
+    /// Whether the spoke being gathered has moving targets marked.
+    doppler: bool,
     shared: Arc<Shared>,
     sequence: u16,
     /// The range the spoke being gathered is scaled to, in meters.
@@ -55,7 +95,8 @@ impl Encoder {
     pub(super) fn new(spokes_per_revolution: u16, legend: &Legend, shared: Arc<Shared>) -> Self {
         let mut encoder = Self {
             spokes_per_revolution: 1,
-            intensity: [0; 256],
+            intensity: [[0; 256]; 2],
+            doppler: false,
             shared,
             sequence: 0,
             range_m: None,
@@ -67,7 +108,7 @@ impl Encoder {
 
     fn set_geometry(&mut self, spokes_per_revolution: u16, legend: &Legend) {
         self.spokes_per_revolution = spokes_per_revolution.max(1) as u32;
-        self.intensity = intensity_table(legend);
+        self.intensity = [samples(legend), doppler_table(legend)];
     }
 
     /// The direction of a spoke as a Quantum counts it: 250 to a turn, from
@@ -104,6 +145,7 @@ impl SpokeEncoder for Encoder {
             // The scale is the range the status reports, so the two are
             // read together, once a spoke sent.
             self.range_m = self.shared.range_index().and_then(range_index_to_meters);
+            self.doppler = self.shared.model() == Model::Q24d && self.shared.doppler_on();
         }
         let Some(range_m) = self.range_m else {
             return;
@@ -111,7 +153,7 @@ impl SpokeEncoder for Encoder {
 
         let samples = rescale(
             &spoke.data,
-            &self.intensity,
+            &self.intensity[usize::from(self.doppler)],
             spoke.range,
             range_m,
             QUANTUM_MAX_SPOKE_LEN,
@@ -158,7 +200,7 @@ fn packet(sequence: u16, azimuth: u16, samples: &[u8]) -> Vec<u8> {
 fn compress(samples: &[u8]) -> Vec<u8> {
     let mut data = Vec::with_capacity(samples.len());
     for run in samples.chunk_by(|a, b| a == b) {
-        let sample = run[0].min(STRONGEST);
+        let sample = run[0];
         for part in run.chunks(u8::MAX as usize) {
             if part.len() >= SHORTEST_RUN || sample == RLE_MARKER {
                 data.extend_from_slice(&[RLE_MARKER, part.len() as u8, sample]);
@@ -183,7 +225,7 @@ mod tests {
 
     /// An encoder for a radar the plotter is told is set to `range_m`.
     fn encoder(spokes_per_revolution: u16, range_m: u32) -> Encoder {
-        let shared = Arc::new(Shared::new(controls()));
+        let shared = Arc::new(Shared::new(controls(), Model::Q24c));
         shared
             .controls
             .set(&ControlId::Range, range_m as f64, None)
@@ -261,9 +303,66 @@ mod tests {
         );
     }
 
+    /// A legend with two Doppler levels each way, and the first index of
+    /// those that come closer and of those that go away.
+    fn doppler_legend() -> (Legend, usize, usize) {
+        let legend = default_legend(&TargetMode::None, 2, false, 16);
+        let (approaching, _) = legend.doppler_approaching.unwrap();
+        let (receding, _) = legend.doppler_receding.unwrap();
+        (legend, approaching as usize, receding as usize)
+    }
+
     #[test]
-    fn moving_target_markers_are_never_sent() {
-        assert_eq!(compress(&[0xff, 0xfe, 0xfd]), [0xfd, 0xfd, 0xfd]);
+    fn an_echo_never_takes_a_moving_target_value() {
+        let legend = default_legend(&TargetMode::None, 0, false, 16);
+        let strongest = legend.pixel_colors as usize - 1;
+        assert_eq!(samples(&legend)[strongest], STRONGEST);
+
+        let (legend, ..) = doppler_legend();
+        let strongest = legend.pixel_colors as usize - 1;
+        assert_eq!(doppler_table(&legend)[strongest], STRONGEST);
+    }
+
+    #[test]
+    fn moving_targets_take_a_q24ds_values_while_doppler_is_on() {
+        let (legend, approaching, receding) = doppler_legend();
+
+        let on = doppler_table(&legend);
+        assert_eq!(on[approaching], DOPPLER_APPROACHING);
+        assert_eq!(on[approaching + 1], DOPPLER_APPROACHING);
+        assert_eq!(on[receding], DOPPLER_RECEDING);
+
+        // Off, or on a Q24C, they are strong echoes.
+        let off = samples(&legend);
+        assert_eq!(off[approaching], STRONGEST);
+        assert_eq!(off[receding], STRONGEST);
+    }
+
+    #[test]
+    fn a_spoke_marks_moving_targets_only_on_a_q24d_with_doppler_on() {
+        use crate::output::raymarine::tests::controls_with_doppler;
+
+        let (legend, approaching, _) = doppler_legend();
+        let sent = |model, doppler: f64| {
+            let shared = Arc::new(Shared::new(controls_with_doppler(), model));
+            let set = |id, value| shared.controls.set(&id, value, None).unwrap();
+            set(ControlId::Range, THREE_QUARTER_NM as f64);
+            set(ControlId::Doppler, doppler);
+            let mut encoder = Encoder::new(250, &legend, shared.clone());
+            let data = vec![approaching as u8; RETURNS_PER_RANGE];
+            let packets = encode(
+                &mut encoder,
+                [
+                    spoke(0, THREE_QUARTER_NM, &data),
+                    spoke(1, THREE_QUARTER_NM, &data),
+                ],
+            );
+            samples_of(&packets[0])[0]
+        };
+
+        assert_eq!(sent(Model::Q24d, 1.), DOPPLER_APPROACHING);
+        assert_eq!(sent(Model::Q24d, 0.), STRONGEST);
+        assert_eq!(sent(Model::Q24c, 1.), STRONGEST);
     }
 
     #[test]
@@ -343,7 +442,8 @@ mod tests {
     #[test]
     fn nothing_is_sent_until_the_radar_has_a_range() {
         let legend = default_legend(&TargetMode::None, 0, false, 16);
-        let mut encoder = Encoder::new(250, &legend, Arc::new(Shared::new(controls())));
+        let mut encoder =
+            Encoder::new(250, &legend, Arc::new(Shared::new(controls(), Model::Q24c)));
 
         let packets = encode(
             &mut encoder,

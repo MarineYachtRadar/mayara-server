@@ -15,14 +15,14 @@ plotter.
 | --------------------- | --------------------- | --------------- | ------------------------------- |
 | Garmin                | `--emulate garmin`    | GMR 18 xHD      | GPSMAP 723xsv                   |
 | Simrad, B&G, Lowrance | `--emulate navico`    | HALO            | B&G Vulcan 12                   |
-| Raymarine             | `--emulate raymarine` | Quantum Q24C    | Axiom+ 7 RV, LightHouse 4.11.16 |
+| Raymarine             | `--emulate raymarine` | Quantum Q24C, Q24D | Axiom+ 7 RV, LightHouse 4.11.16 |
 | Furuno, TimeZero      | `--emulate furuno`    | DRS4DL+         | TimeZero Professional, TZMAP9   |
 
 Radars that were shown on a real plotter this way, and what was checked:
 
 | Radar             | Garmin GPSMAP 723xsv | B&G Vulcan 12                               | Raymarine Axiom+ 7 RV                       | TimeZero Professional                       |
 | ----------------- | -------------------- | ------------------------------------------- | ------------------------------------------- | ------------------------------------------- |
-| Mayara's emulator | picture, controls, moving targets with MotionScope | picture, controls                           | not tried                                   | not tried                                   |
+| Mayara's emulator | picture, controls, moving targets with MotionScope | picture, controls                           | picture, Doppler on and off with moving targets in the plotter's colours | not tried                                   |
 | Garmin Fantom 18x | its own plotter      | picture, controls, distance of fixed echoes | picture, controls, distance of fixed echoes | not tried                                   |
 | Furuno DRS2D-NXT  | picture, transmit, range and MotionScope on/off from the plotter, distance of fixed echoes | picture, transmit, range and moving targets from the plotter, both ranges, distance of fixed echoes | picture, transmit from the plotter, distance of a fixed echo | its own display                             |
 | Navico 4G         | picture, controls, distance of fixed echoes | its own plotter                             | not tried                                   | picture, controls, distance of fixed echoes |
@@ -378,8 +378,15 @@ Limits that apply to several radars:
 
 # Raymarine
 
-`--emulate raymarine` makes Mayara pose as a Quantum Q24C on a cable, the
-plainest radar a current Raymarine plotter knows: one range and no Doppler.
+`--emulate raymarine` makes Mayara pose as a Quantum on a cable. A plotter
+offers Doppler by the model of the radar, so Mayara chooses between two:
+
+| The radar has | Mayara poses as                  |
+| ------------- | -------------------------------- |
+| no Doppler    | Quantum Q24C                     |
+| Doppler       | Quantum 2 Doppler, the Q24D      |
+
+Either is shown with one range.
 
 ## What you need
 
@@ -400,6 +407,8 @@ The log says which radar is shown and from where:
 ```text
 fur1234: shown to Raymarine chartplotters as a Quantum on 198.18.0.2
 ```
+
+For a radar with Doppler it says `Quantum 2 Doppler`.
 
 The plotter lists the radar as `Quantum Radome`, followed by a serial number
 that Mayara makes from its address: `(-00002)` for `198.18.0.2`. A plotter
@@ -422,6 +431,7 @@ plotter is expected to cope with one Quantum at a time.
 | Gain         | Gain, manual or automatic                                     |
 | Sea clutter  | Sea clutter, manual or automatic                              |
 | Rain clutter | Rain clutter: off, or a level                                 |
+| Doppler      | Doppler on or off, for a radar shown as a Q24D                |
 
 The plotter's other Quantum settings — mode (harbor, coastal, offshore,
 weather), colour gain, interference rejection, target expansion, bearing
@@ -430,8 +440,10 @@ on. Use Mayara's GUI or the Signal K API for what the radar has of those.
 
 A Quantum sends 250 spokes a turn of 252 samples, so the radar's spokes are
 merged and shortened to that, keeping the strongest echo of every group. The
-picture is as coarse as a Quantum's, whatever the radar. Moving targets from a
-Doppler radar are drawn as strong echoes.
+picture is as coarse as a Quantum's, whatever the radar. With Doppler on, the
+plotter draws the moving targets of a Doppler radar in its own colours for
+targets that come closer and that go away; with Doppler off they are strong
+echoes.
 
 Ranges come from the Quantum's own table, 1/32 NM to 64 NM. The radar picks
 whatever it supports that is closest, and the plotter is told the table range
@@ -448,29 +460,33 @@ can do with each radar. Which radars were tried on a real plotter is in the
 table at the top of this page.
 
 Every radar: **Transmit** and **Standby** work, a range chosen on the plotter
-gives the radar's nearest, the picture has a Quantum's 250 spokes a turn, and
-moving-target colours are not shown.
+gives the radar's nearest, and the picture has a Quantum's 250 spokes a turn.
 
 | Radar | Gain | Sea clutter | Rain clutter | Picture |
 | ----- | ---- | ----------- | ------------ | ------- |
 | Navico BR24, 3G, 4G | manual, auto | manual, auto | level; off is level 0 | 16 levels of echo strength |
-| Navico HALO | manual, auto | manual, auto | level; off is level 0 | 16 levels; moving targets as strong echoes (a HALO 20 has none) |
-| Furuno DRS-NXT | manual, auto | manual, auto | level; off is level 0 | moving targets as strong echoes, rain as moderate ones |
+| Navico HALO | manual, auto | manual, auto | level; off is level 0 | 16 levels; moving targets in the plotter's colours (a HALO 20 has none) |
+| Furuno DRS-NXT | manual, auto | manual, auto | level; off is level 0 | moving targets in the plotter's colours, rain as moderate echoes |
 | Furuno DRS, DRS X-Class, DRS4DL | manual, auto | manual, auto | level; off is level 0 | full |
 | Furuno DRS4W | manual, auto | manual, auto | level; off is level 0 | full |
 | Furuno FAR-15x3, FAR-3000 | manual only | manual, auto | level; off is level 0 | full |
 | Furuno FAR-21x7, FAR-14x7, FAR-14x6 | manual only | manual only | level; off is level 0 | full |
 | Garmin HD | manual, auto | manual, auto | level; off is level 0 | every echo equally strong: the radar sends one bit a sample |
-| Garmin xHD, Fantom | manual, auto | manual, auto | level; off is level 0 | full; moving targets (Fantom) as strong echoes |
+| Garmin xHD, Fantom | manual, auto | manual, auto | level; off is level 0 | full; moving targets (Fantom) in the plotter's colours |
 | Koden | manual, auto | manual, auto | level; off is level 0 | 8 levels of echo strength |
 | ONWA KRA-1009 | manual only | manual only | level; off is level 0 | full |
-| Built-in emulator | manual, auto | manual, auto | level; off is level 0 | 16 levels; moving targets as strong echoes |
+| Built-in emulator | manual, auto | manual, auto | level; off is level 0 | 16 levels; moving targets in the plotter's colours |
 | Raymarine | not emulated: the plotter shows a Raymarine radar as it is | | | |
 
 Limits that apply to several radars:
 
 - **Range.** The plotter decides how far its range buttons go, from what it
-  knows of a Q24C, which reaches 24 NM. Only 3/4 NM and 1 NM were tried.
+  knows of a Quantum, which reaches 24 NM. Only 3/4 NM and 1 NM were tried.
+- **Doppler.** On and off switch the radar's own Doppler: Target Analyzer on
+  a Furuno, MotionScope on a Garmin, VelocityTrack on a HALO. A radar with
+  several Doppler modes keeps the one it is in. A Q24D's own target tracking
+  and its second range are not offered. Tried on an Axiom+ 7 RV with Mayara's
+  emulator as the radar.
 - **Two ranges.** A radar with two ranges (Navico 4G and HALO except the HALO 20, Furuno DRS-NXT, some Garmin) shows one of them, the one named with
   `--emulate-radar`.
 - **Sea clutter modes.** Harbor and offshore on a Navico 4G, the sea state on
