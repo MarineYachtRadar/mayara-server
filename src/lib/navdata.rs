@@ -3624,23 +3624,43 @@ mod tests {
 
     /// The second half of a static report on a new connection does not
     /// belong to the first half the connection before it left behind.
-    #[test]
-    fn a_new_connection_does_not_complete_the_last_ones_ais_message() {
+    #[tokio::test]
+    async fn a_new_connection_does_not_complete_the_last_ones_ais_message() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        use tokio_graceful_shutdown::Toplevel;
+
+        const PARTS: [&str; 2] = [
+            "!AIVDM,2,1,1,A,55?MbV02;H;s<HtKR20EHE:0@T4@Dn2222222216L961O5Gf0NSQEp6ClRp8,0*1C\n",
+            "!AIVDM,2,2,1,A,88888888880,2*25\n",
+        ];
         let _globals = nav_globals();
         init_ais_store(tokio::sync::broadcast::channel(16).0);
         let store = get_ais_store().unwrap();
         store.evict(&ais_context(351_759_000));
-        let mut receiver = nmea0183_receiver();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sender = tokio::spawn(async move {
+            for part in PARTS {
+                let (mut connection, _) = listener.accept().await.unwrap();
+                connection.write_all(part.as_bytes()).await.unwrap();
+            }
+        });
 
-        receiver
-            .parse_nmea0183(
-                "!AIVDM,2,1,1,A,55?MbV02;H;s<HtKR20EHE:0@T4@Dn2222222216L961O5Gf0NSQEp6ClRp8,0*1C",
-            )
-            .unwrap();
-        receiver.forget_unfinished_sentences();
-        receiver
-            .parse_nmea0183("!AIVDM,2,2,1,A,88888888880,2*25")
-            .unwrap();
+        Toplevel::new(async move |subsys: &mut SubsystemHandle| {
+            let mut receiver = nmea0183_receiver();
+            for _ in PARTS {
+                let stream = TcpStream::connect(addr).await.unwrap();
+                receiver
+                    .receive_loop(stream, subsys, Duration::from_secs(1))
+                    .await
+                    .unwrap();
+            }
+        })
+        .handle_shutdown_requests(Duration::from_secs(1))
+        .await
+        .unwrap();
+        sender.await.unwrap();
 
         let vessels = store.get_all_active();
         assert!(vessels.iter().all(|v| v.mmsi != "351759000"), "{vessels:?}");
