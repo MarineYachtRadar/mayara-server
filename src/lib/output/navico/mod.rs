@@ -19,7 +19,7 @@
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tokio::sync::Notify;
 use tokio_graceful_shutdown::{SubsystemBuilder, SubsystemHandle};
@@ -114,12 +114,34 @@ impl Model {
     fn has_doppler(self) -> bool {
         self != Self::Halo20
     }
+
+    const ALL: [Self; 4] = [Self::Halo20, Self::Halo20Plus, Self::Halo24, Self::Halo3000];
+
+    fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|model| *model == self)
+            .expect("every model is listed")
+    }
+
+    /// The HALO for what `info` says the radar can do.
+    fn for_radar(info: &RadarInfo) -> Self {
+        let max_range_m = info
+            .ranges
+            .all
+            .iter()
+            .map(|range| range.distance() as u32)
+            .max();
+        Self::choose(info.get_legend().doppler_approaching.is_some(), max_range_m)
+    }
 }
 
 /// State the outgoing tasks share with the command listener.
 struct Shared {
     controls: SharedControls,
-    model: Model,
+    /// Which HALO the radar is shown as, as a place in [`Model::ALL`]. It
+    /// can change: a radar is found before it has said what it can do.
+    model: AtomicUsize,
     /// Fed by everything a plotter sends the emulated radar.
     plotter: Arc<PlotterWatch>,
     pending_range: PendingRange,
@@ -144,7 +166,7 @@ impl Shared {
     fn new(controls: SharedControls, model: Model) -> Self {
         Self {
             controls,
-            model,
+            model: AtomicUsize::new(model.index()),
             plotter: Arc::default(),
             pending_range: PendingRange::default(),
             approaching_only: AtomicBool::new(false),
@@ -152,9 +174,29 @@ impl Shared {
         }
     }
 
+    fn model(&self) -> Model {
+        Model::ALL[self.model.load(Ordering::Relaxed)]
+    }
+
+    /// Show the radar `key` as `model`, the HALO that fits what it says it
+    /// can do now.
+    ///
+    /// A radar is shown from the moment it is found, and some say only later
+    /// that they have Doppler (a Raymarine Quantum) or how far they reach.
+    fn settle_model(&self, key: &str, model: Model) {
+        let was = Model::ALL[self.model.swap(model.index(), Ordering::Relaxed)];
+        if was != model {
+            log::info!(
+                "{key}: shown to Navico chartplotters as a {} now, not a {}",
+                model.name(),
+                was.name()
+            );
+        }
+    }
+
     /// What moving targets the picture marks now.
     fn doppler(&self) -> Doppler {
-        let on = self.model.has_doppler()
+        let on = self.model().has_doppler()
             && self
                 .control(ControlId::Doppler)
                 .is_some_and(|mode| mode > 0.);
@@ -251,13 +293,7 @@ pub(super) fn spawn(
         }
     };
 
-    let max_range_m = info
-        .ranges
-        .all
-        .iter()
-        .map(|range| range.distance() as u32)
-        .max();
-    let model = Model::choose(info.get_legend().doppler_approaching.is_some(), max_range_m);
+    let model = Model::for_radar(info);
     log::info!(
         "{key}: shown to Navico chartplotters as a {} on {local_addr}",
         model.name()
@@ -273,15 +309,17 @@ pub(super) fn spawn(
             s.start(SubsystemBuilder::new(
                 "Beacon",
                 async move |s: &mut SubsystemHandle| {
-                    beacon::run(local_addr, model, beacon_sockets, s).await
+                    beacon::run(local_addr, beacon_sockets, s).await
                 },
             ));
 
             let report_shared = shared.clone();
+            let report_radars = radars.clone();
+            let report_key = key.clone();
             s.start(SubsystemBuilder::new(
                 "Report",
                 async move |s: &mut SubsystemHandle| {
-                    report::run(report_socket, report_shared, s).await
+                    report::run(report_socket, report_shared, report_radars, report_key, s).await
                 },
             ));
 
@@ -376,6 +414,19 @@ mod tests {
         assert_eq!(choose(72), Model::Halo3000);
         assert_eq!(choose(120), Model::Halo3000);
         assert_eq!(Model::choose(true, None), Model::Halo20Plus);
+    }
+
+    /// A Raymarine Quantum is found, and shown, before it has said that it
+    /// has Doppler.
+    #[test]
+    fn a_radar_that_says_later_what_it_can_do_becomes_another_halo() {
+        let shared = Shared::new(controls(), Model::Halo20);
+        shared.controls.set(&ControlId::Doppler, 1., None).unwrap();
+        assert_eq!(shared.doppler(), Doppler::Off, "a HALO 20 has none");
+
+        shared.settle_model("ray1", Model::Halo24);
+        assert_eq!(shared.model(), Model::Halo24);
+        assert_eq!(shared.doppler(), Doppler::Both);
     }
 
     #[test]

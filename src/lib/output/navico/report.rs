@@ -14,7 +14,7 @@ use tokio_graceful_shutdown::SubsystemHandle;
 
 use crate::brand::navico::protocol::{CATEGORY_STATE, STATE_MODE};
 use crate::radar::settings::ControlId;
-use crate::radar::{Power, RadarError};
+use crate::radar::{Power, RadarError, SharedRadars};
 
 use super::beacon::SERIAL_NO;
 use super::{METERS_PER_NAUTICAL_MILE, Model, Shared, percent_to_wire};
@@ -317,15 +317,16 @@ fn identity_reports(model: Model) -> Vec<Vec<u8>> {
 pub(super) async fn run(
     socket: UdpSocket,
     shared: Arc<Shared>,
+    radars: SharedRadars,
+    key: String,
     subsys: &mut SubsystemHandle,
 ) -> Result<(), RadarError> {
     let send = async |report: &[u8]| {
         if let Err(e) = socket.send(report).await {
-            log::warn!("Navico {} report: send failed: {e}", shared.model.name());
+            log::warn!("Navico HALO report: send failed: {e}");
         }
     };
 
-    let identity_reports = identity_reports(shared.model);
     let mut interval = tokio::time::interval(REPORT_INTERVAL);
     loop {
         tokio::select! {
@@ -340,8 +341,11 @@ pub(super) async fn run(
                 for report in state_reports(&shared) {
                     send(&report).await;
                 }
-                for report in &identity_reports {
-                    send(report).await;
+                if let Some(info) = radars.get_by_key(&key) {
+                    shared.settle_model(&key, Model::for_radar(&info));
+                }
+                for report in identity_reports(shared.model()) {
+                    send(&report).await;
                 }
             }
         }

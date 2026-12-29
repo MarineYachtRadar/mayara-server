@@ -288,7 +288,7 @@ the emulated one uses the multicast addresses a real 4G or HALO does.
 | Gain         | Gain, manual or automatic                                     |
 | Sea clutter  | Sea clutter, manual or automatic (harbor and offshore alike)  |
 | Rain clutter | Rain clutter level                                            |
-| VelocityTrack | Doppler on or off; "Approaching only" hides the targets going away |
+| VelocityTrack | Doppler on or off; "Approaching only" marks approaching targets only, and those going away stay plain echoes |
 
 The plotter's other HALO settings are accepted and do nothing: the mode, which
 stays on Custom, the sea state, interference and noise rejection, target

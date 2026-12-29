@@ -139,7 +139,9 @@ impl Encoder {
     fn set_geometry(&mut self, spokes_per_revolution: u16, legend: &Legend) {
         self.spokes_per_revolution = spokes_per_revolution.max(1) as u32;
         self.legend = legend.clone();
-        self.set_doppler(self.shared.doppler());
+        // Not the setting as it is now: this runs while a frame is being
+        // filled, and the setting changes between frames only.
+        self.set_doppler(self.doppler);
     }
 
     fn set_doppler(&mut self, doppler: Doppler) {
@@ -375,6 +377,31 @@ mod tests {
         assert_eq!(first_sample(&mut encoder, &[0; 1024]), 0x00);
         assert_eq!(first_sample(&mut encoder, &[approaching; 1024]), 0x0f);
         assert_eq!(first_sample(&mut encoder, &[receding + 1; 1024]), 0x0e);
+    }
+
+    /// The radar's geometry is looked at every few seconds, frame or no
+    /// frame, and that must not bring a new Doppler setting in halfway.
+    #[test]
+    fn a_frame_keeps_one_doppler_setting_whatever_happens_while_it_fills() {
+        let (mut encoder, legend) = doppler_encoder();
+        let strongest = [legend.pixel_colors - 1; 1024];
+        let mut out = VecDeque::new();
+        for angle in 0..16 {
+            encoder.encode(&spoke(angle, 1852, &strongest), &mut out);
+        }
+
+        let controls = encoder.shared.controls.clone();
+        controls.set(&ControlId::Doppler, 1., None).unwrap();
+        encoder.set_geometry(2048, &legend);
+        for angle in 16..32 {
+            encoder.encode(&spoke(angle, 1852, &strongest), &mut out);
+        }
+        let frame = out.pop_front().expect("a full frame");
+        assert_eq!(spoke_of(&frame, 0).1[0] & 0x0f, 0x0f);
+        assert_eq!(spoke_of(&frame, 31).1[0] & 0x0f, 0x0f);
+
+        // The next frame has the new setting.
+        assert_eq!(first_sample(&mut encoder, &strongest), 0x0d);
     }
 
     #[test]

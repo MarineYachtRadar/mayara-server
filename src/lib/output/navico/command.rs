@@ -211,7 +211,7 @@ fn decode(datagram: &[u8], shared: &Shared) -> Option<ControlValue> {
             }
         }
         CMD_DOPPLER => {
-            if !shared.model.has_doppler() {
+            if !shared.model().has_doppler() {
                 return None;
             }
             let mode = *datagram.get(DOPPLER_VALUE)?;

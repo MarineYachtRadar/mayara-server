@@ -18,7 +18,7 @@ use crate::output::multicast_send;
 use crate::radar::RadarError;
 use crate::replay::RadarSocket;
 
-use super::{COMMAND_ADDRESS, Model, REPORT_ADDRESS, SPOKE_ADDRESS};
+use super::{COMMAND_ADDRESS, REPORT_ADDRESS, SPOKE_ADDRESS};
 
 /// Serial number the emulated radar gives. Ten digits, as a real one has.
 pub(super) const SERIAL_NO: &[u8] = b"0000000001";
@@ -137,7 +137,6 @@ pub(super) fn open(local_addr: Ipv4Addr) -> std::io::Result<(RadarSocket, UdpSoc
 /// sends a radar it has found.
 pub(super) async fn run(
     local_addr: Ipv4Addr,
-    model: Model,
     (mut listen, send): (RadarSocket, UdpSocket),
     subsys: &mut SubsystemHandle,
 ) -> Result<(), RadarError> {
@@ -153,7 +152,7 @@ pub(super) async fn run(
                     continue;
                 }
                 if let Err(e) = send.send(&beacon).await {
-                    log::warn!("Navico {} beacon: send failed: {e}", model.name());
+                    log::warn!("Navico HALO beacon: send failed: {e}");
                 }
             }
         }
