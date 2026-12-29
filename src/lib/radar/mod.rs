@@ -845,14 +845,25 @@ impl RadarInfo {
         last != NO_REVOLUTION && Duration::from_millis(now.saturating_sub(last)) < SWEEP_TIMEOUT
     }
 
-    /// Own-ship position and what target tracking lacks right now. The one
+    /// Where this radar's antenna is: own ship's position moved by the
+    /// antenna offset. Without a true heading the offset cannot be turned
+    /// north-up, and the position is own ship's.
+    pub fn antenna_position(&self) -> Option<GeoPosition> {
+        let (Some(lat), Some(lon)) = spoke::own_ship_position() else {
+            return None;
+        };
+        let (lat, lon) = match crate::navdata::get_heading_true() {
+            Some(heading) => antenna_position(lat, lon, heading, &self.controls),
+            None => (lat, lon),
+        };
+        Some(GeoPosition::new(lat, lon))
+    }
+
+    /// The antenna's position and what target tracking lacks right now. The one
     /// computation behind `targetTracking`, whether a revolution or the
     /// watchdog asks.
     fn tracking_inputs(&self) -> (Option<GeoPosition>, MissingInputs) {
-        let radar_position = match spoke::own_ship_position() {
-            (Some(lat), Some(lon)) => Some(GeoPosition::new(lat, lon)),
-            _ => None,
-        };
+        let radar_position = self.antenna_position();
         let has_heading = has_true_heading(
             crate::navdata::get_heading_true().is_some(),
             self.last_sweep_had_radar_heading.load(Ordering::Relaxed),
@@ -2327,6 +2338,8 @@ pub(crate) struct CommonRadar {
     max_spoke_length: u32,
     /// Whether the last spoke came with the radar's own heading.
     last_spoke_had_radar_heading: bool,
+    /// Where the last spoke put the antenna
+    last_spoke_position: Option<GeoPosition>,
 
     /// Minimum `batch_sweep` before `send_spoke_message` actually broadcasts
     /// the accumulated batch. `0` disables batching (the default) so brands
@@ -2423,6 +2436,7 @@ impl CommonRadar {
             spoke_count: 0,
             max_spoke_length: 0,
             last_spoke_had_radar_heading: false,
+            last_spoke_position: None,
             spoke_batch_threshold: 0,
             batch_range: None,
             exclusion_zones,
@@ -2872,6 +2886,9 @@ impl CommonRadar {
                 && let Some(ref arpa_tx) = self.arpa_tx
             {
                 let (radar_position, missing) = self.info.tracking_inputs();
+                // The spokes placed the echoes from where they put the
+                // antenna, so the targets are told from there too.
+                let radar_position = self.last_spoke_position.or(radar_position);
                 // Always, not only while tracking is in use: a client greys
                 // out what needs tracking before anyone tries it.
                 self.info.set_target_tracking(missing);
@@ -2947,6 +2964,9 @@ impl CommonRadar {
             self.spoke_count += 1;
             self.max_spoke_length = max(self.max_spoke_length, spoke.data.len() as u32);
             self.last_spoke_had_radar_heading = heading.is_some();
+            if let (Some(lat), Some(lon)) = (spoke.lat, spoke.lon) {
+                self.last_spoke_position = Some(GeoPosition::new(lat, lon));
+            }
 
             // Feed spoke to blob detector for target tracking
             if let Some(ref mut detector) = self.blob_detector {
@@ -3200,6 +3220,15 @@ fn apply_antenna_offset(
         return;
     };
 
+    let (lat, lon) = antenna_position(lat, lon, heading, controls);
+    spoke.lat = Some(lat);
+    spoke.lon = Some(lon);
+}
+
+/// The antenna's latitude and longitude, given the position fix, the true
+/// heading in radians and the radar's antenna offset (forward and to
+/// starboard of the fix).
+fn antenna_position(lat: f64, lon: f64, heading: f64, controls: &SharedControls) -> (f64, f64) {
     let forward_m = controls
         .get(&ControlId::AntennaForward)
         .and_then(|c| c.as_f64())
@@ -3210,7 +3239,7 @@ fn apply_antenna_offset(
         .unwrap_or(0.0);
 
     if forward_m == 0.0 && starboard_m == 0.0 {
-        return;
+        return (lat, lon);
     }
 
     // Rotate forward/starboard into north/east using vessel heading
@@ -3219,14 +3248,46 @@ fn apply_antenna_offset(
     let east_m = forward_m * sin_h + starboard_m * cos_h;
 
     const METERS_PER_DEG_LAT: f64 = 111_111.0;
-    spoke.lat = Some(lat + north_m / METERS_PER_DEG_LAT);
-    spoke.lon = Some(lon + east_m / (METERS_PER_DEG_LAT * lat.to_radians().cos()));
+    (
+        lat + north_m / METERS_PER_DEG_LAT,
+        lon + east_m / (METERS_PER_DEG_LAT * lat.to_radians().cos()),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::response::IntoResponse;
+
+    /// An antenna 20 m forward of the position fix lies 20 m north of it
+    /// heading north and 20 m east of it heading east.
+    #[test]
+    fn the_antenna_lies_where_its_offset_and_the_heading_put_it() {
+        use clap::Parser;
+        let args = crate::Cli::parse_from(["mayara-server"]);
+        let (tx, _rx) = tokio::sync::broadcast::channel(32);
+        let mut controls = HashMap::new();
+        crate::radar::settings::new_numeric(ControlId::AntennaForward, -100., 100.)
+            .build(&mut controls);
+        crate::radar::settings::new_numeric(ControlId::AntennaStarboard, -100., 100.)
+            .build(&mut controls);
+        let controls = SharedControls::new("test".to_string(), tx, &args, controls);
+        let fix = GeoPosition::new(52.0, 4.0);
+        let antenna_heading = |heading: f64| {
+            let (lat, lon) = antenna_position(fix.lat(), fix.lon(), heading, &controls);
+            target::bearing_and_distance(&fix, &GeoPosition::new(lat, lon))
+        };
+
+        assert_eq!(antenna_heading(0.0), (0.0, 0));
+        controls
+            .set(&ControlId::AntennaForward, 20.0, None)
+            .unwrap();
+        let (bearing, distance) = antenna_heading(0.0);
+        assert!(bearing.abs() < 0.01 && (19..=20).contains(&distance));
+        let (bearing, distance) = antenna_heading(std::f64::consts::FRAC_PI_2);
+        assert!((bearing - std::f64::consts::FRAC_PI_2).abs() < 0.01);
+        assert!((19..=20).contains(&distance));
+    }
 
     fn test_addr() -> SocketAddrV4 {
         // 10.0.1.2 -> low 16 bits 0x0102
