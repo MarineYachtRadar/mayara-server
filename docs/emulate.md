@@ -159,6 +159,8 @@ A radar that marks moving targets — Navico VelocityTrack, Furuno Target
 Analyzer, Raymarine Doppler — is shown with MotionScope, although a real xHD
 has none: the plotter goes by what the radar says it can do. With MotionScope
 on, the plotter draws approaching and receding targets in its own colours.
+The plotter keeps the 16 strongest of its 256 sample values for those
+colours, so such a radar's echo strength has 240 levels.
 Furuno's rain classification has no place there and is drawn as a moderate
 echo.
 

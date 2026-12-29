@@ -62,6 +62,21 @@ pub(super) fn nearest_xhd_range(meters: u32) -> u32 {
 /// MotionScope is on: eight strengths of it.
 const DOPPLER_STRENGTHS: u8 = 8;
 
+/// [`intensity_table`] with echo strength kept below the values a plotter
+/// draws as moving targets, for a radar shown with MotionScope.
+///
+/// A GPSMAP draws the values from [`DOPPLER_RECEDING_START`] up in its
+/// MotionScope colours whenever the radar claims MotionScope, switched on or
+/// not: a Furuno's strongest echoes came out magenta with it off.
+fn below_motionscope_table(legend: &Legend) -> [u8; 256] {
+    let strongest_echo = (DOPPLER_RECEDING_START - 1) as u16;
+    intensity_table(legend).map(|strength| {
+        // Rounded up, so the weakest echo of a radar with many levels is
+        // still one.
+        (strength as u16 * strongest_echo).div_ceil(u8::MAX as u16) as u8
+    })
+}
+
 /// Maps mayara legend indices to what a Garmin radar sends while MotionScope
 /// is on: echo strength below [`DOPPLER_RECEDING_START`], and above it the
 /// targets going away and, higher still, those coming closer.
@@ -70,12 +85,7 @@ const DOPPLER_STRENGTHS: u8 = 8;
 /// keeping the highest value of each group of samples, so a moving target
 /// wins from the echo next to it, and an approaching one from a receding one.
 fn motionscope_table(legend: &Legend) -> [u8; 256] {
-    let strongest_echo = (DOPPLER_RECEDING_START - 1) as u16;
-    let mut table = intensity_table(legend).map(|strength| {
-        // Rounded up, so the weakest echo of a radar with many levels is
-        // still one.
-        (strength as u16 * strongest_echo).div_ceil(u8::MAX as u16) as u8
-    });
+    let mut table = below_motionscope_table(legend);
 
     let bands = [
         (legend.doppler_receding, DOPPLER_RECEDING_START),
@@ -104,7 +114,9 @@ pub(super) struct XhdEncoder {
     shared: Arc<Shared>,
     spokes_per_revolution: u64,
     intensity: [u8; 256],
-    /// What [`Self::intensity`] is while the radar marks moving targets.
+    /// What [`Self::intensity`] is for a radar shown with MotionScope, while
+    /// it is off and while it is on.
+    below_motionscope: [u8; 256],
     motionscope: [u8; 256],
 }
 
@@ -114,6 +126,7 @@ impl XhdEncoder {
             shared,
             spokes_per_revolution: 1,
             intensity: [0; 256],
+            below_motionscope: [0; 256],
             motionscope: [0; 256],
         };
         encoder.set_geometry(spokes_per_revolution, legend);
@@ -123,6 +136,7 @@ impl XhdEncoder {
     fn set_geometry(&mut self, spokes_per_revolution: u16, legend: &Legend) {
         self.spokes_per_revolution = spokes_per_revolution.max(1) as u64;
         self.intensity = intensity_table(legend);
+        self.below_motionscope = below_motionscope_table(legend);
         self.motionscope = motionscope_table(legend);
     }
 }
@@ -138,13 +152,10 @@ impl SpokeEncoder for XhdEncoder {
         // under us — before it is narrowed.
         let angle = (spoke.angle as u64 * ANGLE_UNITS_PER_REVOLUTION / self.spokes_per_revolution
             % ANGLE_UNITS_PER_REVOLUTION) as u16;
-        // The plotter reads the top sample values as moving targets only
-        // while the radar reports MotionScope on, which follows the same
-        // setting of the radar.
-        let table = if self.shared.doppler_on() {
-            &self.motionscope
-        } else {
-            &self.intensity
+        let table = match (self.shared.has_doppler(), self.shared.doppler_on()) {
+            (true, true) => &self.motionscope,
+            (true, false) => &self.below_motionscope,
+            (false, _) => &self.intensity,
         };
         let samples = echo_strengths(&spoke.data, table, MAX_SAMPLES);
         out.push_back(spoke_packet(
@@ -271,11 +282,23 @@ mod tests {
         assert_eq!(sent, [DOPPLER_APPROACHING_START - 1, u8::MAX]);
     }
 
-    /// With MotionScope off the plotter reads every value as echo strength,
-    /// and the strongest echo is the highest value there is.
+    /// The plotter draws the top values in its MotionScope colours with
+    /// MotionScope off too, so no echo may reach them. A moving target is
+    /// then the strongest echo there is.
     #[test]
-    fn echoes_use_every_value_while_no_moving_targets_are_marked() {
-        let (mut encoder, _) = doppler_encoder(16, 0.0);
+    fn echoes_stay_below_the_moving_target_values_with_motionscope_off() {
+        let (mut encoder, legend) = doppler_encoder(16, 0.0);
+        let (approaching, _) = legend.doppler_approaching.unwrap();
+        let strongest = DOPPLER_RECEDING_START - 1;
+        assert_eq!(
+            samples(&mut encoder, &[0, 15, approaching]),
+            [0, strongest, strongest]
+        );
+    }
+
+    #[test]
+    fn a_radar_without_doppler_uses_every_value_for_echo_strength() {
+        let mut encoder = encoder(1440);
         assert_eq!(samples(&mut encoder, &[0, 15]), [0, u8::MAX]);
     }
 
