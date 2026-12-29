@@ -37,6 +37,10 @@ const COVERAGE_FRESH_MS: u64 = 10_000;
 const COVERAGE_EDGE_MARGIN: f64 = 0.05;
 
 /// What a radar that shares a tracker was last seen to cover
+/// How long a radar's antenna position holds for telling its clients of
+/// targets after it last sent one.
+const ANTENNA_FRESH: Duration = Duration::from_secs(10);
+
 struct Coverage {
     /// Where its antenna was
     position: GeoPosition,
@@ -232,6 +236,9 @@ pub struct TrackerManager {
     merged_radars: BTreeSet<String>,
     /// What each of those radars covers; see [`Self::leaves_echo_to`].
     coverage: HashMap<String, Coverage>,
+    /// Where each radar's antenna last was, and when it said so; see
+    /// [`Self::antenna_of`].
+    antennas: HashMap<String, (GeoPosition, Instant)>,
 }
 
 impl TrackerManager {
@@ -260,6 +267,7 @@ impl TrackerManager {
             show_acquiring: HashMap::new(),
             merged_radars: BTreeSet::new(),
             coverage: HashMap::new(),
+            antennas: HashMap::new(),
         };
 
         (manager, command_tx)
@@ -498,6 +506,27 @@ impl TrackerManager {
     /// path. A shared tracker's targets belong to every radar that feeds
     /// it, and a client watches one radar's path: so each is reported, and
     /// taken away again, under all of them.
+    /// Remember where `radar_key`'s antenna is.
+    fn note_antenna(&mut self, radar_key: &str, position: Option<GeoPosition>) {
+        if self.merge_mode
+            && let Some(position) = position
+        {
+            self.antennas
+                .insert(radar_key.to_string(), (position, Instant::now()));
+        }
+    }
+
+    /// Where `radar_key`'s antenna is, if it said so within
+    /// [`ANTENNA_FRESH`]. A radar in standby says nothing while the vessel
+    /// moves on, and its last position is then farther off than another
+    /// antenna on the same vessel.
+    fn antenna_of(&self, radar_key: &str) -> Option<&GeoPosition> {
+        self.antennas
+            .get(radar_key)
+            .filter(|(_, at)| at.elapsed() < ANTENNA_FRESH)
+            .map(|(position, _)| position)
+    }
+
     fn send_targets(&self, radar_key: &str, targets: Vec<(u64, Option<ArpaTargetApi>)>) {
         if targets.is_empty() {
             return;
@@ -519,7 +548,11 @@ impl TrackerManager {
         for radar in radars.iter().filter(|key| !key.is_empty()) {
             for (id, target) in &targets {
                 let target = match target {
-                    Some(target) if self.merge_mode => Some(target.for_radar(radar)),
+                    Some(target) if self.merge_mode => {
+                        // Bearing and distance are from each radar's own
+                        // antenna; one that is silent gets the reporter's.
+                        Some(target.for_radar(radar).seen_from(self.antenna_of(radar)))
+                    }
                     other => other.clone(),
                 };
                 delta.add_target_update(radar, *id, target);
@@ -628,6 +661,7 @@ impl TrackerManager {
             (Some(lat), Some(lon)) => Some(GeoPosition::new(lat, lon)),
             _ => None,
         };
+        self.note_antenna(&msg.radar_key, radar_position);
 
         // Determine candidate source: an echo that may be own ship's takes
         // priority, then guard zone, then Doppler auto-track of anything
@@ -822,6 +856,7 @@ impl TrackerManager {
     /// keep running through a sweep that produced no echoes at all.
     pub fn process_revolution(&mut self, radar_key: &str, radar_position: Option<GeoPosition>) {
         self.join_merged_tracker(radar_key);
+        self.note_antenna(radar_key, radar_position);
         if self.merge_mode && !self.drives_merged_clock(radar_key) {
             return;
         }
@@ -888,6 +923,7 @@ impl TrackerManager {
     /// MARPA targets are immediately added as active (no acquisition phase needed)
     pub fn process_marpa(&mut self, request: MarpaRequest) -> u64 {
         self.join_merged_tracker(&request.radar_key);
+        self.note_antenna(&request.radar_key, request.radar_position);
         log::info!(
             "MARPA acquisition at ({:.6}, {:.6}) for radar {}",
             request.position.lat(),
@@ -1254,23 +1290,9 @@ fn active_target_to_api(
     target: &super::tracker::ActiveTarget,
     radar_position: Option<&GeoPosition>,
 ) -> ArpaTargetApi {
-    let (bearing, distance) = if let Some(radar_pos) = radar_position {
-        let dlat = (target.position.lat() - radar_pos.lat()) * super::METERS_PER_DEGREE_LATITUDE;
-        let dlon = (target.position.lon() - radar_pos.lon())
-            * super::meters_per_degree_longitude(&radar_pos.lat());
-
-        let dist = (dlat * dlat + dlon * dlon).sqrt();
-        let bearing = dlon.atan2(dlat);
-        let bearing = if bearing < 0.0 {
-            bearing + TAU
-        } else {
-            bearing
-        };
-
-        (bearing, dist as i32)
-    } else {
-        (0.0, 0)
-    };
+    let (bearing, distance) = radar_position
+        .map(|radar| super::bearing_and_distance(radar, &target.position))
+        .unwrap_or((0.0, 0));
 
     // Use the target's actual status
     let status_str = target.status.as_str();
@@ -2435,6 +2457,100 @@ mod tests {
         };
         assert!(with_zone("nav2"), "{sent:?}");
         assert!(!with_zone("nav1"), "{sent:?}");
+    }
+
+    /// The distances at which the deltas last told each radar's clients
+    /// target `target_id` lies.
+    fn told_distances(deltas: &[SignalKDelta], target_id: u64) -> HashMap<String, i64> {
+        fn walk(value: &serde_json::Value, target_id: u64, told: &mut HashMap<String, i64>) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    let path = map.get("path").and_then(|path| path.as_str());
+                    let radar = path.and_then(|path| {
+                        path.strip_prefix("radars.")?
+                            .strip_suffix(&format!(".targets.{target_id}"))
+                    });
+                    let distance = map
+                        .get("value")
+                        .and_then(|target| target.pointer("/position/distance"))
+                        .and_then(|distance| distance.as_i64());
+                    if let (Some(radar), Some(distance)) = (radar, distance) {
+                        told.insert(radar.to_string(), distance);
+                    }
+                    map.values().for_each(|inner| walk(inner, target_id, told));
+                }
+                serde_json::Value::Array(items) => {
+                    items.iter().for_each(|inner| walk(inner, target_id, told));
+                }
+                _ => {}
+            }
+        }
+        let mut told = HashMap::new();
+        for delta in deltas {
+            walk(&serde_json::to_value(delta).unwrap(), target_id, &mut told);
+        }
+        told
+    }
+
+    /// A target 500 m north of radar `south`, which shares its tracker with
+    /// radar `north`, whose antenna is 20 m further north.
+    fn target_north_of_two_antennas(manager: &mut TrackerManager) -> (u64, GeoPosition) {
+        let south = GeoPosition::new(52.0, 4.0);
+        let north = GeoPosition::new(
+            52.0 + 20.0 / crate::radar::target::METERS_PER_DEGREE_LATITUDE,
+            4.0,
+        );
+        let target_id = manager.process_marpa(MarpaRequest {
+            radar_key: "south".to_string(),
+            position: GeoPosition::new(
+                52.0 + 500.0 / crate::radar::target::METERS_PER_DEGREE_LATITUDE,
+                4.0,
+            ),
+            radar_position: Some(south),
+            time: 500,
+            size_meters: 30.0,
+        });
+        (target_id, north)
+    }
+
+    /// Radars that share a tracker each tell their clients how far a target
+    /// is from their own antenna (#1101).
+    #[test]
+    fn a_merged_target_is_told_from_each_radars_own_antenna() {
+        let (mut manager, rx) = make_test_manager_with_rx_mode(true);
+        let (target_id, north) = target_north_of_two_antennas(&mut manager);
+        manager.process_revolution("north", Some(north));
+
+        let told = told_distances(&drain_sk_deltas(rx), target_id);
+        assert!((499..=500).contains(&told["south"]), "{told:?}");
+        assert!((479..=480).contains(&told["north"]), "{told:?}");
+    }
+
+    /// A radar that has been silent may have moved on with the vessel: its
+    /// clients are told the distance from the antenna that reports.
+    #[test]
+    fn a_silent_merged_radar_is_told_from_the_reporting_antenna() {
+        let (mut manager, rx) = make_test_manager_with_rx_mode(true);
+        let (target_id, north) = target_north_of_two_antennas(&mut manager);
+        let long_ago = Instant::now().checked_sub(ANTENNA_FRESH * 2).unwrap();
+        manager.antennas.get_mut("south").unwrap().1 = long_ago;
+        manager.process_revolution("north", Some(north));
+
+        let told = told_distances(&drain_sk_deltas(rx), target_id);
+        assert!((479..=480).contains(&told["south"]), "{told:?}");
+        assert!((479..=480).contains(&told["north"]), "{told:?}");
+    }
+
+    /// A radar with its own tracker is told from the position it reports.
+    #[test]
+    fn a_radar_with_its_own_tracker_is_told_from_the_position_it_reports() {
+        let (mut manager, rx) = make_test_manager_with_rx_mode(false);
+        let (target_id, north) = target_north_of_two_antennas(&mut manager);
+        manager.process_revolution("south", Some(north));
+
+        let told = told_distances(&drain_sk_deltas(rx), target_id);
+        assert!((479..=480).contains(&told["south"]), "{told:?}");
+        assert!(!told.contains_key("north"), "{told:?}");
     }
 
     /// One Doppler-marked echo `distance` metres north of a radar whose

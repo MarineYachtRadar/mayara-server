@@ -1087,7 +1087,7 @@ async fn acquire_target(
         }
         (_, _, Some(bearing), Some(distance)) => {
             // Bearing/distance from radar - need radar position
-            let radar_pos = match navdata::get_radar_position() {
+            let radar_pos = match radar.antenna_position() {
                 Some(pos) => pos,
                 None => {
                     return SignalKResponse::failed(
@@ -1107,7 +1107,7 @@ async fn acquire_target(
     };
 
     // Get radar position for API conversion (bearing/distance calculation)
-    let radar_position = navdata::get_radar_position();
+    let radar_position = radar.antenna_position();
 
     // Create MARPA request
     let marpa_request = MarpaRequest {
@@ -1174,12 +1174,12 @@ async fn get_targets(Path(radar_id): Path<String>, State(state): State<Web>) -> 
     log::debug!("Get targets for radar {}", radar_id);
 
     // Verify radar exists
-    if state.radars.get_by_key(&radar_id).is_none() {
+    let Some(radar) = state.radars.get_by_key(&radar_id) else {
         return no_such_radar(&radar_id, &state.radars);
-    }
+    };
 
-    // Get current radar position from navigation data
-    let radar_position = navdata::get_radar_position();
+    // Bearing and distance are told from this radar's antenna
+    let radar_position = radar.antenna_position();
 
     // Get tracker command channel
     let command_tx = match state.radars.get_tracker_command_tx() {

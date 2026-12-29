@@ -27,7 +27,7 @@ pub use tracker::{
 use serde::Serialize;
 use utoipa::ToSchema;
 
-use super::NM_F64;
+use super::{GeoPosition, NM_F64};
 
 // ============================================================================
 // Geographic constants and utilities
@@ -159,6 +159,32 @@ impl ArpaTargetApi {
         }
         target
     }
+
+    /// This target with its bearing and distance as from `antenna`. They
+    /// stay as they are when the antenna's position is not known.
+    pub fn seen_from(mut self, antenna: Option<&GeoPosition>) -> ArpaTargetApi {
+        if let (Some(antenna), Some(lat), Some(lon)) =
+            (antenna, self.position.latitude, self.position.longitude)
+        {
+            (self.position.bearing, self.position.distance) =
+                bearing_and_distance(antenna, &GeoPosition::new(lat, lon));
+        }
+        self
+    }
+}
+
+/// True bearing in radians [0, 2π) and distance in whole metres from
+/// `from` to `to`.
+pub(crate) fn bearing_and_distance(from: &GeoPosition, to: &GeoPosition) -> (f64, i32) {
+    let north = (to.lat() - from.lat()) * METERS_PER_DEGREE_LATITUDE;
+    let east = (to.lon() - from.lon()) * meters_per_degree_longitude(&from.lat());
+    let bearing = east.atan2(north);
+    let bearing = if bearing < 0.0 {
+        bearing + std::f64::consts::TAU
+    } else {
+        bearing
+    };
+    (bearing, north.hypot(east) as i32)
 }
 
 /// Target position in the API format
