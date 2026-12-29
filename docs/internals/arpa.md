@@ -25,7 +25,7 @@ The tracking system is a full ARPA (Automatic Radar Plotting Aid) implementation
 
 ## Multi-Radar Modes
 
-- **Merged** -- single shared tracker, global IDs (1-99M)
+- **Merged** (`--merge-targets`) -- single shared tracker, global IDs (1-99M). The radars divide the water between them, so that a target gets one echo a sweep: the radar with the shorter reach keeps what its picture covers but for the outer 5%, and a radar that reaches farther takes the rest (`leaves_echo_to` in `manager.rs`). A radar that has sent no echo for 10 s covers nothing. An echo is not left to a radar that would not acquire it: one in a guard zone of its own radar, or a Doppler-marked one when only its own radar acquires by Doppler. There both radars still update the target, which is then confirmed sooner than six sweeps. A radar's no-transmit sector is not taken into account: the other radar does not fill it in
 - **Per-radar** -- separate tracker per radar, IDs partitioned by radar index (N * 100M)
 
 ## Design Decisions and Their Trade-offs
@@ -48,7 +48,7 @@ Things that hold across these:
 - **False tracks and delay pull against each other.** Almost every rule that removes false tracks delays some vessel, and the reverse. A change that improves one scenario usually moves another; judge it on all of them.
 - **A rule that looks wrong may be doing a second job.** The old turn check and the double updates both broke up clutter tracks by accident. Removing them was right, and false tracks rose until another rule took over that job.
 - **Doppler is evidence, not proof.** One marked sweep says little; a steady run of them says a lot.
-- **Merged tracking (`--merge-targets`) is the less travelled path.** Guard zones, alarms and report paths are per radar; a rule added for one radar needs a second look there.
+- **Merged tracking (`--merge-targets`) is the less travelled path.** Guard zones, alarms and report paths are per radar; a rule added for one radar needs a second look there. One scenario scores it: the Lauwersoog arrival with both ranges of the antenna tracking as one.
 
 ## Scoring
 

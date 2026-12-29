@@ -1453,7 +1453,7 @@ impl TargetTracker {
 }
 
 /// Calculate distance between two positions in meters
-fn calculate_distance(p1: &GeoPosition, p2: &GeoPosition) -> f64 {
+pub(super) fn calculate_distance(p1: &GeoPosition, p2: &GeoPosition) -> f64 {
     let dlat = (p2.lat() - p1.lat()) * METERS_PER_DEGREE_LATITUDE;
     let dlon = (p2.lon() - p1.lon()) * meters_per_degree_longitude(&p1.lat());
     (dlat * dlat + dlon * dlon).sqrt()

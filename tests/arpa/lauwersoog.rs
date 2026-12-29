@@ -77,6 +77,22 @@ fn doppler(a: &RadarInfo, _b: &RadarInfo) {
 }
 
 /// Plays `voyage` and holds the short range's scores to `baseline`.
+#[allow(dead_code, reason = "one scenario file tracks merged")]
 pub(crate) async fn run(voyage: &'static rig::Voyage, baseline: &'static str) {
     rig::run(voyage, doppler, baseline).await;
+}
+
+/// Doppler acquires on both ranges, which track as one.
+fn doppler_on_both(a: &RadarInfo, b: &RadarInfo) {
+    for radar in [a, b] {
+        rig::set(radar, ControlId::ArpaDetectMaxSpeed, json!({ "value": 0 }));
+        rig::set(radar, ControlId::DopplerAutoTrack, json!({ "value": 1 }));
+    }
+}
+
+/// Plays `voyage` with both ranges sharing one tracker
+/// (`--merge-targets`), and holds the scores to `baseline`.
+#[allow(dead_code, reason = "one scenario file tracks merged")]
+pub(crate) async fn run_merged(voyage: &'static rig::Voyage, baseline: &'static str) {
+    rig::run_merged(voyage, doppler_on_both, baseline).await;
 }

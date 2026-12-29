@@ -635,6 +635,27 @@ pub(crate) async fn run(
     configure: fn(&RadarInfo, &RadarInfo),
     baseline: &'static str,
 ) {
+    run_as(voyage, configure, baseline, false).await;
+}
+
+/// As [`run`], with the radars tracking as one (`--merge-targets`).
+#[cfg(feature = "pcap-replay")]
+#[allow(dead_code, reason = "not every scenario tracks merged")]
+pub(crate) async fn run_merged(
+    voyage: &'static Voyage,
+    configure: fn(&RadarInfo, &RadarInfo),
+    baseline: &'static str,
+) {
+    run_as(voyage, configure, baseline, true).await;
+}
+
+#[cfg(feature = "pcap-replay")]
+async fn run_as(
+    voyage: &'static Voyage,
+    configure: fn(&RadarInfo, &RadarInfo),
+    baseline: &'static str,
+    merge_targets: bool,
+) {
     let Some(dir) = recordings(voyage) else {
         return;
     };
@@ -644,7 +665,8 @@ pub(crate) async fn run(
     replay::init(&dir.join(voyage.pcap)).expect("init replay");
     replay::set_instant_timing();
     replay::use_capture_clock(own.clone(), voyage.discovery);
-    let args = replay_args(&dir.join(voyage.pcap), voyage, &own);
+    let mut args = replay_args(&dir.join(voyage.pcap), voyage, &own);
+    args.merge_targets = merge_targets;
 
     Toplevel::new(async move |s: &mut SubsystemHandle| {
         let (radars, _) = mayara::start_session(s, args).await;
