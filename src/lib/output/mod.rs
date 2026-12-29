@@ -61,7 +61,7 @@ impl EmulateBrand {
 
     /// Whether the radar posed as has two ranges, so that both ranges of a
     /// dual range radar are shown and count as one radar.
-    fn shows_both_ranges(self) -> bool {
+    pub(crate) fn shows_both_ranges(self) -> bool {
         matches!(self, Self::Navico)
     }
 }
@@ -418,6 +418,18 @@ impl State {
         }
     }
 
+    /// A range that waits for its emulation is of a radar that is gone: a
+    /// radar found again comes with new controls.
+    fn forget_waiting(&mut self, antenna: &str) {
+        if self
+            .waiting
+            .as_ref()
+            .is_some_and(|waiting| waiting.antenna_key() == antenna)
+        {
+            self.waiting = None;
+        }
+    }
+
     /// `info` is a range of the radar being shown: show it too.
     fn join(&mut self, info: &RadarInfo) {
         match &mut self.running {
@@ -537,6 +549,7 @@ pub(crate) fn forget(key: &str, antenna: &str) {
         return;
     };
     let was_shown = state.selection.forget(key) | state.selection.forget(antenna);
+    state.forget_waiting(antenna);
     if was_shown && state.retire() {
         log::info!("{key}: gone, no longer shown to chartplotters");
     }
@@ -636,6 +649,27 @@ mod tests {
         .handle_shutdown_requests(Duration::from_secs(1))
         .await
         .unwrap();
+    }
+
+    /// A range found before its emulation runs is kept for it. Once its
+    /// radar is gone, an emulation started for that radar found again must
+    /// not take it: its controls are the old radar's.
+    #[test]
+    fn a_waiting_range_goes_with_its_radar() {
+        use crate::radar::SharedRadars;
+        use crate::radar::tests::test_helpers::radar_info;
+
+        let radars = SharedRadars::new();
+        let range_b = radar_info(&radars, "0001", Some("B"));
+        let antenna = range_b.antenna_key().to_string();
+        let mut state = State::default();
+
+        state.join(&range_b);
+        state.forget_waiting("another");
+        assert!(state.waiting.is_some());
+
+        state.forget_waiting(&antenna);
+        assert!(state.waiting.is_none());
     }
 
     /// A restart waiting for the old emulation holds the radar as it was
