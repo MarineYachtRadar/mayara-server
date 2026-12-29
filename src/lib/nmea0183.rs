@@ -210,7 +210,12 @@ impl Parser {
         const COUNT: usize = 1;
         const SEQUENCE: usize = 3;
         const CHANNEL: usize = 4;
-        let head: Vec<&str> = sentence.split(',').take(CHANNEL + 1).collect();
+        // The key is read from what lies before the checksum, as it is in a
+        // sentence that is read; the checksum itself is not looked at.
+        let body = sentence
+            .rfind('*')
+            .map_or(sentence, |star| &sentence[..star]);
+        let head: Vec<&str> = body.split(',').take(CHANNEL + 1).collect();
         // The count is read as `ais` reads it: "01" is a single part too,
         // which is no part of any message that waits.
         let single_part = head
@@ -975,6 +980,16 @@ mod tests {
     #[test]
     fn a_part_too_long_to_read_ends_the_message_that_waited_under_its_key() {
         let too_long = format!("!AIVDM,2,1,1,A,{},0", "5".repeat(MAX_SENTENCE_LENGTH));
+        let mut parser = Parser::new();
+
+        assert_eq!(parser.parse(STATIC_DATA_PARTS[0]), Ok(Sentence::AisPart));
+        assert!(matches!(parser.parse(&too_long), Err(Error::Invalid(_))));
+        assert_eq!(parser.parse(STATIC_DATA_PARTS[1]), Ok(Sentence::AisPart));
+    }
+
+    #[test]
+    fn a_part_too_long_to_read_is_known_by_its_key_without_the_checksum() {
+        let too_long = format!("!AIVDM,2,1,1,A*6E{}", ",".repeat(MAX_SENTENCE_LENGTH));
         let mut parser = Parser::new();
 
         assert_eq!(parser.parse(STATIC_DATA_PARTS[0]), Ok(Sentence::AisPart));
