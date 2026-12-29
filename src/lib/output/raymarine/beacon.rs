@@ -6,6 +6,7 @@
 //! them.
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::UdpSocket;
@@ -13,9 +14,9 @@ use tokio_graceful_shutdown::SubsystemHandle;
 
 use crate::brand::raymarine::protocol::{DISCOVERY_ADDRESS_WIRED, beacon36, beacon56};
 use crate::output::multicast_send;
-use crate::radar::RadarError;
+use crate::radar::{RadarError, SharedRadars};
 
-use super::{COMMAND_PORT, REPORT_PORT, Serial, report_address};
+use super::{COMMAND_PORT, Model, REPORT_PORT, Serial, Shared, report_address};
 
 const BEACON_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -41,6 +42,9 @@ struct Unit {
     /// The kind of service, [`beacon36`].
     service: u32,
     name: &'static [u8],
+    /// What the identity beacon's name field holds after the name, see
+    /// [`Unit::identity`].
+    name_fill: u8,
     /// Raymarine's number for the product, which goes into the link id.
     product: u32,
     /// Fields sent the same in every capture; what they say is not known.
@@ -48,15 +52,36 @@ struct Unit {
     sidecar_unknown: u32,
 }
 
-/// The radar itself.
-const RADAR: Unit = Unit {
+/// The radar itself, as a Q24C.
+const RADAR_Q24C: Unit = Unit {
     unit_type: beacon56::QUANTUM_ALT,
     service: beacon36::QUANTUM,
     name: b"QuantumRadar",
+    name_fill: 0xaa,
     product: 302,
     identity_unknown: 0xa2,
     sidecar_unknown: 0x1d4,
 };
+
+/// The radar itself, as a Q24D.
+const RADAR_Q24D: Unit = Unit {
+    unit_type: beacon56::QUANTUM,
+    service: beacon36::QUANTUM,
+    name: b"QuantumRadar",
+    name_fill: 0,
+    product: 346,
+    identity_unknown: 0x103,
+    sidecar_unknown: 0xeeee,
+};
+
+impl Model {
+    fn radar(self) -> &'static Unit {
+        match self {
+            Self::Q24c => &RADAR_Q24C,
+            Self::Q24d => &RADAR_Q24D,
+        }
+    }
+}
 
 /// The radar's network adapter, which a Quantum has for its Wi-Fi and which
 /// it announces on a cable too.
@@ -64,6 +89,7 @@ const ADAPTER: Unit = Unit {
     unit_type: beacon56::W3,
     service: beacon36::W3,
     name: b"Quantum_W3",
+    name_fill: 0,
     product: 303,
     identity_unknown: 0xce,
     sidecar_unknown: 0x3c,
@@ -120,12 +146,12 @@ impl Unit {
     }
 
     /// The 56-byte beacon that says which model the unit is. A Quantum does
-    /// not clear the name field before it writes the name: the radar's is
-    /// filled up with `0xaa`, the adapter's with a letter and the start of
-    /// its address beacon. They are sent as a real one sends them.
+    /// not always clear the name field before it writes the name: a Q24C's
+    /// is filled up with `0xaa`, the adapter's with a letter and the start
+    /// of its address beacon. They are sent as a real one sends them.
     fn identity(&self, local_addr: Ipv4Addr) -> Vec<u8> {
         let rest = if self.service == beacon36::QUANTUM {
-            vec![0xaa; NAME_LENGTH - self.name.len() - 1]
+            vec![self.name_fill; NAME_LENGTH - self.name.len() - 1]
         } else {
             let mut rest = vec![b'r'];
             rest.extend_from_slice(&beacon36::TYPE_ADDRESS.to_le_bytes());
@@ -171,7 +197,8 @@ impl Unit {
 }
 
 /// The beacons of a Quantum at `local_addr`: its adapter's, then its own.
-pub(super) fn beacons(local_addr: Ipv4Addr) -> [Vec<u8>; 6] {
+pub(super) fn beacons(local_addr: Ipv4Addr, model: Model) -> [Vec<u8>; 6] {
+    let radar = model.radar();
     let adapter_group_port = ADAPTER_PORT as u32 | (ADAPTER_GROUP_PORT_HIGH as u32) << 16;
     let reports = report_address(local_addr);
     [
@@ -182,9 +209,9 @@ pub(super) fn beacons(local_addr: Ipv4Addr) -> [Vec<u8>; 6] {
         ),
         ADAPTER.identity(local_addr),
         ADAPTER.sidecar(local_addr, ADAPTER_PORT),
-        RADAR.identity(local_addr),
-        RADAR.sidecar(local_addr, COMMAND_PORT),
-        RADAR.address(
+        radar.identity(local_addr),
+        radar.sidecar(local_addr, COMMAND_PORT),
+        radar.address(
             local_addr,
             (*reports.ip(), REPORT_PORT as u32),
             COMMAND_PORT as u32,
@@ -203,16 +230,20 @@ pub(super) fn open(local_addr: Ipv4Addr) -> std::io::Result<UdpSocket> {
 pub(super) async fn run(
     local_addr: Ipv4Addr,
     socket: UdpSocket,
+    shared: Arc<Shared>,
+    (radars, key): (SharedRadars, String),
     subsys: &mut SubsystemHandle,
 ) -> Result<(), RadarError> {
-    let beacons = beacons(local_addr);
     let mut interval = tokio::time::interval(BEACON_INTERVAL);
     loop {
         tokio::select! {
             biased;
             _ = subsys.on_shutdown_requested() => return Ok(()),
             _ = interval.tick() => {
-                for beacon in &beacons {
+                if let Some(info) = radars.get_by_key(&key) {
+                    shared.settle_model(&key, Model::for_radar(&info));
+                }
+                for beacon in &beacons(local_addr, shared.model()) {
                     if let Err(e) = socket.send(beacon).await {
                         log::warn!("Quantum beacon: send failed: {e}");
                     }
@@ -257,12 +288,16 @@ mod tests {
     /// What the emulation sends from `local_addr`, with the serial number of
     /// the captured radar in place of the one made from the address.
     fn sent_as_the_real_one(local_addr: Ipv4Addr) -> [Vec<u8>; 6] {
-        let mut beacons = beacons(local_addr);
+        sent_with_serial(local_addr, Model::Q24c, &REAL_SERIAL)
+    }
+
+    fn sent_with_serial(local_addr: Ipv4Addr, model: Model, serial: &Serial) -> [Vec<u8>; 6] {
+        let mut beacons = beacons(local_addr, model);
         for beacon in &mut beacons {
-            for unit in [&ADAPTER, &RADAR] {
+            for unit in [&ADAPTER, model.radar()] {
                 let own = unit.link_id(local_addr);
                 while let Some(at) = beacon.windows(4).position(|w| w == own) {
-                    beacon[at..at + 4].copy_from_slice(&REAL_SERIAL.link_id(unit.product));
+                    beacon[at..at + 4].copy_from_slice(&serial.link_id(unit.product));
                 }
             }
         }
@@ -300,12 +335,52 @@ mod tests {
     }
 
     #[test]
+    fn a_q24d_sends_the_beacons_of_a_real_one_but_for_the_serial_number() {
+        // From `q24d-doppler-approaching-1.pcap.gz`: a wired Q24D that has
+        // 192.168.0.181 for itself and lists its services at 198.18.3.150.
+        const IDENTITY: &str = "010000006600000086bf8ad603010000b500a8c0\
+            5175616e74756d52616461720000000000000000000000000000000000000000\
+            02000000";
+        const SIDECAR: &str = "020000006600000086bf8ad603010000b500a8c0\
+            5175616e74756d52616461720000000000000000000000000000000000000000\
+            10000000eeee000008000200960312c60f0a";
+        const ADDRESS: &str = "0000000086bf8ad6280000000300640006081000\
+            01b501e80e0a1100960312c60f0a3700";
+        let serial = Serial {
+            month: 8,
+            year: 6,
+            sequence: 2751,
+        };
+        let own = Ipv4Addr::new(192, 168, 0, 181);
+        let services = Ipv4Addr::new(198, 18, 3, 150);
+        let wired = |real: &str, services_at: usize| {
+            let mut real = hex(real);
+            assert_eq!(real[services_at..][..4], wire_address(services));
+            real[services_at..][..4].copy_from_slice(&wire_address(own));
+            real
+        };
+        let [.., identity, sidecar, address] = sent_with_serial(own, Model::Q24d, &serial);
+
+        assert_eq!(identity, hex(IDENTITY));
+        assert_eq!(sidecar, wired(SIDECAR, 64));
+        // The two numbers after the ports change from one beacon to the
+        // next.
+        let mut real_address = wired(ADDRESS, 28);
+        real_address[26..28].fill(0);
+        real_address[34..].fill(0);
+        assert_eq!(address, real_address);
+    }
+
+    #[test]
     fn the_link_ids_follow_the_address_and_differ_between_the_units() {
         let here = Ipv4Addr::new(198, 18, 0, 2);
-        assert_ne!(
-            RADAR.link_id(here),
-            RADAR.link_id(Ipv4Addr::new(198, 18, 0, 3))
-        );
-        assert_ne!(RADAR.link_id(here), ADAPTER.link_id(here));
+        for radar in [&RADAR_Q24C, &RADAR_Q24D] {
+            assert_ne!(
+                radar.link_id(here),
+                radar.link_id(Ipv4Addr::new(198, 18, 0, 3))
+            );
+            assert_ne!(radar.link_id(here), ADAPTER.link_id(here));
+        }
+        assert_ne!(RADAR_Q24C.link_id(here), RADAR_Q24D.link_id(here));
     }
 }
