@@ -63,7 +63,7 @@ impl EmulateBrand {
     /// Whether the radar posed as has two ranges, so that both ranges of a
     /// dual range radar are shown and count as one radar.
     pub(crate) fn shows_both_ranges(self) -> bool {
-        matches!(self, Self::Garmin | Self::Navico)
+        matches!(self, Self::Furuno | Self::Garmin | Self::Navico)
     }
 }
 
@@ -712,7 +712,12 @@ fn spawn(
             None
         }
         #[cfg(feature = "furuno")]
-        EmulateBrand::Furuno => furuno::spawn(info, radars, subsys),
+        EmulateBrand::Furuno => {
+            furuno::spawn(info, radars, subsys).map(|(running, more_ranges)| Running {
+                more_ranges,
+                ..running
+            })
+        }
         #[cfg(not(feature = "furuno"))]
         EmulateBrand::Furuno => {
             let _ = (info, radars, subsys);

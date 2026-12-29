@@ -1,4 +1,4 @@
-//! The connections a display works the emulated DRS4DL+ over.
+//! The connections a display works the emulated DRS radome over.
 //!
 //! A display first connects to TCP port 10010 and quotes Furuno's copyright
 //! line; the radar answers with the port its commands are taken on. On that
@@ -10,6 +10,9 @@
 //! changes by itself. Here every connection compares the source radar's
 //! state with what it last told its display once a second, which covers a
 //! change made from anywhere.
+//!
+//! A line about one of a dual range radar's ranges says which in a field of
+//! its own, 0 or 1; where that field sits differs by what the line is about.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Arc;
@@ -29,7 +32,7 @@ use crate::output::{Replies, next_reply, supersede};
 use crate::radar::settings::{ControlId, ControlValue};
 use crate::radar::{Power, RadarError};
 
-use super::{Shared, WireRange};
+use super::{FIRST_RANGE, Model, Range, SECOND_RANGE, Shared, WireRange};
 
 /// The port commands are taken on, as the login reply gives it: an offset
 /// from [`BASE_PORT`]. A DRS gives this one.
@@ -59,24 +62,28 @@ const MODULES: &str = "96";
 const BLIND_SECTOR: &str = "77";
 const ON_TIME: &str = "8E";
 const TRANSMIT_TIME: &str = "8F";
+const TARGET_ANALYZER: &str = "EF";
 
 /// `$N69` states. A radar that is warming up reports 0.
 const POWER_WARMING_UP: u8 = 0;
 const POWER_STANDBY: u8 = 1;
 const POWER_TRANSMIT: u8 = 2;
 
-/// The part number and firmware version of a DRS4DL+. A display takes the
-/// model from the part number.
-const MODULES_DRS4DL: &str = "$N96,0359367-01.03,,,,,,";
+impl Model {
+    /// The part numbers and firmware versions of the radome's parts. A
+    /// display takes the model from the first part number.
+    fn modules(self) -> &'static str {
+        match self {
+            Self::Drs4dl => "$N96,0359367-01.03,,,,,,",
+            Self::Drs4dNxt => "$N96,0359360-01.05,0359358-01.01,0359359-01.01,0359361-01.05,,,",
+        }
+    }
+}
 
 /// No sector is blanked. A display that gets no answer keeps drawing the
 /// sectors of the radar it showed before. Those of the source radar are not
 /// passed on: its own displays set them.
 const NO_BLIND_SECTOR: &str = "$N77,0,0,0,0,0";
-
-/// The second of a dual range radar's two ranges. A DRS4DL+ has one range,
-/// and what a display asks of a second is left alone.
-const RANGE_B: &str = "1";
 
 /// The listeners for the login and for commands.
 pub(super) fn listen(
@@ -108,11 +115,11 @@ pub(super) async fn run(
                 connections.spawn(answer_login(stream));
             }
             Ok((stream, peer)) = commands.accept() => {
-                log::info!("DRS4DL: display {} connected", peer.ip());
+                log::info!("DRS: display {} connected", peer.ip());
                 let shared = shared.clone();
                 connections.spawn(async move {
                     let ended = Connection::new(shared).serve(stream).await;
-                    log::info!("DRS4DL: display {} disconnected: {ended}", peer.ip());
+                    log::info!("DRS: display {} disconnected: {ended}", peer.ip());
                 });
             }
             Some(_) = connections.join_next() => {}
@@ -162,10 +169,15 @@ struct Reported {
     gain: String,
     sea: String,
     rain: String,
+    /// Only an NXT has Target Analyzer to report.
+    target_analyzer: Option<String>,
 }
 
 impl Reported {
-    fn of(shared: &Shared) -> Self {
+    fn of(shared: &Shared, range: &Range) -> Self {
+        let id = range.id;
+        let shared_model = shared.model();
+        let shared = range;
         let power = shared
             .control(ControlId::Power)
             .and_then(|v| Power::from_value(&json!(v as i64)).ok())
@@ -185,19 +197,54 @@ impl Reported {
             _ => level(ControlId::Rain),
         };
         Self {
-            power: format!("$N{POWER},{power},0,0,0,0,0"),
-            range: shared.range().map(range_line),
+            power: format!("$N{POWER},{power},{id},0,0,0,0"),
+            range: shared.range().map(|range| range_line(range, id)),
             gain: format!(
-                "$N{GAIN},{},{},0,80,0",
+                "$N{GAIN},{},{},{id},80,0",
                 auto(ControlId::Gain),
                 level(ControlId::Gain)
             ),
             sea: format!(
-                "$N{SEA},{},{},50,0,0,0",
+                "$N{SEA},{},{},50,{id},0,0",
                 auto(ControlId::Sea),
                 level(ControlId::Sea)
             ),
-            rain: format!("$N{RAIN},{},{rain},0,0,0,0", auto(ControlId::Rain)),
+            rain: format!("$N{RAIN},{},{rain},0,{id},0,0", auto(ControlId::Rain)),
+            // The mode is Target, the one every radar with Doppler has.
+            target_analyzer: (shared_model == Model::Drs4dNxt).then(|| {
+                format!(
+                    "$N{TARGET_ANALYZER},{},0,{id}",
+                    u8::from(shared.doppler_on())
+                )
+            }),
+        }
+    }
+
+    /// The second range of an NXT that shows a radar with one range. A
+    /// display asks after it whatever the radar is used for, and takes the
+    /// radar for lost when it gets no answer; this range is in standby, and
+    /// stays there.
+    fn of_idle_second(shared: &Shared) -> Self {
+        let id = SECOND_RANGE;
+        Self {
+            power: format!("$N{POWER},{POWER_STANDBY},{id},0,0,0,0"),
+            range: shared.first.range().map(|range| range_line(range, id)),
+            gain: format!("$N{GAIN},0,0,{id},80,0"),
+            sea: format!("$N{SEA},0,0,50,{id},0,0"),
+            rain: format!("$N{RAIN},0,0,0,{id},0,0"),
+            target_analyzer: Some(format!("$N{TARGET_ANALYZER},0,0,{id}")),
+        }
+    }
+
+    /// What a display is told of the range a Furuno calls `id`, if the
+    /// emulated radar has it.
+    fn of_id(shared: &Shared, id: u8) -> Option<Self> {
+        match shared.range(id) {
+            Some(range) => Some(Self::of(shared, range)),
+            None if id == SECOND_RANGE && shared.model() == Model::Drs4dNxt => {
+                Some(Self::of_idle_second(shared))
+            }
+            None => None,
         }
     }
 
@@ -205,6 +252,7 @@ impl Reported {
         [&self.power, &self.gain, &self.sea, &self.rain]
             .into_iter()
             .chain(&self.range)
+            .chain(&self.target_analyzer)
     }
 
     /// The line about `what`, if there is one.
@@ -215,23 +263,26 @@ impl Reported {
             GAIN => Some(&self.gain),
             SEA => Some(&self.sea),
             RAIN => Some(&self.rain),
+            TARGET_ANALYZER => self.target_analyzer.as_ref(),
             _ => None,
         }
     }
 }
 
-fn range_line(range: WireRange) -> String {
-    format!("$N{RANGE},{},{},0", range.index, range.unit)
+fn range_line(range: WireRange, id: u8) -> String {
+    format!("$N{RANGE},{},{},{id}", range.index, range.unit)
 }
 
 /// One display's command connection.
 struct Connection {
     shared: Arc<Shared>,
-    /// What this display was last told.
-    told: Reported,
+    /// What this display was last told of each range.
+    told: [Reported; 2],
     reply_tx: tokio::sync::mpsc::Sender<ControlValue>,
     reply_rx: tokio::sync::mpsc::Receiver<ControlValue>,
     range_reply: Option<Replies>,
+    /// The range [`Self::range_reply`] is awaited for.
+    range_reply_of: u8,
 }
 
 impl Connection {
@@ -239,10 +290,11 @@ impl Connection {
         let (reply_tx, reply_rx) = tokio::sync::mpsc::channel(REPLY_CHANNEL_DEPTH);
         Self {
             shared,
-            told: Reported::default(),
+            told: Default::default(),
             reply_tx,
             reply_rx,
             range_reply: None,
+            range_reply_of: FIRST_RANGE,
         }
     }
 
@@ -256,10 +308,10 @@ impl Connection {
         let mut keep_alive = tokio::time::interval(KEEP_ALIVE_INTERVAL);
 
         // A radar speaks first, and a display waits for it.
-        let mut out = vec![MODULES_DRS4DL.to_string()];
+        let mut out = vec![self.shared.model().modules().to_string()];
         loop {
             for line in out.drain(..) {
-                log::trace!("DRS4DL: > {line}");
+                log::trace!("DRS: > {line}");
                 if let Err(e) = write.write_all(format!("{line}\r\n").as_bytes()).await {
                     return e;
                 }
@@ -269,8 +321,10 @@ impl Connection {
                 reply = next_reply(&mut self.range_reply) => match reply {
                     Some(reply) => {
                         self.answered(&reply);
-                        if reply.error.is_some() {
-                            self.shared.pending_range.clear();
+                        if reply.error.is_some()
+                            && let Some(range) = self.shared.range(self.range_reply_of)
+                        {
+                            range.pending_range.clear();
                         }
                     }
                     None => self.range_reply = None,
@@ -304,19 +358,25 @@ impl Connection {
     fn answered(&mut self, reply: &ControlValue) {
         log_rejection(reply);
         if reply.error.is_some() {
-            self.told = Reported::default();
+            self.told = Default::default();
         }
     }
 
     /// The lines for what changed since this display was last told.
     fn changes(&mut self) -> Vec<String> {
-        let now = Reported::of(&self.shared);
-        let changed = now
-            .lines()
-            .filter(|line| !self.told.lines().any(|told| told == *line))
-            .cloned()
-            .collect();
-        self.told = now;
+        let mut changed = Vec::new();
+        for id in [FIRST_RANGE, SECOND_RANGE] {
+            let Some(now) = Reported::of_id(&self.shared, id) else {
+                continue;
+            };
+            let told = &mut self.told[id as usize];
+            changed.extend(
+                now.lines()
+                    .filter(|line| !told.lines().any(|told| told == *line))
+                    .cloned(),
+            );
+            *told = now;
+        }
         changed
     }
 
@@ -329,7 +389,7 @@ impl Connection {
             return Vec::new();
         };
         let line = line[start..].trim_end();
-        log::trace!("DRS4DL: < {line}");
+        log::trace!("DRS: < {line}");
         let (Some(kind), Some(rest)) = (line.get(1..2), line.get(2..)) else {
             return Vec::new();
         };
@@ -338,7 +398,7 @@ impl Connection {
         let fields: Vec<&str> = fields.collect();
 
         match kind {
-            "R" if what == MODULES => vec![MODULES_DRS4DL.to_string()],
+            "R" if what == MODULES => vec![self.shared.model().modules().to_string()],
             "R" if what == BLIND_SECTOR => vec![NO_BLIND_SECTOR.to_string()],
             // Unanswered, a display keeps showing the hours of the radar it
             // showed before. A radar that does not count them has none.
@@ -346,13 +406,12 @@ impl Connection {
             "R" if what == TRANSMIT_TIME => {
                 vec![self.seconds(TRANSMIT_TIME, ControlId::TransmitTime)]
             }
-            "R" if is_range_b(what, &fields) => Vec::new(),
-            "R" => Reported::of(&self.shared)
-                .line(what)
-                .cloned()
+            // What is asked of a range the radar does not have is left
+            // alone.
+            "R" => Reported::of_id(&self.shared, range_id(what, &fields))
+                .and_then(|reported| reported.line(what).cloned())
                 .into_iter()
                 .collect(),
-            "S" if is_range_b(what, &fields) => Vec::new(),
             "S" => self.set(what, &fields, line),
             _ => Vec::new(),
         }
@@ -360,19 +419,29 @@ impl Connection {
 
     /// The report of a time the source radar counts in seconds.
     fn seconds(&self, what: &str, id: ControlId) -> String {
-        let seconds = self.shared.control(id).unwrap_or_default().max(0.) as u64;
+        let seconds = self.shared.first.control(id).unwrap_or_default().max(0.) as u64;
         format!("$N{what},{seconds}")
     }
 
     /// Pass a `$S` on to the radar. A radar answers a set with the same
     /// line as a report; what the radar makes of it follows as a change.
     fn set(&mut self, what: &str, fields: &[&str], line: &str) -> Vec<String> {
-        let Some(control) = decode(what, fields, &self.shared) else {
-            log::debug!("DRS4DL command: {line} is not passed on");
+        let shared = self.shared.clone();
+        let id = range_id(what, fields);
+        let Some(asked) = shared.range(id) else {
+            log::debug!("DRS command: {line} is of a range the radar does not have");
             return Vec::new();
         };
-        log::debug!("DRS4DL command: {line} -> {control:?}");
-
+        // The two ranges share a transmitter, and Target Analyzer is one
+        // setting for both: either is passed to the first range, and from
+        // there to the second.
+        let of_antenna = [POWER, TARGET_ANALYZER].contains(&what);
+        let range = if of_antenna { &shared.first } else { asked };
+        let Some(control) = decode(what, fields, range) else {
+            log::debug!("DRS command: {line} is not passed on");
+            return Vec::new();
+        };
+        log::debug!("DRS command: {line} -> {control:?}");
         let range_m = (control.id == ControlId::Range)
             .then(|| control.as_f64().ok())
             .flatten();
@@ -380,52 +449,105 @@ impl Connection {
             Some(_) => {
                 let (tx, rx) = tokio::sync::mpsc::channel(1);
                 supersede(&mut self.range_reply, rx, log_rejection);
+                self.range_reply_of = id;
                 tx
             }
             None => self.reply_tx.clone(),
         };
-        match self
-            .shared
+        if let Err(e) = range
             .controls
-            .process_plotter_request(control, reply_tx)
+            .process_plotter_request(control.clone(), reply_tx)
         {
-            // The range is reported as wanted until the radar acts on it,
-            // see `PendingRange`.
-            Ok(()) => {
-                if let Some(meters) = range_m {
-                    self.shared.pending_range.set(meters as u32);
-                }
-            }
-            Err(e) => {
-                log::warn!("DRS4DL command: {line} cannot be forwarded: {e}");
-                return Vec::new();
-            }
+            log::warn!("DRS command: {line} cannot be forwarded: {e}");
+            return Vec::new();
         }
+        // The range is reported as wanted until the radar acts on it, see
+        // `PendingRange`.
+        if let Some(meters) = range_m {
+            range.pending_range.set(meters as u32);
+        }
+        self.follow_on_second(&shared, id, &control);
         vec![line.replacen("$S", "$N", 1)]
     }
+
+    /// What a set means for the second range, beyond what was passed on.
+    fn follow_on_second(&self, shared: &Shared, id: u8, control: &ControlValue) {
+        let transmit = ControlValue::new(ControlId::Power, json!(Power::Transmit as u32));
+        let transmits = is_transmit(control);
+        // A radar has no switch for its second range: it sends it from the
+        // moment a display sets its range or has it transmit.
+        if id == SECOND_RANGE && (control.id == ControlId::Range || transmits) {
+            shared.second_shown.store(true, Ordering::Relaxed);
+        }
+        match control.id {
+            // The two ranges share a transmitter: the second transmits when
+            // the first does, once it is shown.
+            ControlId::Range if id == SECOND_RANGE && shared.first.transmits() => {
+                self.pass_to_second(shared, transmit);
+            }
+            // And to standby with it, shown or not.
+            ControlId::Power if !transmits || shared.second_shown().is_some() => {
+                if let Some(second) = shared.range(SECOND_RANGE) {
+                    let power = if transmits {
+                        Power::Transmit
+                    } else {
+                        Power::Standby
+                    };
+                    shared.second_follows.follow(
+                        shared.first.controls.clone(),
+                        second.controls.clone(),
+                        power,
+                        self.reply_tx.clone(),
+                    );
+                }
+            }
+            ControlId::Doppler => self.pass_to_second(shared, control.clone()),
+            _ => {}
+        }
+    }
+
+    fn pass_to_second(&self, shared: &Shared, control: ControlValue) {
+        let Some(second) = shared.range(SECOND_RANGE) else {
+            return;
+        };
+        let what = control.id;
+        if let Err(e) = second
+            .controls
+            .process_plotter_request(control, self.reply_tx.clone())
+        {
+            log::warn!("DRS command: {what:?} of the second range cannot be forwarded: {e}");
+        }
+    }
+}
+
+fn is_transmit(control: &ControlValue) -> bool {
+    control.id == ControlId::Power && control.value == Some(json!(Power::Transmit as u32))
 }
 
 fn log_rejection(reply: &ControlValue) {
     if let Some(error) = &reply.error {
-        log::warn!("DRS4DL command: {:?} rejected: {error}", reply.id);
+        log::warn!("DRS command: {:?} rejected: {error}", reply.id);
     }
 }
 
-/// Whether a line is about the second range of a dual range radar. Which
-/// field says so differs by what the line is about.
-fn is_range_b(what: &str, fields: &[&str]) -> bool {
+/// The range a line is about. Which field says so differs by what the line
+/// is about; a line that does not say is about the first.
+fn range_id(what: &str, fields: &[&str]) -> u8 {
     let at = match what {
         POWER => 1,
-        RANGE | GAIN => 2,
+        RANGE | GAIN | TARGET_ANALYZER => 2,
         SEA | RAIN => 3,
-        _ => return false,
+        _ => return FIRST_RANGE,
     };
-    fields.get(at) == Some(&RANGE_B)
+    fields
+        .get(at)
+        .and_then(|id| id.parse().ok())
+        .unwrap_or(FIRST_RANGE)
 }
 
 /// The control change a `$S` asks for, if it is one the emulation passes
 /// on.
-fn decode(what: &str, fields: &[&str], shared: &Shared) -> Option<ControlValue> {
+fn decode(what: &str, fields: &[&str], shared: &Range) -> Option<ControlValue> {
     let number = |at: usize| fields.get(at)?.parse::<i32>().ok();
     match what {
         POWER => {
@@ -454,9 +576,23 @@ fn decode(what: &str, fields: &[&str], shared: &Shared) -> Option<ControlValue> 
                 .map(|_| number(1) != Some(0)),
             ..level(ControlId::Rain, false, number(1)?)
         }),
+        // `$SEF,{on},{mode},0,1`. A radar with several Doppler modes keeps
+        // the one it is in when it is switched on again.
+        TARGET_ANALYZER if shared.has_doppler() => {
+            let mode = match (number(0)? != 0, shared.control(ControlId::Doppler)) {
+                (false, _) => DOPPLER_OFF,
+                (true, Some(mode)) if mode > DOPPLER_OFF => mode,
+                (true, _) => DOPPLER_FIRST_MODE,
+            };
+            Some(ControlValue::new(ControlId::Doppler, json!(mode)))
+        }
         _ => None,
     }
 }
+
+/// Values of mayara's Doppler control: off, and the first of a radar's modes.
+const DOPPLER_OFF: f64 = 0.;
+const DOPPLER_FIRST_MODE: f64 = 1.;
 
 /// A control switched to automatic, or set to a level by hand.
 fn level(id: ControlId, automatic: bool, percent: i32) -> ControlValue {
@@ -478,10 +614,13 @@ fn level(id: ControlId, automatic: bool, percent: i32) -> ControlValue {
 mod tests {
     use super::*;
     use crate::brand::furuno::protocol::WIRE_UNIT_KM;
-    use crate::output::furuno::tests::controls;
+    use crate::output::furuno::tests::{controls, nxt_with_two_ranges};
+    use crate::radar::settings::{ControlUpdate, SharedControls};
+
+    type Updates = tokio::sync::broadcast::Receiver<ControlUpdate>;
 
     fn connection() -> Connection {
-        Connection::new(Arc::new(Shared::new(controls())))
+        Connection::new(Arc::new(Shared::new(controls(), Model::Drs4dl)))
     }
 
     #[test]
@@ -500,6 +639,7 @@ mod tests {
         let mut connection = connection();
         connection
             .shared
+            .first
             .controls
             .set(&ControlId::Range, 1389., None)
             .unwrap();
@@ -526,6 +666,7 @@ mod tests {
 
         connection
             .shared
+            .first
             .controls
             .set(&ControlId::Gain, 42., None)
             .unwrap();
@@ -557,7 +698,7 @@ mod tests {
     #[test]
     fn a_set_is_passed_on_and_echoed() {
         let mut connection = connection();
-        let mut updates = connection.shared.controls.control_update_subscribe();
+        let mut updates = connection.shared.first.controls.control_update_subscribe();
 
         // As TimeZero sent it to a DRS radome.
         assert_eq!(
@@ -643,7 +784,7 @@ mod tests {
     #[test]
     fn a_keep_alive_before_a_line_is_skipped() {
         let mut connection = connection();
-        let _updates = connection.shared.controls.control_update_subscribe();
+        let _updates = connection.shared.first.controls.control_update_subscribe();
         let line = format!("{KEEP_ALIVE}$S63,0,42,0,80,0\r\n");
         assert_eq!(connection.handle(&line), ["$N63,0,42,0,80,0"]);
         assert!(connection.handle(KEEP_ALIVE).is_empty());
@@ -652,13 +793,13 @@ mod tests {
     #[tokio::test]
     async fn a_range_is_taken_in_the_displays_unit_and_reported_in_it() {
         let mut connection = connection();
-        let mut updates = connection.shared.controls.control_update_subscribe();
+        let mut updates = connection.shared.first.controls.control_update_subscribe();
 
         assert_eq!(connection.handle("$S62,12,0,0\r\n"), ["$N62,12,0,0"]);
         let control = updates.try_recv().unwrap().control_value;
         assert_eq!(control.as_f64().unwrap(), 29632.0, "16 NM");
         assert_eq!(
-            connection.shared.range(),
+            connection.shared.first.range(),
             Some(WireRange { index: 12, unit: 0 }),
             "reported before the radar acts"
         );
@@ -668,7 +809,7 @@ mod tests {
             updates.try_recv().unwrap().control_value.as_f64().unwrap(),
             1000.0
         );
-        assert_eq!(connection.shared.range().unwrap().unit, WIRE_UNIT_KM);
+        assert_eq!(connection.shared.first.range().unwrap().unit, WIRE_UNIT_KM);
     }
 
     #[tokio::test]
@@ -676,16 +817,17 @@ mod tests {
         // Nobody takes commands for the radar: its receiver is gone.
         let mut connection = connection();
         assert!(connection.handle("$S62,12,0,0\r\n").is_empty());
-        assert_eq!(connection.shared.range(), None);
+        assert_eq!(connection.shared.first.range(), None);
     }
 
     #[test]
     fn gain_and_sea_take_a_level_or_automatic() {
-        let shared = Shared::new(controls());
-        let gain = decode(GAIN, &["0", "42", "0", "80", "0"], &shared).unwrap();
+        let shared = Shared::new(controls(), Model::Drs4dl);
+        let shared = &shared.first;
+        let gain = decode(GAIN, &["0", "42", "0", "80", "0"], shared).unwrap();
         assert_eq!((gain.auto, gain.value), (Some(false), Some(json!(42.))));
 
-        let sea = decode(SEA, &["1", "30", "50", "0", "0", "0"], &shared).unwrap();
+        let sea = decode(SEA, &["1", "30", "50", "0", "0", "0"], shared).unwrap();
         assert_eq!(
             (sea.id, sea.auto, sea.value),
             (ControlId::Sea, Some(true), None)
@@ -693,11 +835,246 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_second_range_is_left_alone() {
+    async fn the_second_range_of_a_radar_with_one_is_left_alone() {
         let mut connection = connection();
-        let mut updates = connection.shared.controls.control_update_subscribe();
+        let mut updates = connection.shared.first.controls.control_update_subscribe();
         assert!(connection.handle("$S62,12,0,1\r\n").is_empty());
         assert!(connection.handle("$S63,0,42,1,80,0\r\n").is_empty());
+        assert!(
+            connection.handle("$SEF,1,0,0,1\r\n").is_empty(),
+            "no Doppler"
+        );
+        assert!(updates.try_recv().is_err());
+    }
+
+    fn nxt_connection() -> (Connection, SharedControls) {
+        let (shared, second) = nxt_with_two_ranges();
+        (Connection::new(shared), second)
+    }
+
+    #[test]
+    fn an_nxt_says_it_is_one_and_reports_both_ranges() {
+        let (mut connection, second) = nxt_connection();
+        assert_eq!(
+            connection.handle("$R96\r\n"),
+            ["$N96,0359360-01.05,0359358-01.01,0359359-01.01,0359361-01.05,,,"]
+        );
+        second.set(&ControlId::Gain, 42., None).unwrap();
+
+        let lines = connection.changes();
+        assert!(lines.contains(&"$N63,0,0,0,80,0".to_string()));
+        assert!(lines.contains(&"$N63,0,42,1,80,0".to_string()));
+        assert!(lines.contains(&"$N69,1,1,0,0,0,0".to_string()));
+        assert!(lines.contains(&"$NEF,0,0,0".to_string()));
+        assert_eq!(connection.handle("$R63,0,0,1\r\n"), ["$N63,0,42,1,80,0"]);
+    }
+
+    #[tokio::test]
+    async fn a_setting_of_the_second_range_reaches_that_range() {
+        let (mut connection, second) = nxt_connection();
+        let mut first_updates = connection.shared.first.controls.control_update_subscribe();
+        let mut second_updates = second.control_update_subscribe();
+
+        assert_eq!(
+            connection.handle("$S63,0,42,1,80,0\r\n"),
+            ["$N63,0,42,1,80,0"]
+        );
+        let control = second_updates.try_recv().unwrap().control_value;
+        assert_eq!(
+            (control.id, control.as_f64().ok()),
+            (ControlId::Gain, Some(42.))
+        );
+        assert!(first_updates.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_second_range_transmits_with_the_first_once_a_display_shows_it() {
+        let (mut connection, second) = nxt_connection();
+        let mut first_updates = connection.shared.first.controls.control_update_subscribe();
+        let mut second_updates = second.control_update_subscribe();
+        let asked = |updates: &mut Updates| {
+            let mut asked = Vec::new();
+            while let Ok(update) = updates.try_recv() {
+                let control = update.control_value;
+                asked.push((control.id, control.as_f64().ok()));
+            }
+            asked
+        };
+        let transmit = (ControlId::Power, Some(Power::Transmit as u32 as f64));
+        let standby = (ControlId::Power, Some(Power::Standby as u32 as f64));
+
+        // Not shown yet: the first range transmits alone.
+        connection.handle("$S69,2,0,0,60,300,0\r\n");
+        assert_eq!(asked(&mut first_updates), [transmit]);
+        assert!(asked(&mut second_updates).is_empty());
+
+        // Its range is set while the first transmits.
+        connection
+            .shared
+            .first
+            .controls
+            .set(&ControlId::Power, Power::Transmit as u32 as f64, None)
+            .unwrap();
+        connection.handle("$S62,3,0,1\r\n");
+        assert_eq!(
+            asked(&mut second_updates),
+            [(ControlId::Range, Some(1389.)), transmit]
+        );
+        assert!(connection.shared.second_shown().is_some());
+
+        // Standby is the first range's to pass on, whichever range the
+        // display names.
+        connection.handle("$S69,1,1,0,60,300,0\r\n");
+        assert_eq!(asked(&mut first_updates), [standby]);
+        assert!(asked(&mut second_updates).is_empty());
+
+        // The second range is asked to transmit once the first does: a
+        // radar that is still starting up ignores it.
+        let first = connection.shared.first.controls.clone();
+        let set = |power: Power| first.set(&ControlId::Power, power as u32 as f64, None);
+        set(Power::Standby).unwrap();
+        connection.handle("$S69,2,0,0,60,300,0\r\n");
+        assert_eq!(asked(&mut first_updates), [transmit]);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(asked(&mut second_updates).is_empty());
+        set(Power::Transmit).unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(asked(&mut second_updates), [transmit]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_range_left_transmitting_is_stood_down() {
+        let (mut connection, second) = nxt_connection();
+        let _first_updates = connection.shared.first.controls.control_update_subscribe();
+        let mut second_updates = second.control_update_subscribe();
+        second
+            .set(&ControlId::Power, Power::Transmit as u32 as f64, None)
+            .unwrap();
+
+        connection.handle("$S69,1,0,0,60,300,0\r\n");
+        assert!(second_updates.try_recv().is_err());
+        let first = &connection.shared.first.controls;
+        first
+            .set(&ControlId::Power, Power::Standby as u32 as f64, None)
+            .unwrap();
+
+        // The radar did not take its second range down with the first.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let control = second_updates.try_recv().unwrap().control_value;
+        assert_eq!(
+            (control.id, control.as_f64().ok()),
+            (ControlId::Power, Some(Power::Standby as u32 as f64))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_range_that_went_to_standby_is_left_alone() {
+        let (mut connection, second) = nxt_connection();
+        let _first_updates = connection.shared.first.controls.control_update_subscribe();
+        let mut second_updates = second.control_update_subscribe();
+
+        connection.handle("$S69,1,0,0,60,300,0\r\n");
+        for controls in [&connection.shared.first.controls, &second] {
+            let standby = Power::Standby as u32 as f64;
+            controls.set(&ControlId::Power, standby, None).unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(second_updates.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transmit_on_the_second_range_shows_it_and_has_both_transmit() {
+        let (mut connection, second) = nxt_connection();
+        let mut first_updates = connection.shared.first.controls.control_update_subscribe();
+        let mut second_updates = second.control_update_subscribe();
+
+        // The TX button of a display's second radar picture.
+        assert_eq!(
+            connection.handle("$S69,2,1,0,60,300,0\r\n"),
+            ["$N69,2,1,0,60,300,0"]
+        );
+        let first = &connection.shared.first.controls;
+        first
+            .set(&ControlId::Power, Power::Transmit as u32 as f64, None)
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for updates in [&mut first_updates, &mut second_updates] {
+            let control = updates.try_recv().unwrap().control_value;
+            assert_eq!(
+                (control.id, control.as_f64().ok()),
+                (ControlId::Power, Some(Power::Transmit as u32 as f64))
+            );
+        }
+        assert!(connection.shared.second_shown().is_some());
+    }
+
+    #[tokio::test]
+    async fn target_analyzer_switches_doppler_on_both_ranges() {
+        let (mut connection, second) = nxt_connection();
+        let mut first_updates = connection.shared.first.controls.control_update_subscribe();
+        let mut second_updates = second.control_update_subscribe();
+
+        assert_eq!(connection.handle("$SEF,1,0,0,1\r\n"), ["$NEF,1,0,0,1"]);
+        for updates in [&mut first_updates, &mut second_updates] {
+            let control = updates.try_recv().unwrap().control_value;
+            assert_eq!(
+                (control.id, control.as_f64().ok()),
+                (ControlId::Doppler, Some(1.))
+            );
+        }
+
+        // Switched on again while on, the mode the radar is in is kept.
+        connection
+            .shared
+            .first
+            .controls
+            .set(&ControlId::Doppler, 2., None)
+            .unwrap();
+        connection.handle("$SEF,1,0,0,1\r\n");
+        let control = first_updates.try_recv().unwrap().control_value;
+        assert_eq!(control.as_f64().ok(), Some(2.));
+
+        assert_eq!(
+            connection
+                .changes()
+                .iter()
+                .filter(|l| l.starts_with("$NEF"))
+                .count(),
+            2
+        );
+        connection.handle("$SEF,0,0,0,1\r\n");
+        assert_eq!(
+            first_updates
+                .try_recv()
+                .unwrap()
+                .control_value
+                .as_f64()
+                .ok(),
+            Some(0.)
+        );
+    }
+
+    #[test]
+    fn an_nxt_for_a_radar_with_one_range_has_a_second_in_standby() {
+        use crate::output::furuno::tests::controls_with_doppler;
+
+        let shared = Arc::new(Shared::new(controls_with_doppler(), Model::Drs4dNxt));
+        shared
+            .first
+            .controls
+            .set(&ControlId::Range, 1389., None)
+            .unwrap();
+        let mut connection = Connection::new(shared);
+        let mut updates = connection.shared.first.controls.control_update_subscribe();
+
+        let lines = connection.changes();
+        assert!(lines.contains(&"$N69,1,1,0,0,0,0".to_string()));
+        assert!(lines.contains(&"$N62,3,0,1".to_string()));
+        assert_eq!(connection.handle("$R69,0,1\r\n"), ["$N69,1,1,0,0,0,0"]);
+        assert_eq!(connection.handle("$REF,0,0,1\r\n"), ["$NEF,0,0,1"]);
+
+        // What is set on it goes nowhere.
+        assert!(connection.handle("$S62,5,0,1\r\n").is_empty());
         assert!(updates.try_recv().is_err());
     }
 }
