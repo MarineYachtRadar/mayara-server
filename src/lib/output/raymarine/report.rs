@@ -320,6 +320,28 @@ mod tests {
         assert_eq!(status(&shared)[STATUS_MODE], MODE_HARBOR);
     }
 
+    /// A radar may say only after it was found that it has Doppler. From
+    /// then on a plotter must be told of a Q24D everywhere it looks.
+    #[test]
+    fn a_radar_found_to_have_doppler_is_a_q24d_from_then_on() {
+        use crate::output::raymarine::beacon::beacons;
+        use crate::output::raymarine::tests::controls_with_doppler;
+
+        let addr = Ipv4Addr::new(198, 18, 0, 2);
+        let shared = Shared::new(controls_with_doppler(), Model::Q24c);
+        assert_eq!(beacons(addr, shared.model()), beacons(addr, Model::Q24c));
+        assert_eq!(state(&shared).len(), 1);
+
+        shared.settle_model("test", Model::Q24d);
+
+        assert_eq!(beacons(addr, shared.model()), beacons(addr, Model::Q24d));
+        assert_ne!(beacons(addr, Model::Q24d), beacons(addr, Model::Q24c));
+        let reports = state(&shared);
+        assert_eq!(reports.len(), 3);
+        assert_eq!(reports[1][..4], MSG_QUANTUM_DOPPLER_STATUS.to_le_bytes());
+        assert_eq!(reports[2][..4], MSG_DOPPLER_ACTIVE.to_le_bytes());
+    }
+
     #[test]
     fn a_q24c_reports_no_doppler() {
         let shared = Shared::new(controls(), Model::Q24c);

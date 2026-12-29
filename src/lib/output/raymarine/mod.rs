@@ -426,6 +426,18 @@ mod tests {
     }
 
     #[test]
+    fn a_radar_whose_picture_marks_moving_targets_is_shown_as_a_q24d() {
+        use crate::radar::SharedRadars;
+        use crate::radar::tests::test_helpers::radar_info;
+
+        let mut info = radar_info(&SharedRadars::new(), "0001", None);
+        assert_eq!(Model::for_radar(&info), Model::Q24c);
+
+        info.set_doppler(true);
+        assert_eq!(Model::for_radar(&info), Model::Q24d);
+    }
+
+    #[test]
     fn a_range_is_named_by_its_place_in_the_quantum_table() {
         assert_eq!(range_index_to_meters(6), Some(1389));
         assert_eq!(range_index_to_meters(16), Some(44448));
