@@ -787,7 +787,7 @@ impl RadarInfo {
         for task in self.tasks.0.lock().unwrap().drain(..) {
             task.initiate_shutdown();
         }
-        crate::output::forget(&self.key);
+        crate::output::forget(&self.key, self.antenna_key());
     }
 
     fn mark_watched_at(&self, now: u64) {
@@ -1506,14 +1506,25 @@ impl SharedRadars {
     ///
     /// It stops at the first radar found unless told to find them all. A radar
     /// named with `--emulate-radar` is one the user is waiting for, so finding
-    /// a different one first does not end the search.
+    /// a different one first does not end the search. A dual range radar may
+    /// be named by its antenna, without the "A" or "B" of a range.
     pub(crate) fn keep_looking(&self, args: &Cli) -> bool {
         args.multiple_radar
             || !self.have_discovered()
             || args
                 .emulate_radar
                 .as_deref()
-                .is_some_and(|key| self.get_by_key(key).is_none())
+                .is_some_and(|named| !self.is_found(named))
+    }
+
+    /// Whether a radar with this key, or with a range of this antenna, is
+    /// known.
+    fn is_found(&self, named: &str) -> bool {
+        let radars = self.radars.read().unwrap();
+        radars
+            .info
+            .values()
+            .any(|info| info.key == named || info.antenna_key() == named)
     }
 
     /// The alarms of the errors that radars report right now, as far as

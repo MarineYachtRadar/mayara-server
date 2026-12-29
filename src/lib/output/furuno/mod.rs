@@ -201,10 +201,7 @@ pub(super) fn spawn(
         },
     ));
 
-    Some(Running {
-        tasks,
-        source: local_addr,
-    })
+    Some(Running::new(tasks, local_addr))
 }
 
 #[cfg(test)]

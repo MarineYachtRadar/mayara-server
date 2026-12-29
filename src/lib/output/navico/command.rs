@@ -1,10 +1,11 @@
-//! Commands a plotter sends the emulated HALO (`236.6.7.10:6680`).
+//! Commands a plotter sends one range of the emulated HALO (range A on
+//! `236.6.7.10:6680`).
 //!
 //! A plotter that shows a radar pings its command address a few times a
 //! second, which is the sign a plotter is there. What it sets is passed on to
 //! the source radar, which then shows up in the next state report.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -21,7 +22,7 @@ use crate::radar::settings::{ControlId, ControlValue};
 use crate::radar::{Power, RadarError};
 use crate::replay::RadarSocket;
 
-use super::{COMMAND_ADDRESS, Doppler, Shared, wire_to_percent};
+use super::{Doppler, Shared, wire_to_percent};
 
 /// Replies to forwarded commands that may queue up before they are read.
 const REPLY_CHANNEL_DEPTH: usize = 16;
@@ -100,8 +101,8 @@ fn range_answered(shared: &Shared, reply: &ControlValue) {
 }
 
 /// The socket a plotter's commands arrive on.
-pub(super) fn listen(local_addr: Ipv4Addr) -> std::io::Result<RadarSocket> {
-    network::create_udp_listen(&COMMAND_ADDRESS, &local_addr, SocketType::Multicast)
+pub(super) fn listen(group: SocketAddrV4, local_addr: Ipv4Addr) -> std::io::Result<RadarSocket> {
+    network::create_udp_listen(&group, &local_addr, SocketType::Multicast)
 }
 
 /// Act on one datagram sent to the command group. A range request returns
