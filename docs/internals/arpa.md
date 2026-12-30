@@ -15,13 +15,14 @@ The tracking system is a full ARPA (Automatic Radar Plotting Aid) implementation
 
 ## Pipeline
 
-1. **Blob detection** -- each spoke is processed pixel-by-pixel; strong pixels are grouped into connected blobs (5-1000m, >= 25 pixels)
-2. **Acquisition** -- blobs become `TargetCandidate`s via: guard zones (automatic), Doppler (if enabled), MARPA (manual click), or matching an existing target
-3. **Association** -- candidates are matched to existing `ActiveTarget`s using physics-based distance: `max(50m, max_speed * dt * 1.5)`. Turn rejection (more than 90 deg, for targets above 5 m/s) prevents false matches
-4. **Motion estimation** -- an IMM filter runs 3 concurrent Kalman filters: Constant Velocity (60%), Constant Acceleration (20%), Coordinated Turn (20%). After each measurement, Bayesian probability update selects the best model mix
-5. **Lifecycle** -- a target starts as `Acquiring`, a guess; it becomes `Tracking` once enough echoes in a row have shown that it moves like one object; a tracked target whose echo stays away becomes `Lost` and is then removed, later for a stationary one. Only a confirmed target, or one the user acquired by hand, raises alarms and has a course, speed and CPA. Whether clients hear of a target before it is confirmed is the radar's `arpaShowAcquiring` control; see [Target reports](../api/README.md#target-reports). Duplicate young targets close together are merged
-6. **CPA/TCPA** -- relative velocity approach computes closest point of approach and time to it; only reported when vessels are closing
-7. **Signal K output** -- tracked targets are broadcast as deltas with position, bearing, distance, SOG, COG, CPA, TCPA
+1. **Fixed echoes** (`--stationary` only) -- `radar/fixed_echoes.rs` learns where land, buoys and moored vessels are and hides them from the steps below; the picture still shows them
+2. **Blob detection** -- each spoke is processed pixel-by-pixel; strong pixels are grouped into connected blobs (5-1000m, >= 25 pixels)
+3. **Acquisition** -- blobs become `TargetCandidate`s via: guard zones (automatic), Doppler (if enabled), MARPA (manual click), or matching an existing target
+4. **Association** -- candidates are matched to existing `ActiveTarget`s using physics-based distance: `max(50m, max_speed * dt * 1.5)`. Turn rejection (more than 90 deg, for targets above 5 m/s) prevents false matches
+5. **Motion estimation** -- an IMM filter runs 3 concurrent Kalman filters: Constant Velocity (60%), Constant Acceleration (20%), Coordinated Turn (20%). After each measurement, Bayesian probability update selects the best model mix
+6. **Lifecycle** -- a target starts as `Acquiring`, a guess; it becomes `Tracking` once enough echoes in a row have shown that it moves like one object; a tracked target whose echo stays away becomes `Lost` and is then removed, later for a stationary one. Only a confirmed target, or one the user acquired by hand, raises alarms and has a course, speed and CPA. Whether clients hear of a target before it is confirmed is the radar's `arpaShowAcquiring` control; see [Target reports](../api/README.md#target-reports). Duplicate young targets close together are merged
+7. **CPA/TCPA** -- relative velocity approach computes closest point of approach and time to it; only reported when vessels are closing
+8. **Signal K output** -- tracked targets are broadcast as deltas with position, bearing, distance, SOG, COG, CPA, TCPA
 
 ## Multi-Radar Modes
 
@@ -42,6 +43,8 @@ Each rule below was added for a case in a recording and scored on all scenarios 
 | A young target is gated by its own speed from its third echo (`MIN_UPDATES_FOR_OWN_SPEED`) | A target cannot hop along a reef or breakwater and be confirmed at 10 or 20 m/s | | #1059 |
 | A Doppler-acquired target is confirmed only when five of its last six echoes are Doppler-marked, and given up after eight echoes with under half marked (`MIN_DOPPLER_FIX_SHARE`, `UPDATES_TO_JUDGE_DOPPLER`) | Buoys, moored boats and breaking waves, which the radar marks now and then, are not tracked: about nine false targets in ten gone at Lauwersoog | A vessel that is marked unsteadily is confirmed later or not at all; neither rule alone was enough | #1050, #1068 |
 | No target starts on an echo within 60 m of the range and 7 deg of the bearing of a confirmed target (`SIDE_LOBE_RANGE_M`, `SIDE_LOBE_BEARING_DEG`) | A strong vessel gets no second, false target from the antenna's side lobe | A second vessel abreast of a confirmed one at the same range is not acquired until they separate; no scenario has that case | #1069 |
+| On a stationary radar, a spot with an echo in 7 of 10 sweeps over 5 minutes is fixed, with the samples next to it, and hidden from tracking (`FIXED_SHARE`, `LEARN_MS` in `fixed_echoes.rs`) | At the Lauwersoog arrival the time on false tracks falls from 1821 to 501 s, that on land from 533 to 83 s, and the fast vessel is confirmed 66 s sooner | A moored vessel is no target until it leaves, unless acquired by hand; nothing is hidden in the first 5 minutes on a range. Keeping Doppler-marked echoes on fixed spots, always or only where they are unusual, brought false tracks back: a HALO marks the clutter around itself as moving in every sweep | #1120 |
+| A target that has come from elsewhere keeps the water it lies in from being learned (`Hold`, `MIN_TRAVEL_M`) | A vessel that stops keeps its track | No scenario has a vessel stopping in open water; a false track that wanders far enough holds its water too | #1120 |
 
 Things that hold across these:
 
@@ -76,7 +79,8 @@ To compare a branch with `main`: make a worktree of `main`, check out the branch
 ## Known Open Cases
 
 - **Quantum:** position errors are 10 to 20 m worse than before these changes, and it is not known why.
-- **Fast vessel, Lauwersoog arrival:** confirmed about 160 s after getting under way.
+- **Fast vessel, Lauwersoog arrival:** confirmed about 95 s after getting under way.
+- **A vessel between quays:** MONNIK loses her track in the harbour basin before she berths. At 2.3 km the quays' echoes are as wide as the basin, so little of her own echo is left.
 - **A vessel inside a guard zone's inner edge** is not acquired by that zone (KIAPA NUI, 141 m from the radar, zone from 300 m).
 - **Echoes merging at a buoy:** two tracks can still swap echoes when a vessel passes a tracked buoy closely (#1030).
 - **Merged tracking:** a target's CPA and TCPA are worked out from the antenna of the radar that reports, and the same go to every radar.

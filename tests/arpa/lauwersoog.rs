@@ -48,6 +48,7 @@ const fn voyage(
         in_view_deg: Some((248.0, 77.0)),
         delay_from_under_way: true,
         fixed_heading_deg: None,
+        stationary: true,
     }
 }
 

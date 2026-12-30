@@ -17,6 +17,7 @@ use super::tracker::{
 use super::{
     ArpaTargetApi, PositionCovariance, TargetDangerApi, TargetMotionApi, TargetPositionApi,
 };
+use crate::radar::fixed_echoes::{HeldSpot, HeldSpots};
 use crate::radar::{GeoPosition, KN_TO_MS};
 use crate::stream::{NotificationMethod, NotificationState, NotificationValue, SignalKDelta};
 
@@ -149,6 +150,8 @@ pub enum TrackerInput {
         tracking_requested: bool,
         /// The radar's "Show acquiring targets" control.
         show_acquiring: bool,
+        /// Where to tell the radar which water its targets hold.
+        held_spots: HeldSpots,
     },
     /// What a radar that is not sweeping lacks for tracking, rechecked while
     /// no revolution does it. Unlike `Revolution` it leaves the revolution
@@ -376,10 +379,12 @@ impl TrackerManager {
                 missing,
                 tracking_requested,
                 show_acquiring,
+                held_spots,
             } => {
                 self.follow_show_acquiring(&radar_key, show_acquiring);
                 self.report_inputs(&radar_key, missing, tracking_requested);
                 self.process_revolution(&radar_key, radar_position);
+                held_spots.set(self.held_spots(&radar_key, radar_position));
             }
             TrackerInput::Inputs {
                 radar_key,
@@ -867,6 +872,23 @@ impl TrackerManager {
         // Every timeout counts revolutions, so this is when one can expire.
         self.check_all_timeouts();
         self.broadcast_all_targets(radar_key, radar_position.as_ref());
+    }
+
+    /// The water held by the targets `radar_key` tracks, seen from
+    /// `radar_position`.
+    fn held_spots(&self, radar_key: &str, radar_position: Option<GeoPosition>) -> Vec<HeldSpot> {
+        let tracker = if self.merge_mode {
+            self.shared_tracker.as_ref()
+        } else {
+            self.per_radar_trackers.get(radar_key)
+        };
+        let (Some(tracker), Some(radar_position)) = (tracker, radar_position) else {
+            return Vec::new();
+        };
+        tracker
+            .get_active_targets()
+            .filter_map(|target| target.held_spot(&radar_position))
+            .collect()
     }
 
     /// Whether `radar_key` may advance the shared tracker's clock.
@@ -3267,6 +3289,7 @@ mod tests {
             missing: without_heading(),
             tracking_requested: true,
             show_acquiring: false,
+            held_spots: HeldSpots::default(),
         });
         manager.handle_input(TrackerInput::Inputs {
             radar_key: "nav1".to_string(),

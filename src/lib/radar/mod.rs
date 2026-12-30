@@ -25,6 +25,7 @@ use utoipa::ToSchema;
 
 pub mod cpa;
 pub mod exclusion;
+pub mod fixed_echoes;
 pub mod range;
 pub(crate) mod resample;
 pub mod settings;
@@ -39,6 +40,7 @@ use crate::brand::CommandSender;
 use crate::config::{Consent, KnownRadar, Persistence, SettingsStorage};
 use crate::protos::RadarMessage::RadarMessage;
 use crate::protos::RadarMessage::radar_message::Spoke;
+use crate::radar::fixed_echoes::{FixedEchoes, HeldSpots};
 use crate::radar::resample::{Grid, Picture, SpokeResampler};
 use crate::radar::settings::{
     ControlDestination, ControlError, ControlId, ControlUpdate, ControlValue, SharedControls,
@@ -2334,6 +2336,11 @@ pub(crate) struct CommonRadar {
     // Common state so we can process spokes
     trails: TrailBuffer,
     blob_detector: Option<BlobDetector>,
+    /// Fixed echoes, kept from the blob detector (stationary installations
+    /// only).
+    fixed_echoes: Option<FixedEchoes>,
+    /// Where the tracker asks `fixed_echoes` to spare its targets.
+    held_spots: HeldSpots,
     arpa_tx: Option<mpsc::Sender<TrackerInput>>,
     /// Puts the picture clients get on the image resolution chosen.
     picture: Option<SpokeResampler>,
@@ -2415,6 +2422,9 @@ impl CommonRadar {
             None
         };
 
+        let fixed_echoes = (info.stationary && blob_detector.is_some())
+            .then(|| FixedEchoes::new(info.spokes_per_revolution));
+
         // Initialize exclusion zones from control values (stationary only)
         let exclusion_zones = [
             info.controls.exclusion_zone(&ControlId::ExclusionZone1),
@@ -2439,6 +2449,8 @@ impl CommonRadar {
             replay,
             trails,
             blob_detector,
+            fixed_echoes,
+            held_spots: HeldSpots::default(),
             arpa_tx,
             picture,
             prev_picture_angle: 0,
@@ -2911,6 +2923,7 @@ impl CommonRadar {
                     missing,
                     tracking_requested: self.info.tracking_requested(),
                     show_acquiring: self.info.controls.arpa_show_acquiring(),
+                    held_spots: self.held_spots.clone(),
                 };
                 // A dropped blob costs one echo; a dropped tick slows the
                 // clock itself, so say so rather than losing it silently.
@@ -2983,7 +2996,14 @@ impl CommonRadar {
 
             // Feed spoke to blob detector for target tracking
             if let Some(ref mut detector) = self.blob_detector {
-                let completed_blobs = detector.process_spoke(&spoke);
+                let completed_blobs = match &mut self.fixed_echoes {
+                    Some(fixed) => detector.process_spoke(&fixed.hide(
+                        &spoke,
+                        &self.held_spots.get(),
+                        self.info.legend.strong_return,
+                    )),
+                    None => detector.process_spoke(&spoke),
+                };
 
                 if !completed_blobs.is_empty()
                     && let Some(ref arpa_tx) = self.arpa_tx

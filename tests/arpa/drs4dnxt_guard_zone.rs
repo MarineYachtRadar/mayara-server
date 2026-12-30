@@ -45,6 +45,7 @@ const VOYAGE: rig::Voyage = rig::Voyage {
     in_view_deg: None,
     delay_from_under_way: false,
     fixed_heading_deg: None,
+    stationary: false,
 };
 
 /// Plays the recording with `configure` applied to ranges A and B once they
