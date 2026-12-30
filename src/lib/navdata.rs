@@ -73,8 +73,20 @@ static PARENT_FEED: AtomicBool = AtomicBool::new(false);
 /// and AIS: while recent, what the chart plotter sends is not used.
 static LAST_OWN_NAV: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 static LAST_OWN_AIS: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-/// When the chart plotter's own-ship navigation was last used.
-static LAST_PARENT_NAV: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// Which own-ship values the chart plotter wrote last. A source of mayara's
+/// own that goes away or goes quiet withdraws only what it wrote, not these.
+static POSITION_FROM_PARENT: AtomicBool = AtomicBool::new(false);
+static HEADING_FROM_PARENT: AtomicBool = AtomicBool::new(false);
+static HEADING_MAGNETIC_FROM_PARENT: AtomicBool = AtomicBool::new(false);
+static COG_FROM_PARENT: AtomicBool = AtomicBool::new(false);
+static SOG_FROM_PARENT: AtomicBool = AtomicBool::new(false);
+
+/// Whether a write of no value would take away a value the chart plotter
+/// wrote, which only the chart plotter itself may do.
+fn keeps_parents(written_by_parent: &AtomicBool) -> bool {
+    written_by_parent.load(Ordering::Acquire) && !from_parent()
+}
 
 /// Whether the magnetic heading came from a source mayara found itself, so a
 /// true heading derived from it counts as one too.
@@ -91,19 +103,19 @@ fn from_parent() -> bool {
     FROM_PARENT.with(std::cell::Cell::get)
 }
 
-/// Marks what is applied as the chart plotter's while it lives.
-struct FromParent;
+/// Marks what is applied as the chart plotter's while it lives; holds what
+/// was marked before.
+struct FromParent(bool);
 
 impl FromParent {
     fn enter() -> Self {
-        FROM_PARENT.with(|f| f.set(true));
-        FromParent
+        FromParent(FROM_PARENT.with(|f| f.replace(true)))
     }
 }
 
 impl Drop for FromParent {
     fn drop(&mut self) {
-        FROM_PARENT.with(|f| f.set(false));
+        FROM_PARENT.with(|f| f.set(self.0));
     }
 }
 
@@ -351,9 +363,11 @@ fn mark_now(at: &std::sync::Mutex<Option<std::time::Instant>>) {
     mark_at(at, std::time::Instant::now());
 }
 
+/// Records `when`, unless a later time is recorded already: a heading
+/// recomputed from an old observation must not make a newer position look old.
 fn mark_at(at: &std::sync::Mutex<Option<std::time::Instant>>, when: std::time::Instant) {
     if let Ok(mut at) = at.lock() {
-        *at = Some(when);
+        *at = Some(at.map_or(when, |at| at.max(when)));
     }
 }
 
@@ -406,7 +420,6 @@ pub fn apply_parent_delta(delta: &Value) -> ParentDelta {
             return ParentDelta::Deferred;
         }
         let _from_parent = FromParent::enter();
-        mark_now(&LAST_PARENT_NAV);
         for values in updates
             .as_array()
             .into_iter()
@@ -690,6 +703,7 @@ fn set_heading_true_from(heading: Option<f64>, source: &str, seen: std::time::In
         }
         let h = h.rem_euclid(TAU);
 
+        HEADING_FROM_PARENT.store(from_parent(), Ordering::Release);
         mark_own_ship_nav_fresh();
         if own {
             // When the heading was seen, not now: a variation update that
@@ -705,7 +719,8 @@ fn set_heading_true_from(heading: Option<f64>, source: &str, seen: std::time::In
         if (old - h).abs() > 0.001 || old.is_nan() {
             broadcast_nav_update("navigation.headingTrue", h, source);
         }
-    } else {
+    } else if !keeps_parents(&HEADING_FROM_PARENT) {
+        HEADING_FROM_PARENT.store(false, Ordering::Release);
         HEADING_TRUE.store(f64::NAN, Ordering::Release);
         if source != EMULATOR_SOURCE {
             update_external_nav(|nav| nav.heading_true = None);
@@ -755,11 +770,13 @@ fn set_heading_magnetic_seen(heading: Option<f64>, source: &str, seen: std::time
         let h = h.rem_euclid(TAU);
         *HEADING_MAGNETIC_SEEN.lock().unwrap() = Some(seen);
         HEADING_MAGNETIC_OWN.store(is_own_source(source), Ordering::Release);
+        HEADING_MAGNETIC_FROM_PARENT.store(from_parent(), Ordering::Release);
         let old = HEADING_MAGNETIC.swap(h, Ordering::AcqRel);
         if (old - h).abs() > 0.001 || old.is_nan() {
             broadcast_nav_update("navigation.headingMagnetic", h, source);
         }
-    } else {
+    } else if !keeps_parents(&HEADING_MAGNETIC_FROM_PARENT) {
+        HEADING_MAGNETIC_FROM_PARENT.store(false, Ordering::Release);
         *HEADING_MAGNETIC_SEEN.lock().unwrap() = None;
         HEADING_MAGNETIC.store(f64::NAN, Ordering::Release);
     }
@@ -800,8 +817,18 @@ fn recompute_derived_true() {
     };
     let seen = *HEADING_MAGNETIC_SEEN.lock().unwrap();
     if let (Some(t), Some(seen)) = (derive_true_heading(magnetic, variation), seen) {
+        let magnetic_from_parent = HEADING_MAGNETIC_FROM_PARENT.load(Ordering::Acquire);
+        // A magnetic heading that stopped coming in does not replace the
+        // chart plotter's current heading when only the variation is renewed.
+        if HEADING_FROM_PARENT.load(Ordering::Acquire)
+            && !magnetic_from_parent
+            && fresh_nav(Some(((), seen)), std::time::Instant::now()).is_none()
+        {
+            return;
+        }
         // Derived from the chart plotter's magnetic heading, it is the chart
         // plotter's too.
+        let _from_parent = magnetic_from_parent.then(FromParent::enter);
         let own = HEADING_MAGNETIC_OWN.load(Ordering::Acquire);
         set_heading_true_from(Some(t), DERIVED_SOURCE, seen, own);
         if own {
@@ -911,6 +938,7 @@ pub(crate) fn set_position(lat: Option<f64>, lon: Option<f64>, source: &str) {
     }
     if let (Some(lat), Some(lon)) = (lat, lon) {
         log::trace!("navdata::set_position(lat={}, lon={})", lat, lon);
+        POSITION_FROM_PARENT.store(from_parent(), Ordering::Release);
         mark_own_ship_nav_fresh();
         if is_own_source(source) {
             mark_now(&LAST_OWN_NAV);
@@ -930,7 +958,8 @@ pub(crate) fn set_position(lat: Option<f64>, lon: Option<f64>, source: &str) {
         if changed {
             broadcast_position_update(lat, lon, source);
         }
-    } else {
+    } else if !keeps_parents(&POSITION_FROM_PARENT) {
+        POSITION_FROM_PARENT.store(false, Ordering::Release);
         POSITION_VALID.store(false, Ordering::Release);
         if source != EMULATOR_SOURCE {
             update_external_nav(|nav| nav.position = None);
@@ -958,11 +987,8 @@ pub(crate) fn clear_own_ship_nav() {
     if own_ship_nav_age_secs().is_none() {
         return;
     }
-    // Nor does the chart plotter's navigation, which is what is shown while
-    // it is being used: it did not come from the upstream that went away.
-    if is_recent(&LAST_PARENT_NAV) {
-        return;
-    }
+    // What the chart plotter wrote stays: it did not come from the upstream
+    // that went away. The setters see to that, value by value.
     set_heading_true(None, "disconnect");
     // What a true heading may be derived from goes with it.
     set_heading_magnetic(None, "disconnect");
@@ -988,6 +1014,10 @@ pub(crate) fn set_cog(cog: Option<f64>) {
     if static_nav_holds() {
         return;
     }
+    if cog.is_none() && keeps_parents(&COG_FROM_PARENT) {
+        return;
+    }
+    COG_FROM_PARENT.store(cog.is_some() && from_parent(), Ordering::Release);
     COG_FROM_EMULATOR.store(false, Ordering::Release);
     store_cog(cog);
     let cog = cog.map(|c| c.rem_euclid(std::f64::consts::TAU));
@@ -1004,6 +1034,8 @@ pub(crate) fn set_emulator_course(cog: f64, sog: f64) {
     }
     COG_FROM_EMULATOR.store(true, Ordering::Release);
     SOG_FROM_EMULATOR.store(true, Ordering::Release);
+    COG_FROM_PARENT.store(false, Ordering::Release);
+    SOG_FROM_PARENT.store(false, Ordering::Release);
     store_cog(Some(cog));
     store_sog(Some(sog));
     let cog = cog.rem_euclid(std::f64::consts::TAU);
@@ -1038,6 +1070,10 @@ pub(crate) fn set_sog(sog: Option<f64>) {
     if static_nav_holds() {
         return;
     }
+    if sog.is_none() && keeps_parents(&SOG_FROM_PARENT) {
+        return;
+    }
+    SOG_FROM_PARENT.store(sog.is_some() && from_parent(), Ordering::Release);
     SOG_FROM_EMULATOR.store(false, Ordering::Release);
     store_sog(sog);
     update_external_nav(|nav| nav.sog = sog.map(|s| (s, std::time::Instant::now())));
@@ -4222,8 +4258,16 @@ mod tests {
             PARENT_FEED.store(false, Ordering::Release);
             *LAST_OWN_NAV.lock().unwrap() = None;
             *LAST_OWN_AIS.lock().unwrap() = None;
-            *LAST_PARENT_NAV.lock().unwrap() = None;
             HEADING_MAGNETIC_OWN.store(false, Ordering::Release);
+            for parents in [
+                &POSITION_FROM_PARENT,
+                &HEADING_FROM_PARENT,
+                &HEADING_MAGNETIC_FROM_PARENT,
+                &COG_FROM_PARENT,
+                &SOG_FROM_PARENT,
+            ] {
+                parents.store(false, Ordering::Release);
+            }
             set_heading_true(None, "test-reset");
             set_heading_magnetic(None, "test-reset");
             set_magnetic_variation(None);
@@ -4472,6 +4516,76 @@ mod tests {
 
         clear_own_ship_nav();
         assert_eq!(get_position(), (Some(53.17), Some(5.41)));
+    }
+
+    /// An upstream that goes away takes back what it wrote, even while the
+    /// chart plotter keeps sending what it has: here the upstream's heading
+    /// goes, the chart plotter's position stays.
+    #[test]
+    fn an_upstream_going_away_takes_its_own_heading_with_it() {
+        let _globals = nav_globals();
+        enable_parent_feed();
+        let long_ago = std::time::Instant::now()
+            .checked_sub(Duration::from_secs(NAV_STALE_AFTER_SECS + 1))
+            .unwrap();
+        set_heading_true_seen(Some(1.0), "signalk", long_ago);
+        *LAST_OWN_NAV.lock().unwrap() = Some(long_ago);
+        let position_only = serde_json::json!({"updates": [{"values": [
+            {"path": "navigation.position", "value": {"latitude": 53.17, "longitude": 5.41}}]}]});
+        assert_eq!(apply_parent_delta(&position_only), ParentDelta::Applied);
+
+        clear_own_ship_nav();
+        assert_eq!(get_heading_true(), None);
+        assert_eq!(get_position(), (Some(53.17), Some(5.41)));
+    }
+
+    /// A GPS on NMEA 0183 that goes quiet withdraws its own fix, not the
+    /// chart plotter's position that took over from it.
+    #[test]
+    fn a_quiet_gps_leaves_the_chart_plotters_position() {
+        let _globals = nav_globals();
+        enable_parent_feed();
+        apply_parent_delta(&parent_nav(53.17, 5.41, 4.28));
+
+        set_position(None, None, "nmea0183");
+        set_heading_true(None, "nmea0183");
+        set_cog(None);
+        assert_eq!(get_position(), (Some(53.17), Some(5.41)));
+        assert_eq!(get_heading_true(), Some(4.28));
+    }
+
+    /// A magnetic heading that stopped coming in does not replace the chart
+    /// plotter's heading when a new variation arrives.
+    #[test]
+    fn an_old_magnetic_heading_does_not_replace_the_chart_plotters() {
+        let _globals = nav_globals();
+        enable_parent_feed();
+        let long_ago = std::time::Instant::now()
+            .checked_sub(Duration::from_secs(NAV_STALE_AFTER_SECS + 1))
+            .unwrap();
+        set_heading_magnetic_seen(Some(1.0), "signalk", long_ago);
+        apply_parent_delta(&parent_nav(53.17, 5.41, 4.28));
+
+        set_magnetic_variation(Some(0.1));
+        assert_eq!(get_heading_true(), Some(4.28));
+
+        // A magnetic heading that comes in now does take over.
+        set_heading_magnetic(Some(1.0), "signalk");
+        assert!((get_heading_true().unwrap() - 1.1).abs() < 1e-9);
+    }
+
+    /// A heading recomputed from an old magnetic heading does not make a
+    /// newer position of mayara's own look old.
+    #[test]
+    fn an_old_heading_does_not_age_a_new_position() {
+        let _globals = nav_globals();
+        let long_ago = std::time::Instant::now()
+            .checked_sub(Duration::from_secs(NAV_STALE_AFTER_SECS + 1))
+            .unwrap();
+        set_heading_magnetic_seen(Some(1.0), "signalk", long_ago);
+        set_position(Some(53.19), Some(5.33), "signalk");
+        set_magnetic_variation(Some(0.1));
+        assert!(is_recent(&LAST_OWN_NAV));
     }
 
     /// Once the followed source disconnects, the emulator moves its boat
