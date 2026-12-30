@@ -1,4 +1,4 @@
-//! Spokes of the emulated DRS4DL+ (`239.255.0.2:10024`).
+//! Spokes of the emulated DRS radome (`239.255.0.2:10024`).
 //!
 //! A Furuno radar sends frames of several spokes. A frame says which range
 //! the radar is on and how many of a spoke's samples fall within it, and
@@ -6,6 +6,10 @@
 //! the range is drawn further. Every spoke sent here has the shape a DRS
 //! radome gives its own — 884 samples, 496 of them within the range —
 //! whatever the source radar sent.
+//!
+//! A dual range radar sends the frames of both ranges to the one address,
+//! each saying which range it is of. With Target Analyzer on, a frame says
+//! so and its samples say what moves, see [`target_analyzer_table`].
 
 use std::collections::VecDeque;
 use std::net::SocketAddrV4;
@@ -19,7 +23,7 @@ use crate::output::stream::SpokeEncoder;
 use crate::protos::RadarMessage::radar_message::Spoke;
 use crate::radar::{Legend, RadarInfo};
 
-use super::{Shared, WireRange};
+use super::{Model, Range, SECOND_RANGE, Shared, WireRange};
 
 pub(super) const ADDRESS: SocketAddrV4 = SPOKE_DATA_MULTICAST_ADDRESS;
 
@@ -35,13 +39,76 @@ const HEADER_LENGTH: usize = 16;
 const UNCOUNTED_LENGTH: usize = 12;
 /// Runs of equal samples shortened, without reference to the spoke before.
 const ENCODING: u8 = 3;
-/// What a DRS radome sends in the three bits after the encoding.
-const MODEL_BITS: u8 = 1;
+/// What a radome sends in the three bits after the encoding.
+const fn model_bits(model: Model) -> u8 {
+    match model {
+        Model::Drs4dl => 0b001,
+        Model::Drs4dNxt => 0b110,
+    }
+}
+/// Set in a frame whose samples say what moves.
+const TARGET_ANALYZER: u8 = 1 << 3;
 /// Set while the radar's signal processor runs.
 const PROCESSOR_ALIVE: u8 = 1 << 3;
 
 /// Set when the spokes of a frame carry the heading.
 const HEADING_VALID: u8 = 1 << 4;
+/// Set in the frames of a dual range radar's second range.
+const OF_SECOND_RANGE: u8 = 1 << 6;
+
+/// With Target Analyzer on, the top two bits of a sample say what the echo
+/// is, and the four below how strong it is, from 1: none is no echo.
+const CLASS_RAIN: u8 = 0x00;
+const CLASS_STATIONARY: u8 = 0x40;
+const CLASS_APPROACHING: u8 = 0x80;
+const STRONGEST_IN_CLASS: u8 = 15;
+const STRENGTH_SHIFT: u8 = 2;
+
+const fn classed(class: u8, strength: u8) -> u8 {
+    class | strength << STRENGTH_SHIFT
+}
+
+/// Maps mayara legend indices to the samples of a frame with Target Analyzer
+/// on.
+///
+/// A Furuno knows targets that come closer and rain; one that goes away is
+/// drawn as any echo, so it is sent as a strong one. The order of the classes
+/// matters beyond the colours: a spoke is shortened by keeping the highest
+/// value of each group of samples, so an approaching target wins from the
+/// echo next to it, and rain loses.
+fn target_analyzer_table(legend: &Legend) -> [u8; 256] {
+    let levels = STRONGEST_IN_CLASS as u16;
+    let mut table = intensity_table(legend).map(|strength| {
+        // Rounded up, so the weakest echo is still one.
+        match (strength as u16 * levels).div_ceil(u8::MAX as u16) as u8 {
+            0 => 0,
+            strength => classed(CLASS_STATIONARY, strength),
+        }
+    });
+
+    let spread = |class: u8, band: Option<(u8, u8)>, table: &mut [u8; 256]| {
+        let Some((first, count)) = band else {
+            return;
+        };
+        for level in 0..count {
+            // The radar's levels spread over the class; one level is the
+            // strongest.
+            let strength = match count {
+                1 => STRONGEST_IN_CLASS,
+                _ => 1 + (level as u16 * (levels - 1) / (count as u16 - 1)) as u8,
+            };
+            table[(first + level) as usize] = classed(class, strength);
+        }
+    };
+    spread(CLASS_RAIN, legend.doppler_rain, &mut table);
+    spread(CLASS_APPROACHING, legend.doppler_approaching, &mut table);
+    if let Some((first, count)) = legend.doppler_receding {
+        for index in first..first.saturating_add(count) {
+            table[index as usize] = classed(CLASS_STATIONARY, STRONGEST_IN_CLASS);
+        }
+    }
+    table
+}
 
 /// A spoke's own header: its angle and the heading.
 const SPOKE_HEADER_LENGTH: usize = 4;
@@ -57,12 +124,19 @@ const MAX_FRAME_LENGTH: usize = 1472;
 
 /// Turns mayara spokes into Furuno frames.
 pub(super) struct Encoder {
+    /// Which of the radar's ranges this is the picture of.
+    id: u8,
     spokes_per_revolution: u32,
     intensity: [u8; 256],
+    /// What [`Self::intensity`] is while Target Analyzer is on.
+    target_analyzer: [u8; 256],
     shared: Arc<Shared>,
     sequence: u8,
     /// The frame being filled: its range, its spokes so far, how many.
     range: Option<WireRange>,
+    /// Whether the frame being filled has Target Analyzer on. A frame says
+    /// it once, for all its spokes.
+    analyzed: bool,
     spokes: Vec<u8>,
     count: usize,
     /// Whether every spoke of the frame so far came with a heading.
@@ -70,13 +144,21 @@ pub(super) struct Encoder {
 }
 
 impl Encoder {
-    pub(super) fn new(spokes_per_revolution: u16, legend: &Legend, shared: Arc<Shared>) -> Self {
+    pub(super) fn new(
+        id: u8,
+        spokes_per_revolution: u16,
+        legend: &Legend,
+        shared: Arc<Shared>,
+    ) -> Self {
         let mut encoder = Self {
+            id,
             spokes_per_revolution: 1,
             intensity: [0; 256],
+            target_analyzer: [0; 256],
             shared,
             sequence: 0,
             range: None,
+            analyzed: false,
             spokes: Vec::with_capacity(MAX_FRAME_LENGTH),
             count: 0,
             heading: true,
@@ -88,6 +170,27 @@ impl Encoder {
     fn set_geometry(&mut self, spokes_per_revolution: u16, legend: &Legend) {
         self.spokes_per_revolution = spokes_per_revolution.max(1) as u32;
         self.intensity = intensity_table(legend);
+        self.target_analyzer = target_analyzer_table(legend);
+    }
+
+    /// The range this is the picture of, while it is to be sent: the second
+    /// range only once a display asked for it.
+    fn source(&self) -> Option<&Range> {
+        match self.id {
+            SECOND_RANGE => self.shared.second_shown(),
+            id => self.shared.range(id),
+        }
+    }
+
+    /// Read what a frame says once for all its spokes: the range, which is
+    /// the scale the display draws by, and whether Target Analyzer is on.
+    fn open_frame(&mut self) {
+        let source = self.source();
+        let range = source.and_then(Range::range);
+        let analyzed =
+            self.shared.model() == Model::Drs4dNxt && source.is_some_and(Range::doppler_on);
+        self.range = range;
+        self.analyzed = analyzed;
     }
 
     /// The frame gathered so far, ready to send.
@@ -100,12 +203,17 @@ impl Encoder {
         frame.push(words as u8);
         frame.push((words >> 8) as u8 | (self.count as u8) << 1);
         frame.push(SWEEP_LENGTH as u8);
-        frame.push((SWEEP_LENGTH >> 8) as u8 | ENCODING << 3 | MODEL_BITS << 5);
+        frame
+            .push((SWEEP_LENGTH >> 8) as u8 | ENCODING << 3 | model_bits(self.shared.model()) << 5);
         frame.push(range.index as u8 | (range.unit as u8) << 6);
-        frame.push(0);
+        frame.push(if self.analyzed { TARGET_ANALYZER } else { 0 });
         frame.push(SCALE as u8);
         let heading = if self.heading { HEADING_VALID } else { 0 };
-        frame.push((SCALE >> 8) as u8 | PROCESSOR_ALIVE | heading);
+        let of_range = match self.id {
+            SECOND_RANGE => OF_SECOND_RANGE,
+            _ => 0,
+        };
+        frame.push((SCALE >> 8) as u8 | PROCESSOR_ALIVE | heading | of_range);
         frame.append(&mut self.spokes);
 
         self.sequence = self.sequence.wrapping_add(1);
@@ -118,9 +226,13 @@ impl Encoder {
 impl Encoder {
     /// The samples of a spoke as a frame for `range` carries them.
     fn compressed(&self, spoke: &Spoke, range: WireRange) -> Option<Vec<u8>> {
+        let table = match self.analyzed {
+            true => &self.target_analyzer,
+            false => &self.intensity,
+        };
         let samples = rescale(
             &spoke.data,
-            &self.intensity,
+            table,
             spoke.range,
             range.meters()?,
             SWEEP_LENGTH,
@@ -137,9 +249,7 @@ impl SpokeEncoder for Encoder {
 
     fn encode(&mut self, spoke: &Spoke, out: &mut VecDeque<Vec<u8>>) {
         if self.count == 0 {
-            // The scale is the range the display is told, so the two are
-            // read together, once a frame.
-            self.range = self.shared.range();
+            self.open_frame();
         }
         let Some(mut range) = self.range else {
             return;
@@ -149,9 +259,9 @@ impl SpokeEncoder for Encoder {
         };
         if HEADER_LENGTH + self.spokes.len() + SPOKE_HEADER_LENGTH + data.len() > MAX_FRAME_LENGTH {
             out.push_back(self.frame(range));
-            // This spoke opens a frame after all, so it goes by the range of
+            // This spoke opens a frame after all, so it goes by what holds
             // now as well.
-            self.range = self.shared.range();
+            self.open_frame();
             let now = self
                 .range
                 .and_then(|range| Some((range, self.compressed(spoke, range)?)));
@@ -205,21 +315,24 @@ fn compress(samples: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::TargetMode;
-    use crate::output::furuno::tests::{controls, hex};
+    use crate::output::furuno::FIRST_RANGE;
+    use crate::output::furuno::tests::{controls, hex, nxt_with_two_ranges};
     use crate::radar::default_legend;
     use crate::radar::settings::ControlId;
+    use std::sync::atomic::Ordering;
 
     const THREE_QUARTER_NM: u32 = 1389;
 
     /// An encoder for a radar the display is told is set to `range_m`.
     fn encoder(spokes_per_revolution: u16, range_m: u32) -> Encoder {
-        let shared = Arc::new(Shared::new(controls()));
+        let shared = Arc::new(Shared::new(controls(), Model::Drs4dl));
         shared
+            .first
             .controls
             .set(&ControlId::Range, range_m as f64, None)
             .unwrap();
         let legend = default_legend(&TargetMode::None, 0, false, 16);
-        Encoder::new(spokes_per_revolution, &legend, shared)
+        Encoder::new(FIRST_RANGE, spokes_per_revolution, &legend, shared)
     }
 
     fn spoke(angle: u32, range: u32, data: &[u8]) -> Spoke {
@@ -397,6 +510,7 @@ mod tests {
         // Frames this full never reach the count that ends a frame.
         encoder
             .shared
+            .first
             .controls
             .set(&ControlId::Range, 1852., None)
             .unwrap();
@@ -410,11 +524,105 @@ mod tests {
     #[test]
     fn nothing_is_sent_until_the_radar_has_a_range() {
         let legend = default_legend(&TargetMode::None, 0, false, 16);
-        let mut encoder = Encoder::new(8192, &legend, Arc::new(Shared::new(controls())));
+        let shared = Arc::new(Shared::new(controls(), Model::Drs4dl));
+        let mut encoder = Encoder::new(FIRST_RANGE, 8192, &legend, shared);
         let frames = encode(
             &mut encoder,
             (0..16).map(|angle| spoke(angle, THREE_QUARTER_NM, &[15; 512])),
         );
         assert!(frames.is_empty());
+    }
+
+    /// Both ranges of an NXT at 3/4 NM, with a legend that has Doppler.
+    fn nxt_encoders() -> (Encoder, Encoder, Legend, Arc<Shared>) {
+        let (shared, second) = nxt_with_two_ranges();
+        for controls in [&shared.first.controls, &second] {
+            controls
+                .set(&ControlId::Range, THREE_QUARTER_NM as f64, None)
+                .unwrap();
+        }
+        let legend = default_legend(&TargetMode::None, 2, false, 16);
+        let encoder = |id| Encoder::new(id, 8192, &legend, shared.clone());
+        (encoder(FIRST_RANGE), encoder(SECOND_RANGE), legend, shared)
+    }
+
+    fn eight_spokes(data: &[u8]) -> impl Iterator<Item = Spoke> {
+        (0..8).map(|angle| spoke(angle, THREE_QUARTER_NM, data))
+    }
+
+    #[test]
+    fn an_nxt_says_it_is_one_in_every_frame() {
+        let (mut encoder, _, _, _) = nxt_encoders();
+        let frames = encode(&mut encoder, eight_spokes(&[0; 1024]));
+        // From a DRS4D-NXT: `64 db` for 868 samples, here 884.
+        assert_eq!(frames[0][11] >> 5, 0b110);
+        assert_eq!(frames[0][13] & TARGET_ANALYZER, 0, "it is off");
+    }
+
+    #[test]
+    fn with_target_analyzer_on_a_sample_says_what_moves() {
+        let (mut encoder, _, legend, shared) = nxt_encoders();
+        shared
+            .first
+            .controls
+            .set(&ControlId::Doppler, 1., None)
+            .unwrap();
+        // The strongest of its levels of a target coming closer.
+        let approaching = legend
+            .doppler_approaching
+            .map(|(first, count)| first + count - 1)
+            .unwrap();
+        let (receding, _) = legend.doppler_receding.unwrap();
+        let mut data = [0u8; 1024];
+        data[100..110].fill(15);
+        data[300..310].fill(1);
+        data[500..510].fill(approaching);
+        data[700..710].fill(receding);
+
+        let frames = encode(&mut encoder, eight_spokes(&data));
+        assert_eq!(frames[0][13] & TARGET_ANALYZER, TARGET_ANALYZER);
+        let (_, samples) = &spokes_of(&frames[0])[0];
+        let mut seen: Vec<u8> = samples.iter().copied().filter(|&s| s > 0).collect();
+        seen.dedup();
+        assert_eq!(
+            seen,
+            [
+                classed(CLASS_STATIONARY, STRONGEST_IN_CLASS),
+                classed(CLASS_STATIONARY, 1),
+                classed(CLASS_APPROACHING, STRONGEST_IN_CLASS),
+                classed(CLASS_STATIONARY, STRONGEST_IN_CLASS),
+            ],
+            "a strong echo, a weak one, a target coming closer, one going away"
+        );
+    }
+
+    #[test]
+    fn target_analyzer_stays_as_it_was_until_the_frame_is_full() {
+        let (mut encoder, _, _, shared) = nxt_encoders();
+        let mut frames = encode(&mut encoder, eight_spokes(&[15; 1024]).take(4));
+        shared
+            .first
+            .controls
+            .set(&ControlId::Doppler, 1., None)
+            .unwrap();
+        frames.extend(encode(&mut encoder, eight_spokes(&[15; 1024]).take(4)));
+
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0][13] & TARGET_ANALYZER, 0);
+        for (_, samples) in spokes_of(&frames[0]) {
+            assert!(samples[..SCALE].iter().all(|&s| s == 0xfc));
+        }
+    }
+
+    #[test]
+    fn the_second_range_is_sent_once_a_display_asks_for_it() {
+        let (mut first, mut second, _, shared) = nxt_encoders();
+        assert!(encode(&mut second, eight_spokes(&[0; 1024])).is_empty());
+
+        shared.second_shown.store(true, Ordering::Relaxed);
+        let of_second = encode(&mut second, eight_spokes(&[0; 1024]));
+        assert_eq!(of_second[0][15] & OF_SECOND_RANGE, OF_SECOND_RANGE);
+        let of_first = encode(&mut first, eight_spokes(&[0; 1024]));
+        assert_eq!(of_first[0][15] & OF_SECOND_RANGE, 0);
     }
 }

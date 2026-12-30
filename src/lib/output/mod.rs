@@ -63,7 +63,7 @@ impl EmulateBrand {
     /// Whether the radar posed as has two ranges, so that both ranges of a
     /// dual range radar are shown and count as one radar.
     pub(crate) fn shows_both_ranges(self) -> bool {
-        matches!(self, Self::Garmin | Self::Navico)
+        matches!(self, Self::Furuno | Self::Garmin | Self::Navico)
     }
 }
 
@@ -164,6 +164,9 @@ const FIRST_RANGE_POLL: Duration = Duration::from_millis(500);
 const FIRST_RANGE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a radar gets to take its second range to standby with its first.
 const SECOND_RANGE_FOLLOWS: Duration = Duration::from_secs(2);
+/// How long the ranges are watched once the first is seen to transmit. A
+/// standby just before may still have to show in what the radar reports.
+const TRANSMIT_SETTLES: Duration = Duration::from_secs(5);
 
 /// Has the second range of a radar follow its first into transmit or
 /// standby, after the first was asked to go there.
@@ -195,11 +198,14 @@ impl SecondRangeFollows {
         }
     }
 
+    /// Have `second` follow `first` to `power`, into transmit only while it
+    /// is `wanted`.
     fn follow(
         &self,
         first: SharedControls,
         second: SharedControls,
         power: Power,
+        wanted: impl Fn() -> bool + Send + 'static,
         reply_tx: tokio::sync::mpsc::Sender<ControlValue>,
     ) {
         self.to_transmit
@@ -208,26 +214,47 @@ impl SecondRangeFollows {
         let request = latest.fetch_add(1, Ordering::Relaxed) + 1;
         let overtaken = move || latest.load(Ordering::Relaxed) != request;
         tokio::spawn(async move {
+            let ask_second = || {
+                let control = ControlValue::new(ControlId::Power, (power as u32).into());
+                if let Err(e) = second.process_plotter_request(control, reply_tx.clone()) {
+                    log::warn!("{power:?} of the second range cannot be forwarded: {e}");
+                }
+            };
             let deadline = tokio::time::Instant::now() + FIRST_RANGE_TIMEOUT;
-            while first.get_status() != Some(power) {
-                if overtaken() || tokio::time::Instant::now() >= deadline {
+            // Since when the first range is seen to transmit, and whether the
+            // second was asked to in that time.
+            let mut transmits_since = None;
+            let mut asked = false;
+            loop {
+                let now = tokio::time::Instant::now();
+                if overtaken() {
                     return;
+                }
+                if first.get_status() != Some(power) {
+                    if now >= deadline {
+                        return;
+                    }
+                    transmits_since = None;
+                    asked = false;
+                } else if power == Power::Transmit {
+                    if !asked && wanted() && second.get_status() != Some(Power::Transmit) {
+                        ask_second();
+                        asked = true;
+                    }
+                    if now - *transmits_since.get_or_insert(now) >= TRANSMIT_SETTLES {
+                        return;
+                    }
+                } else {
+                    break;
                 }
                 tokio::time::sleep(FIRST_RANGE_POLL).await;
             }
-            let follows = if power == Power::Transmit {
-                second.get_status() != Some(Power::Transmit)
-            } else {
-                tokio::time::sleep(SECOND_RANGE_FOLLOWS).await;
-                first.get_status() == Some(Power::Standby)
-                    && second.get_status() == Some(Power::Transmit)
-            };
-            if !follows || overtaken() {
-                return;
-            }
-            let control = ControlValue::new(ControlId::Power, (power as u32).into());
-            if let Err(e) = second.process_plotter_request(control, reply_tx) {
-                log::warn!("{power:?} of the second range cannot be forwarded: {e}");
+            tokio::time::sleep(SECOND_RANGE_FOLLOWS).await;
+            if !overtaken()
+                && first.get_status() == Some(Power::Standby)
+                && second.get_status() == Some(Power::Transmit)
+            {
+                ask_second();
             }
         });
     }
@@ -712,7 +739,12 @@ fn spawn(
             None
         }
         #[cfg(feature = "furuno")]
-        EmulateBrand::Furuno => furuno::spawn(info, radars, subsys),
+        EmulateBrand::Furuno => {
+            furuno::spawn(info, radars, subsys).map(|(running, more_ranges)| Running {
+                more_ranges,
+                ..running
+            })
+        }
         #[cfg(not(feature = "furuno"))]
         EmulateBrand::Furuno => {
             let _ = (info, radars, subsys);
