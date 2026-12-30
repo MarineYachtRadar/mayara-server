@@ -26,6 +26,7 @@ export {
   dropTarget,
   saveOpenEdit,
   cancelOpenEdit,
+  isBeingEdited,
   registerAcquireTargetModeCallback,
   getRadarId,
 };
@@ -421,10 +422,15 @@ const SelectValue = (id, name, validValues, descriptions) => {
 // The zone, sector or rectangle being edited
 const openEdit = new OpenEdit();
 
-function openedEdit(save, cancel) {
-  openEdit.open(save, cancel);
+function openedEdit(id, save, cancel) {
+  openEdit.open(id, save, cancel);
   // The Edit button would otherwise take the Enter that means Save
   document.activeElement?.blur();
+}
+
+/** Whether this zone, sector or rectangle is being edited. */
+function isBeingEdited(id) {
+  return openEdit.isOpen(id);
 }
 
 /** Save what is being edited. Returns whether anything was. */
@@ -481,7 +487,7 @@ const SectorValue = (id, name, control) => {
   }
 
   function enterEditMode() {
-    openedEdit(saveSector, exitEditMode);
+    openedEdit(id, saveSector, exitEditMode);
     const container = document.getElementById(`myr_${id}`);
     const displaySection = container.querySelector(".myr_sector_display");
     const editSection = container.querySelector(".myr_sector_edit");
@@ -771,7 +777,7 @@ const ZoneValue = (id, name, control) => {
   }
 
   function enterEditMode() {
-    openedEdit(saveZone, exitEditMode);
+    openedEdit(id, saveZone, exitEditMode);
     const container = document.getElementById(`myr_${id}`);
     const displaySection = container.querySelector(".myr_zone_display");
     const editSection = container.querySelector(".myr_zone_edit");
@@ -1107,7 +1113,7 @@ const RectValue = (id, name, control) => {
   }
 
   function enterEditMode() {
-    openedEdit(saveRect, exitEditMode);
+    openedEdit(id, saveRect, exitEditMode);
     const container = document.getElementById(`myr_${id}`);
     const displaySection = container.querySelector(".myr_rect_display");
     const editSection = container.querySelector(".myr_rect_edit");

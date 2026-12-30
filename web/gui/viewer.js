@@ -27,6 +27,7 @@ import {
   dropTarget,
   saveOpenEdit,
   cancelOpenEdit,
+  isBeingEdited,
   isPlaybackMode,
 } from "./control.js";
 import {
@@ -2403,6 +2404,9 @@ function controlUpdate(controlId, value) {
     updatePowerLozenge(powerState);
   } else if (controlId === "userName") {
     updatePowerLozenge(undefined, value.value);
+  } else if (isBeingEdited(controlId)) {
+    // The picture keeps the shape the user is moving. Leaving the editor draws
+    // the latest from the server.
   } else if (controlId === "guardZone1") {
     if (ppi) {
       ppi.setGuardZone(0, parseGuardZone(value));

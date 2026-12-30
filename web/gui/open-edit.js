@@ -7,17 +7,22 @@ class OpenEdit {
   #edit = null;
 
   /**
-   * An editor opens. One that was still open is cancelled first: the keys
+   * The editor of a control opens. One that was still open is cancelled first: the keys
    * would otherwise move the one and save the other.
    */
-  open(save, cancel) {
+  open(id, save, cancel) {
     this.cancel();
-    this.#edit = { save, cancel };
+    this.#edit = { id, save, cancel };
   }
 
   /** The editor with this `cancel` has closed. */
   closed(cancel) {
     if (this.#edit?.cancel === cancel) this.#edit = null;
+  }
+
+  /** Whether the editor of this control is open. */
+  isOpen(id) {
+    return this.#edit?.id === id;
   }
 
   /** Returns whether an editor was open. */

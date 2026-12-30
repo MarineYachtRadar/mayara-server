@@ -17,7 +17,7 @@ function editors() {
       log.push(`save ${name}`);
       openEdit.closed(cancel);
     };
-    openEdit.open(save, cancel);
+    openEdit.open(name, save, cancel);
   };
   return { log, openEdit, open };
 }
@@ -38,4 +38,14 @@ test("A closed editor is neither saved nor cancelled again", () => {
   assert.ok(!openEdit.save());
   assert.ok(!openEdit.cancel());
   assert.deepEqual(log, ["cancel zone"]);
+});
+
+test("Only the control whose editor is open is being edited", () => {
+  const { openEdit, open } = editors();
+  open("zone");
+  assert.ok(openEdit.isOpen("zone") && !openEdit.isOpen("sector"));
+  open("sector");
+  assert.ok(openEdit.isOpen("sector") && !openEdit.isOpen("zone"));
+  openEdit.save();
+  assert.ok(!openEdit.isOpen("sector"));
 });
