@@ -233,6 +233,17 @@ pub(crate) const CMD_RANGE: u8 = 0x03;
 /// `0xC105` — Bearing alignment, i16 LE, tenths of a degree.
 pub(crate) const CMD_BEARING_ALIGNMENT: u8 = 0x05;
 
+/// A full turn in the tenths of a degree the alignment counts in.
+const BEARING_ALIGNMENT_FULL_TURN: i32 = 3600;
+
+/// Turn mayara's bearing alignment into the radar's, or back, in tenths of a
+/// degree within one turn. A Navico turns its picture anticlockwise for a
+/// positive alignment, where a Garmin does for a negative one, as mayara's
+/// control has it.
+pub(crate) fn opposite_bearing_alignment(tenths: i32) -> i32 {
+    (-tenths).rem_euclid(BEARING_ALIGNMENT_FULL_TURN)
+}
+
 /// `0xC106` — Generic gain-style multi-variant command (gain, sea, rain,
 /// sidelobe suppression). Payload starts with a variant byte.
 pub(crate) const CMD_GAIN_VARIANT: u8 = 0x06;

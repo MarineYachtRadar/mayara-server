@@ -17,7 +17,7 @@ use super::protocol::{
     CMD_USE_MODE, COMMAND_FACTORY_DEFAULTS, COMMAND_STAY_ON_A, GAIN_VARIANT_GAIN,
     GAIN_VARIANT_RAIN, GAIN_VARIANT_SEA, GAIN_VARIANT_SIDELOBE, INSTALL_TAG_ANTENNA_HEIGHT,
     INSTALL_TAG_ANTENNA_OFFSET, REQUEST_STATE_BATCH, REQUEST_STATE_PROPERTIES, SEA_AUTO_HARBOR,
-    SEA_AUTO_MANUAL, control_opcode,
+    SEA_AUTO_MANUAL, control_opcode, opposite_bearing_alignment,
 };
 
 // Last byte of the HALO sea clutter command: which of the three things the
@@ -206,6 +206,12 @@ impl Command {
 
     fn mod_deci_degrees(a: i32) -> i32 {
         (a + 7200) % 3600
+    }
+
+    fn bearing_alignment_command(deci_degrees: i32) -> ControlCommand {
+        ControlCommand::BearingAlignment {
+            deci_degrees: opposite_bearing_alignment(deci_degrees) as i16,
+        }
     }
 
     /// The BR24/3G/4G sea clutter command. On auto it carries the automatic
@@ -440,9 +446,7 @@ impl CommandSender for Command {
                 cmd = ControlCommand::Range { decimeters }.to_bytes()?;
             }
             ControlId::BearingAlignment => {
-                let deci_degrees: i16 = Self::mod_deci_degrees(deci_value) as i16;
-
-                cmd = ControlCommand::BearingAlignment { deci_degrees }.to_bytes()?;
+                cmd = Self::bearing_alignment_command(deci_value).to_bytes()?;
             }
             ControlId::Gain => {
                 cmd = ControlCommand::GainStyle(GainCommand::Gain {
@@ -641,6 +645,22 @@ mod tests {
 
     fn encoded(frames: &[ControlCommand]) -> Vec<Vec<u8>> {
         frames.iter().map(|f| f.to_bytes().unwrap()).collect()
+    }
+
+    /// The radar counts the alignment the other way round from mayara, within
+    /// one turn.
+    #[test]
+    fn bearing_alignment_goes_out_the_other_way_round() {
+        for (tenths, expected) in [
+            (0, [0x05, 0xc1, 0x00, 0x00]),
+            (50, [0x05, 0xc1, 0xde, 0x0d]),
+            (-50, [0x05, 0xc1, 0x32, 0x00]),
+            (1800, [0x05, 0xc1, 0x08, 0x07]),
+            (-1800, [0x05, 0xc1, 0x08, 0x07]),
+        ] {
+            let frame = Command::bearing_alignment_command(tenths);
+            assert_eq!(frame.to_bytes().unwrap(), expected, "{tenths}");
+        }
     }
 
     /// Restore defaults reaches a HALO as its plotter sends it: the factory
