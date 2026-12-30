@@ -1123,15 +1123,21 @@ impl RadarInfo {
         self.static_background
     }
 
-    /// Give the legend the layout a recording was made with.
-    pub(crate) fn set_static_background(&mut self, layout: StaticBackgroundLayout) {
-        self.static_background = layout;
+    /// Give the legend the layout a recording was made with: the targets mode
+    /// tells whether it has history colors.
+    pub(crate) fn set_recorded_layout(
+        &mut self,
+        targets: TargetMode,
+        static_background: StaticBackgroundLayout,
+    ) {
+        self.targets = targets;
+        self.static_background = static_background;
         self.legend = build_legend(
             &self.targets,
             self.doppler_levels,
             self.has_rain_class,
             self.pixel_values,
-            layout,
+            static_background,
         );
     }
 

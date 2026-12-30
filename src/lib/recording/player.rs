@@ -211,7 +211,7 @@ fn playback_controls(
 /// palette slots (see fix(furuno): rebuild wire-to-legend LUT after legend
 /// reshape).
 fn shape_legend(info: &mut RadarInfo, identity: &RecordingIdentity) {
-    info.set_static_background(identity.static_background());
+    info.set_recorded_layout(identity.targets.clone(), identity.static_background());
     if identity.doppler_levels > 0 {
         info.set_doppler_levels(identity.doppler_levels);
     }
@@ -607,7 +607,7 @@ mod tests {
     #[test]
     fn a_recording_plays_with_the_legend_it_was_made_with() {
         const HISTORY: usize = 32;
-        for options in [&[][..], &["--stationary"][..]] {
+        for options in [&[][..], &["--stationary"][..], &["--targets", "none"][..]] {
             let of = |layout| doppler_and_history(layout, options);
             assert_eq!(of(""), (17, 19 + HISTORY), "an older one");
             assert_eq!(of(r#", "staticBackground": "absent""#), (16, 18 + HISTORY));
