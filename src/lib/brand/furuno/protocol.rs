@@ -954,7 +954,7 @@ pub(crate) const HEADING_ADJUST_FULL_TURN: i32 = 3600;
 /// positive alignment, where a Garmin does for a negative one, as mayara's
 /// control has it.
 pub(crate) fn opposite_heading_adjust(tenths: i32) -> i32 {
-    (-tenths).rem_euclid(HEADING_ADJUST_FULL_TURN)
+    (-(tenths % HEADING_ADJUST_FULL_TURN)).rem_euclid(HEADING_ADJUST_FULL_TURN)
 }
 
 /// The `$SEC` channel that leaves the choice to the radar.
@@ -967,6 +967,14 @@ pub(crate) const TX_CHANNEL_MAX: i32 = 3;
 mod tests {
     use super::*;
     use crate::util::decode_head;
+
+    /// A command far beyond a turn ends up at the limits of an i32.
+    #[test]
+    fn a_heading_adjust_of_any_size_is_turned_round() {
+        for (tenths, expected) in [(0, 0), (50, 3550), (-50, 50), (3650, 3550), (i32::MIN, 848)] {
+            assert_eq!(opposite_heading_adjust(tenths), expected, "{tenths}");
+        }
+    }
 
     /// Statute miles count the nautical mile steps, 1/16 included, and
     /// kiloyards the kilometre steps, which have no 1/16.
