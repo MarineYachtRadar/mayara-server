@@ -32,17 +32,8 @@ const MAX_MAPS: usize = 4;
 const FULL: f32 = u16::MAX as f32;
 const FIXED: u16 = (FIXED_SHARE * FULL) as u16;
 
-/// What a tracked target asks of the map around it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Hold {
-    /// Its vessel came from elsewhere: do not learn it as fixed where it
-    /// stops, or its track would be lost there.
-    Unlearned,
-    /// The user acquired it where it lies: show it to tracking, fixed or not.
-    Visible,
-}
-
-/// The water around one tracked target, as seen from the radar.
+/// The water around one tracked target, as seen from the radar, and what the
+/// target asks of the map there.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HeldSpot {
     /// True bearing in radians
@@ -51,7 +42,11 @@ pub struct HeldSpot {
     pub distance: f64,
     /// Radius in meters
     pub radius: f64,
-    pub hold: Hold,
+    /// Its vessel came from elsewhere: do not learn it as fixed where it
+    /// stops, or its track would be lost there.
+    pub unlearned: bool,
+    /// The user acquired it: show it to tracking, fixed or not.
+    pub visible: bool,
 }
 
 impl HeldSpot {
@@ -176,10 +171,10 @@ impl FixedEchoes {
 
         let true_bearing = spoke.bearing.map(|b| f64::from(b) / spokes as f64 * TAU);
         let sample_m = f64::from(spoke.range) / spoke_len as f64;
-        let is_held = |sample: usize, hold: Hold| {
+        let is_held = |sample: usize, asks: fn(&HeldSpot) -> bool| {
             true_bearing.is_some_and(|b| {
                 held.iter()
-                    .any(|spot| spot.hold == hold && spot.covers(b, sample as f64 * sample_m))
+                    .any(|spot| asks(spot) && spot.covers(b, sample as f64 * sample_m))
             })
         };
 
@@ -187,14 +182,14 @@ impl FixedEchoes {
             for (sample, value) in seen.data.iter_mut().enumerate() {
                 if *value >= strong_return
                     && map.is_fixed(bearing, sample)
-                    && !is_held(sample, Hold::Visible)
+                    && !is_held(sample, |spot| spot.visible)
                 {
                     *value = 0;
                 }
             }
         }
         map.learn(bearing, spoke.time.unwrap_or_default(), |sample| {
-            (!is_held(sample, Hold::Unlearned)).then(|| spoke.data[sample] >= strong_return)
+            (!is_held(sample, |spot| spot.unlearned)).then(|| spoke.data[sample] >= strong_return)
         });
         seen
     }
@@ -334,12 +329,27 @@ mod tests {
         assert_eq!(rig.sweep(&[(50, 15)])[50], 0, "kept meanwhile");
     }
 
-    fn spot(distance: f64, hold: Hold) -> HeldSpot {
+    fn spot(distance: f64) -> HeldSpot {
         HeldSpot {
             bearing: PI / 2.0,
             distance,
             radius: 50.0,
-            hold,
+            unlearned: false,
+            visible: false,
+        }
+    }
+
+    fn unlearned(distance: f64) -> HeldSpot {
+        HeldSpot {
+            unlearned: true,
+            ..spot(distance)
+        }
+    }
+
+    fn visible(distance: f64) -> HeldSpot {
+        HeldSpot {
+            visible: true,
+            ..spot(distance)
         }
     }
 
@@ -347,7 +357,7 @@ mod tests {
     fn a_tracked_vessel_that_stops_is_not_learned() {
         let mut rig = Rig::new();
         rig.sweeps(LEARN_SWEEPS + 1, &[(40, 15)]);
-        rig.held = vec![spot(500.0, Hold::Unlearned)];
+        rig.held = vec![unlearned(500.0)];
         rig.sweeps(2 * LEARN_SWEEPS, &[(40, 15), (50, 15)]);
         let seen = rig.sweep(&[(40, 15), (50, 15)]);
         assert_eq!((seen[40], seen[50]), (0, 15), "the quay stays hidden");
@@ -361,7 +371,7 @@ mod tests {
     fn a_fixed_echo_the_user_acquired_is_visible() {
         let mut rig = Rig::new();
         rig.sweeps(LEARN_SWEEPS + 1, &[(40, 15), (50, 15)]);
-        rig.held = vec![spot(500.0, Hold::Visible)];
+        rig.held = vec![visible(500.0)];
         let seen = rig.sweep(&[(40, 15), (50, 15)]);
         assert_eq!((seen[40], seen[50]), (0, 15));
     }
@@ -370,7 +380,7 @@ mod tests {
     fn a_held_spot_reaches_across_north() {
         let north = HeldSpot {
             bearing: 0.01,
-            ..spot(1000.0, Hold::Visible)
+            ..spot(1000.0)
         };
         assert!(north.covers(TAU - 0.02, 1000.0));
         assert!(!north.covers(TAU - 0.1, 1000.0));
