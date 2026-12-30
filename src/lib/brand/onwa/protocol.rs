@@ -52,9 +52,11 @@ pub(crate) const DEVICE_ADDRESS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::BROA
 pub(crate) const SPOKES: usize = 3600;
 const SPOKE_HEADER_LEN: usize = 4;
 const WIRE_SAMPLES: usize = 996;
-/// The radar's spoke reaches three times the selected range; the chartplotter
-/// draws the rest only in the screen corners. Only the selected range is kept.
-pub(crate) const SPOKE_LEN: usize = WIRE_SAMPLES / 3;
+/// Samples to the selected range, all that is kept of a spoke. It reaches a
+/// little over three times as far; the chartplotter draws the rest only in the
+/// screen corners. Seiwa's plotter divides the range by the same number, and a
+/// third of the spoke instead put a KRA-1009's echoes about 4% too close.
+pub(crate) const SPOKE_LEN: usize = 320;
 /// The radar sends 8-bit samples; halved to leave room for history colours.
 pub(crate) const PIXEL_VALUES: u8 = 128;
 
@@ -425,7 +427,7 @@ mod tests {
         p.extend_from_slice(&[7; WIRE_SAMPLES]);
         let spoke = parse_spoke(&p).unwrap();
         assert_eq!(spoke.angle, 1054);
-        assert_eq!(spoke.samples.len(), 332, "the selected range only");
+        assert_eq!(spoke.samples.len(), 320, "the selected range only");
 
         p[1] = 0x0e; // angle 3614 is past a full turn
         assert!(parse_spoke(&p).is_none());
