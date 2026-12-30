@@ -487,6 +487,8 @@ class PPI {
   }
 
   #setZoneInner(zone, distance) {
+    // A zone never set before has both edges at zero
+    zone.endDistance = Math.max(zone.endDistance, MIN_ZONE_DEPTH_M);
     zone.startDistance = Math.max(0, Math.min(distance, zone.endDistance - MIN_ZONE_DEPTH_M));
   }
 

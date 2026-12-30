@@ -44,8 +44,9 @@ import {
   isPlaybackRadar,
   wsBase,
 } from "./api.js";
-import { setZoneEditMode, setZoneCreateMode, setRectCreateMode, setSectorEditMode, updateZoneForEditing, updateRectForEditing } from "./viewer.js";
+import { setZoneEditMode, setZoneCreateMode, setRectCreateMode, setSectorEditMode, updateZoneForEditing, updateRectForEditing, updateSectorForEditing } from "./viewer.js";
 import { SpokeProcessingMode } from "./spoke_processor.js";
+import { OpenEdit } from "./open-edit.js";
 import { localView, refusesChanges } from "./local-view.js";
 import { TRACKING_CONTROLS, blockedTrackingActions, trackingUnavailableReason, zoneEnabledChecked } from "./tracking.js";
 
@@ -417,31 +418,23 @@ const SelectValue = (id, name, validValues, descriptions) => {
   );
 };
 
-// The zone, sector or rectangle being edited, as `{ save, cancel }`
-let openEdit = null;
+// The zone, sector or rectangle being edited
+const openEdit = new OpenEdit();
 
 function openedEdit(save, cancel) {
-  openEdit = { save, cancel };
+  openEdit.open(save, cancel);
   // The Edit button would otherwise take the Enter that means Save
   document.activeElement?.blur();
 }
 
-function closedEdit(cancel) {
-  if (openEdit?.cancel === cancel) openEdit = null;
-}
-
 /** Save what is being edited. Returns whether anything was. */
 function saveOpenEdit() {
-  const edit = openEdit;
-  edit?.save();
-  return edit !== null;
+  return openEdit.save();
 }
 
 /** Leave what is being edited as it was. Returns whether anything was. */
 function cancelOpenEdit() {
-  const edit = openEdit;
-  edit?.cancel();
-  return edit !== null;
+  return openEdit.cancel();
 }
 
 // Enter and Escape in a field or on a checkbox of an edit section. On a
@@ -488,6 +481,7 @@ const SectorValue = (id, name, control) => {
   }
 
   function enterEditMode() {
+    openedEdit(saveSector, exitEditMode);
     const container = document.getElementById(`myr_${id}`);
     const displaySection = container.querySelector(".myr_sector_display");
     const editSection = container.querySelector(".myr_sector_edit");
@@ -503,10 +497,30 @@ const SectorValue = (id, name, control) => {
 
     displaySection.style.display = "none";
     editSection.style.display = "block";
-    openedEdit(saveSector, exitEditMode);
 
     // Enable drag handles on the viewer
     setSectorEditMode(id, true, onDragEnd);
+
+    // Initialize sector preview, also for a sector that is switched off
+    updateSectorPreview();
+  }
+
+  function updateSectorPreview() {
+    const startDeg = parseFloat(document.getElementById(`${prefix}_edit_start`)?.value) || 0;
+    const endDeg = parseFloat(document.getElementById(`${prefix}_edit_end`)?.value) || 0;
+    updateSectorForEditing(id, {
+      startAngle: (startDeg * Math.PI) / 180,
+      endAngle: (endDeg * Math.PI) / 180,
+    });
+  }
+
+  // Show the sector as the server has it
+  function drawSavedSector() {
+    const cv = myr_control_values[id] || {};
+    updateSectorForEditing(
+      id,
+      cv.enabled ? { startAngle: cv.value ?? 0, endAngle: cv.endValue ?? 0 } : null
+    );
   }
 
   function exitEditMode() {
@@ -516,10 +530,11 @@ const SectorValue = (id, name, control) => {
 
     displaySection.style.display = "block";
     editSection.style.display = "none";
-    closedEdit(exitEditMode);
+    openEdit.closed(exitEditMode);
 
     // Disable drag handles on the viewer
     setSectorEditMode(id, false);
+    drawSavedSector();
   }
 
   function saveSector() {
@@ -592,6 +607,7 @@ const SectorValue = (id, name, control) => {
             max: max,
             step: control.stepValue ?? 1,
             value: 0,
+            oninput: updateSectorPreview,
           })
         ),
         div(
@@ -604,6 +620,7 @@ const SectorValue = (id, name, control) => {
             max: max,
             step: control.stepValue ?? 1,
             value: 0,
+            oninput: updateSectorPreview,
           })
         )
       ),
@@ -754,6 +771,7 @@ const ZoneValue = (id, name, control) => {
   }
 
   function enterEditMode() {
+    openedEdit(saveZone, exitEditMode);
     const container = document.getElementById(`myr_${id}`);
     const displaySection = container.querySelector(".myr_zone_display");
     const editSection = container.querySelector(".myr_zone_edit");
@@ -771,7 +789,6 @@ const ZoneValue = (id, name, control) => {
 
     displaySection.style.display = "none";
     editSection.style.display = "block";
-    openedEdit(saveZone, exitEditMode);
 
     // Enable drag handles on the viewer
     setZoneEditMode(id, true, onDragEnd, onDragMove);
@@ -787,9 +804,10 @@ const ZoneValue = (id, name, control) => {
 
     displaySection.style.display = "block";
     editSection.style.display = "none";
-    closedEdit(exitEditMode);
+    openEdit.closed(exitEditMode);
 
-    // Disable drag handles on the viewer
+    // Disable drawing and drag handles on the viewer
+    setZoneCreateMode(id, false);
     setZoneEditMode(id, false);
     drawSavedZone();
   }
@@ -1089,6 +1107,7 @@ const RectValue = (id, name, control) => {
   }
 
   function enterEditMode() {
+    openedEdit(saveRect, exitEditMode);
     const container = document.getElementById(`myr_${id}`);
     const displaySection = container.querySelector(".myr_rect_display");
     const editSection = container.querySelector(".myr_rect_edit");
@@ -1103,7 +1122,6 @@ const RectValue = (id, name, control) => {
 
     displaySection.style.display = "none";
     editSection.style.display = "block";
-    openedEdit(saveRect, exitEditMode);
 
     updateRectPreview();
   }
@@ -1115,7 +1133,7 @@ const RectValue = (id, name, control) => {
 
     displaySection.style.display = "block";
     editSection.style.display = "none";
-    closedEdit(exitEditMode);
+    openEdit.closed(exitEditMode);
 
     setRectCreateMode(id, false);
 
@@ -1340,6 +1358,8 @@ function updateRectUI(id, control, cv) {
 function buildControls() {
   let controlsEl = document.getElementById("myr_controls");
   if (!controlsEl) return;
+  // Its fields go with the old controls, and the new ones start at zero
+  cancelOpenEdit();
   controlsEl.innerHTML = "";
 
   // First, collect all controls and sort by id

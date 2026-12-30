@@ -186,6 +186,15 @@ test("The edges of a guard zone cannot cross", () => {
   assert.equal(zone.endDistance, 50);
 });
 
+test("A guard zone never set before gets a depth from the first key", () => {
+  const ppi = pictureOf900m();
+  const zone = { startAngle: 0, endAngle: 0, startDistance: 0, endDistance: 0 };
+  ppi.guardZones[0] = zone;
+  ppi.setEditingZone(0);
+  ppi.nudgeEditedCorner(0, -10);
+  assert.deepEqual([zone.startDistance, zone.endDistance], [0, 50]);
+});
+
 test("The arrow keys turn the sides of a no-transmit sector", () => {
   const ppi = pictureOf900m();
   const sector = { startAngle: 0, endAngle: 1 };

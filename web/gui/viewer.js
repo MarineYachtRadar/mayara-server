@@ -7,6 +7,7 @@ export {
   setSectorEditMode,
   updateZoneForEditing,
   updateRectForEditing,
+  updateSectorForEditing,
 };
 
 import {
@@ -2105,9 +2106,13 @@ function createHamburgerMenu() {
     if (controller) {
       controller.classList.add("myr_controller_open");
       // The keys work on the first slider without clicking it
-      [...controller.querySelectorAll("input")]
-        .find((input) => isSlider(input) && !input.disabled && input.offsetParent !== null)
-        ?.focus({ preventScroll: true });
+      const slider = [...controller.querySelectorAll("input")].find(
+        (input) => isSlider(input) && !input.disabled && input.offsetParent !== null
+      );
+      if (slider) {
+        scrollPanelTo(controller, slider);
+        slider.focus({ preventScroll: true });
+      }
     }
   });
 
@@ -2122,6 +2127,15 @@ function createHamburgerMenu() {
   }
 
   container.appendChild(hamburgerBtn);
+}
+
+// Bring an element of the controls panel into its view. The browser's own
+// scrolling would also move the page, as the panel is still sliding in.
+function scrollPanelTo(panel, element) {
+  const view = panel.getBoundingClientRect();
+  const box = element.getBoundingClientRect();
+  if (box.top >= view.top && box.bottom <= view.bottom) return;
+  panel.scrollTop += box.top - view.top - (view.height - box.height) / 2;
 }
 
 function closeControls() {
@@ -2663,17 +2677,26 @@ function setSectorEditMode(controlId, editing, onDragEnd = null) {
     return;
   }
 
-  let sectorIndex = null;
-  const match = controlId.match(/noTransmitSector(\d)/);
-  if (match) {
-    sectorIndex = parseInt(match[1]) - 1;
-  }
-
-  if (sectorIndex === null || sectorIndex < 0 || sectorIndex > 3) return;
+  const sectorIndex = noTransmitSectorIndex(controlId);
+  if (sectorIndex === null) return;
 
   const wrappedCallback = onDragEnd
     ? (index, sector) => onDragEnd(sector)
     : null;
 
   ppi.setEditingSector(sectorIndex, wrappedCallback);
+}
+
+/**
+ * Update a sector's angles for live preview during editing.
+ */
+function updateSectorForEditing(controlId, sector) {
+  const sectorIndex = noTransmitSectorIndex(controlId);
+  if (!ppi || sectorIndex === null) return;
+  ppi.setNoTransmitSector(sectorIndex, sector);
+}
+
+function noTransmitSectorIndex(controlId) {
+  const match = controlId.match(/^noTransmitSector([1-4])$/);
+  return match ? parseInt(match[1]) - 1 : null;
 }

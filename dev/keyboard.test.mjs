@@ -220,3 +220,18 @@ test("Escape on a slider that did not move sends nothing", () => {
   press("Escape");
   assert.deepEqual(log, ["close"]);
 });
+
+test("Escape does not send a manual value to a slider switched to automatic", () => {
+  const { element, log, press } = slider("40");
+  const toggle = { checked: false };
+  element.parentNode = { querySelector: () => toggle };
+  press("ArrowUp");
+  element.value = "41";
+
+  toggle.checked = true;
+  element.value = "0";
+  press("ArrowUp");
+  element.value = "1";
+  press("Escape");
+  assert.deepEqual(log, [["change", "0"], "close"]);
+});

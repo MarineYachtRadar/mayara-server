@@ -239,6 +239,13 @@ function isSlider(element) {
   return element?.tagName === "INPUT" && element.type === "range";
 }
 
+// What a slider's value stands for: with the auto mode of its setting on, the
+// same slider can be the adjustment to it, with other bounds
+function sliderMode(slider) {
+  const auto = slider.parentNode?.querySelector(".myr_auto_toggle")?.checked ?? false;
+  return `${auto} ${slider.min} ${slider.max}`;
+}
+
 /**
  * Enter and Escape on a slider. The browser itself moves a slider with the
  * arrow keys, and every step is sent to the radar, so Escape has to send the
@@ -248,6 +255,7 @@ class SliderKeys {
   #close;
   #slider = null;
   #oldValue = null;
+  #mode = null;
 
   constructor(close) {
     this.#close = close;
@@ -255,11 +263,19 @@ class SliderKeys {
 
   focus(element) {
     this.#slider = isSlider(element) ? element : null;
+    this.#remember();
+  }
+
+  #remember() {
     this.#oldValue = this.#slider?.value;
+    this.#mode = this.#slider && sliderMode(this.#slider);
   }
 
   keyDown(event) {
     if (!this.#slider || event.target !== this.#slider) return;
+    // The radar can switch the setting between manual and automatic, and the
+    // old value means nothing in the other mode
+    if (sliderMode(this.#slider) !== this.#mode) this.#remember();
     if (event.key === "Escape") {
       if (this.#slider.value !== this.#oldValue) {
         this.#slider.value = this.#oldValue;
