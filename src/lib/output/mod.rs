@@ -11,7 +11,7 @@
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -182,12 +182,17 @@ const SECOND_RANGE_FOLLOWS: Duration = Duration::from_secs(2);
 pub(crate) struct SecondRangeFollows {
     /// Counts the requests, so one that was overtaken knows.
     latest: Arc<AtomicU64>,
+    /// Whether the latest request was to transmit.
+    to_transmit: AtomicBool,
 }
 
 impl SecondRangeFollows {
-    /// The second range is not to follow what was last asked after all.
-    fn forget(&self) {
-        self.latest.fetch_add(1, Ordering::Relaxed);
+    /// The second range is not to follow into transmit after all. A standby
+    /// it is to follow into stands.
+    fn forget_transmit(&self) {
+        if self.to_transmit.load(Ordering::Relaxed) {
+            self.latest.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn follow(
@@ -197,6 +202,8 @@ impl SecondRangeFollows {
         power: Power,
         reply_tx: tokio::sync::mpsc::Sender<ControlValue>,
     ) {
+        self.to_transmit
+            .store(power == Power::Transmit, Ordering::Relaxed);
         let latest = self.latest.clone();
         let request = latest.fetch_add(1, Ordering::Relaxed) + 1;
         let overtaken = move || latest.load(Ordering::Relaxed) != request;

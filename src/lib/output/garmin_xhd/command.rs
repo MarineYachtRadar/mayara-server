@@ -154,6 +154,10 @@ fn handle(
         shared.both_ranges.store(both, Ordering::Relaxed);
         shared.plotter.heard();
         log::debug!("Garmin xHD command: 0x{message_id:04x} -> both ranges {both}");
+        if !both {
+            // The second range may still be waiting for the first.
+            shared.second_follows.forget_transmit();
+        }
         match (shared.controls.get_status(), both) {
             (Some(Power::Transmit), true) => set_power(second, Power::Transmit, reply_tx),
             (Some(Power::Transmit), false) => set_power(second, Power::Standby, reply_tx),
@@ -164,8 +168,6 @@ fn handle(
                 Power::Transmit,
                 reply_tx.clone(),
             ),
-            // The second range was to transmit once the first does.
-            (Some(Power::Preparing), false) => shared.second_follows.forget(),
             _ => {}
         }
         shared.echo(datagram.to_vec());
@@ -790,6 +792,61 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
         assert!(second_updates.try_recv().is_err(), "left in standby");
+    }
+
+    /// One range asked for just as the radar starts to transmit: the second
+    /// range is stood down, and what was waiting must not start it again.
+    #[tokio::test(start_paused = true)]
+    async fn one_range_asked_for_as_the_radar_transmits_stands_the_second_down() {
+        use crate::output::garmin_xhd::tests::shared_with_two_ranges;
+
+        let (shared, second, _echo_rx) = shared_with_two_ranges();
+        let mut second_updates = second.control_update_subscribe();
+        shared.both_ranges.store(true, Ordering::Relaxed);
+
+        command(&shared, &packet_u8(MSG_TRANSMIT_MODE, 1));
+        shared
+            .controls
+            .set(&ControlId::Power, Power::Transmit as u32 as f64, None)
+            .unwrap();
+        command(&shared, &packet_u8(MSG_RANGE_MODE, 0));
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+        let asked = second_updates.try_recv().expect("stood down");
+        assert_eq!(
+            asked.control_value.value,
+            Some(json!(Power::Standby as u32 as f64))
+        );
+        assert!(second_updates.try_recv().is_err(), "and left there");
+    }
+
+    /// A standby the second range is to follow stands when one range is
+    /// asked for meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn one_range_asked_for_keeps_a_standby_the_second_is_to_follow() {
+        use crate::output::garmin_xhd::tests::shared_with_two_ranges;
+
+        let (shared, second, _echo_rx) = shared_with_two_ranges();
+        let mut second_updates = second.control_update_subscribe();
+        let set = |controls: &crate::radar::settings::SharedControls, power: Power| {
+            controls
+                .set(&ControlId::Power, power as u32 as f64, None)
+                .unwrap();
+        };
+        shared.both_ranges.store(true, Ordering::Relaxed);
+        set(&second, Power::Transmit);
+        set(&shared.controls, Power::Preparing);
+
+        command(&shared, &packet_u8(MSG_TRANSMIT_MODE, 0));
+        command(&shared, &packet_u8(MSG_RANGE_MODE, 0));
+        set(&shared.controls, Power::Standby);
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+
+        let asked = second_updates.try_recv().expect("stood down");
+        assert_eq!(
+            asked.control_value.value,
+            Some(json!(Power::Standby as u32 as f64))
+        );
     }
 
     /// Which ranges are shown is in the one byte the command carries.
