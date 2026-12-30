@@ -2,10 +2,11 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { KeyMover, PictureKeys, elementTakesKey } from "../web/gui/keyboard.js";
+import { KeyMover, PictureKeys, SliderKeys, elementTakesKey } from "../web/gui/keyboard.js";
 
 const ACTIONS = [
-  "select",
+  "enter",
+  "space",
   "drop",
   "nextMarker",
   "escape",
@@ -68,8 +69,8 @@ test("Two held keys move diagonally, opposite ones cancel out", () => {
 
 test("Each key does what the list says", () => {
   const expected = {
-    Enter: "select",
-    " ": "select",
+    Enter: "enter",
+    " ": "space",
     Delete: "drop",
     Backspace: "drop",
     m: "nextMarker",
@@ -185,4 +186,52 @@ test("A focused field, slider or button gets its keys instead of the picture", (
     keys.keyDown(event, { tagName: "BODY" }, 0);
     assert.equal(log.length, 1, name);
   }
+});
+
+// A slider that just got the keyboard, and what its keys lead to
+function slider(value) {
+  const log = [];
+  const element = {
+    tagName: "INPUT",
+    type: "range",
+    value,
+    dispatchEvent: (event) => log.push([event.type, element.value]),
+  };
+  const keys = new SliderKeys(() => log.push("close"));
+  keys.focus(element);
+  return { element, log, press: (name) => keys.keyDown(key(name, { target: element })) };
+}
+
+test("Enter keeps a slider's value and Escape sends the old one", () => {
+  const kept = slider("40");
+  kept.element.value = "55";
+  kept.press("Enter");
+  assert.deepEqual(kept.log, ["close"]);
+
+  const undone = slider("40");
+  undone.element.value = "55";
+  undone.press("Escape");
+  assert.deepEqual(undone.log, [["change", "40"], "close"]);
+});
+
+test("Escape on a slider that did not move sends nothing", () => {
+  const { log, press } = slider("40");
+  press("ArrowUp");
+  press("Escape");
+  assert.deepEqual(log, ["close"]);
+});
+
+test("Escape does not send a manual value to a slider switched to automatic", () => {
+  const { element, log, press } = slider("40");
+  const toggle = { checked: false };
+  element.parentNode = { querySelector: () => toggle };
+  press("ArrowUp");
+  element.value = "41";
+
+  toggle.checked = true;
+  element.value = "0";
+  press("ArrowUp");
+  element.value = "1";
+  press("Escape");
+  assert.deepEqual(log, [["change", "0"], "close"]);
 });

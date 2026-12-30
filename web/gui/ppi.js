@@ -66,6 +66,9 @@ const NORTH_UP_MAX_FILL_FRACTION = 1 / 32;
 // K heading takes over so overlays keep tracking the boat's yaw.
 const RADAR_HEADING_FRESH_MS = 5000;
 
+// The least a guard zone reaches from its inner to its outer edge, in metres
+const MIN_ZONE_DEPTH_M = 50;
+
 // The keyboard cursor: a cross with an open middle, so the echo under it stays
 // visible. Pixels from its centre.
 const CURSOR_GAP = 4;
@@ -74,8 +77,8 @@ const CURSOR_ARM = 13;
 // How near the cursor a target counts as being at it, in pixels
 const CURSOR_REACH = 12;
 
-// How far one pixel's worth of an arrow key turns an EBL
-const EBL_RADIANS_PER_PIXEL = (0.5 / 3) * (Math.PI / 180);
+// How far one pixel's worth of an arrow key turns an EBL or the side of a zone
+const KEY_RADIANS_PER_PIXEL = (0.5 / 3) * (Math.PI / 180);
 
 // Consecutive spokes without any usable heading before north-up gives up
 // and auto-reverts to head-up. In north-up a heading-less spoke cannot be
@@ -331,6 +334,10 @@ class PPI {
     this.onVrmEblChange = null; // Callback: (markers) => void (for persistence)
     this._vrmEblDrag = null;    // { index, mode: 'ring'|'line'|'point', startBearing, startDistance }
 
+    // Corner of the zone or sector being edited that the arrow keys move:
+    // "start", "end", or null until they are used
+    this.editedCorner = null;
+
     // Marker the arrow keys adjust, or null
     this.adjustingVrmEbl = null;
 
@@ -431,9 +438,69 @@ class PPI {
     // No further than the picture reaches, unless it is already beyond that
     const limit = Math.max(marker.distance, Math.hypot(this.width, this.height) * metersPerPixel);
     marker.distance = Math.min(Math.max(0, marker.distance - y * metersPerPixel), limit);
-    marker.bearing = this.#normalizeAngle(marker.bearing + x * EBL_RADIANS_PER_PIXEL);
+    marker.bearing = this.#normalizeAngle(marker.bearing + x * KEY_RADIANS_PER_PIXEL);
     this.#drawOverlay();
     if (this.onVrmEblChange) this.onVrmEblChange(this.vrmEbl);
+  }
+
+  // ============================================================
+  // Editing a zone or sector with the arrow keys
+  // ============================================================
+
+  /** Whether a guard zone or no-transmit sector is being edited */
+  get editingShape() {
+    return this.editingZoneIndex !== null || this.editingSectorIndex !== null;
+  }
+
+  /** Have the arrow keys move the other corner */
+  switchEditedCorner() {
+    this.editedCorner = this.editedCorner === "start" ? "end" : "start";
+    this.#drawOverlay();
+  }
+
+  /**
+   * Move a corner of the zone or sector being edited: `x` pixels' worth
+   * clockwise and `y` pixels inwards. The start corner is at the inner edge
+   * of a zone and the end corner at its outer edge.
+   */
+  nudgeEditedCorner(x, y) {
+    this.editedCorner ??= "start";
+    const atStart = this.editedCorner === "start";
+    const zone = this.guardZones[this.editingZoneIndex];
+    const shape = zone ?? this.noTransmitSectors[this.editingSectorIndex];
+    if (!shape || !(this.range > 0)) return;
+
+    const side = atStart ? "startAngle" : "endAngle";
+    shape[side] = this.#normalizeAngle(shape[side] + x * KEY_RADIANS_PER_PIXEL);
+    if (zone) {
+      const outwards = (-y * this.range) / this.beam_length;
+      if (atStart) {
+        this.#setZoneInner(zone, zone.startDistance + outwards);
+      } else {
+        this.#setZoneOuter(zone, zone.endDistance + outwards);
+      }
+      this.onZoneDragEnd?.(this.editingZoneIndex, zone);
+    } else {
+      this.onSectorDragEnd?.(this.editingSectorIndex, shape);
+    }
+    this.#drawOverlay();
+  }
+
+  #setZoneInner(zone, distance) {
+    // A zone never set before has both edges at zero
+    zone.endDistance = Math.max(zone.endDistance, MIN_ZONE_DEPTH_M);
+    zone.startDistance = Math.max(0, Math.min(distance, zone.endDistance - MIN_ZONE_DEPTH_M));
+  }
+
+  #setZoneOuter(zone, distance) {
+    zone.endDistance = Math.max(distance, zone.startDistance + MIN_ZONE_DEPTH_M);
+  }
+
+  // Whether the arrow keys move this drag handle
+  #isHandleEdited(name) {
+    if (this.editedCorner === "start") return name === "startAngle" || name === "innerDist";
+    if (this.editedCorner === "end") return name === "endAngle" || name === "outerDist";
+    return false;
   }
 
   // ============================================================
@@ -867,6 +934,7 @@ class PPI {
     this.editingZoneIndex = index;
     this.onZoneDragEnd = onDragEnd;
     this.onZoneDragMove = onDragMove;
+    this.editedCorner = null;
     this.dragState = null;
     this.hoveredHandle = null;
 
@@ -877,6 +945,7 @@ class PPI {
   setEditingSector(index, onDragEnd = null) {
     this.editingSectorIndex = index;
     this.onSectorDragEnd = onDragEnd;
+    this.editedCorner = null;
     this.dragState = null;
     this.hoveredHandle = null;
 
@@ -3073,16 +3142,10 @@ class PPI {
         zone.endAngle = radarCoords.angle;
         break;
       case "innerDist":
-        zone.startDistance = Math.max(0, radarCoords.distance);
-        if (zone.startDistance > zone.endDistance - 50) {
-          zone.startDistance = zone.endDistance - 50;
-        }
+        this.#setZoneInner(zone, radarCoords.distance);
         break;
       case "outerDist":
-        zone.endDistance = Math.max(50, radarCoords.distance);
-        if (zone.endDistance < zone.startDistance + 50) {
-          zone.endDistance = zone.startDistance + 50;
-        }
+        this.#setZoneOuter(zone, radarCoords.distance);
         break;
     }
 
@@ -3277,7 +3340,7 @@ class PPI {
       ctx.beginPath();
       ctx.arc(pos.x, pos.y, handleRadius, 0, 2 * Math.PI);
 
-      if (isDragging) {
+      if (isDragging || this.#isHandleEdited(name)) {
         ctx.fillStyle = "rgba(255, 255, 255, 0.9)";
       } else if (isHovered) {
         ctx.fillStyle = "rgba(255, 255, 255, 0.7)";
@@ -3338,7 +3401,7 @@ class PPI {
       ctx.beginPath();
       ctx.arc(pos.x, pos.y, handleRadius, 0, 2 * Math.PI);
 
-      if (isDragging) {
+      if (isDragging || this.#isHandleEdited(name)) {
         ctx.fillStyle = "rgba(255, 255, 255, 0.9)";
       } else if (isHovered) {
         ctx.fillStyle = "rgba(255, 255, 255, 0.7)";

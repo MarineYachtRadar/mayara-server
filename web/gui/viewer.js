@@ -7,6 +7,7 @@ export {
   setSectorEditMode,
   updateZoneForEditing,
   updateRectForEditing,
+  updateSectorForEditing,
 };
 
 import {
@@ -24,6 +25,9 @@ import {
   isAcquireTargetMode,
   acquireTargetAtPosition,
   dropTarget,
+  saveOpenEdit,
+  cancelOpenEdit,
+  isBeingEdited,
   isPlaybackMode,
 } from "./control.js";
 import {
@@ -40,7 +44,7 @@ import "./vendor/protobuf.min.js";
 import { WebGPURenderer } from "./render_webgpu.js";
 import { WebGLRenderer } from "./render_webgl.js";
 import { PPI } from "./ppi.js";
-import { KEY_HELP, PictureKeys } from "./keyboard.js";
+import { KEY_HELP, PictureKeys, SliderKeys, isSlider } from "./keyboard.js";
 import { localView } from "./local-view.js";
 import { SpokeBacklog, ClockReader, dropLateSpokes } from "./spoke-backlog.js";
 import { TargetDataBoxes } from "./data-boxes.js";
@@ -1859,16 +1863,28 @@ function setupPictureKeys() {
     blocked: () =>
       document.querySelector("dialog[open], .myr_tour, .myr_radar_menu_open") !== null,
     move: (x, y) => {
-      if (ppi.adjustingVrmEbl !== null) {
+      if (ppi.editingShape) {
+        ppi.nudgeEditedCorner(x, y);
+      } else if (ppi.adjustingVrmEbl !== null) {
         ppi.nudgeVrmEbl(x, y);
       } else {
         ppi.moveCursor(x, y, mouse);
       }
     },
-    select: selectAtCursor,
+    enter: () => {
+      if (!saveOpenEdit()) selectAtCursor();
+    },
+    space: () => {
+      if (ppi.editingShape) {
+        ppi.switchEditedCorner();
+      } else {
+        selectAtCursor();
+      }
+    },
     drop: dropAtCursor,
     nextMarker: adjustNextVrmEbl,
     escape: () => {
+      if (cancelOpenEdit()) return;
       if (ppi.adjustingVrmEbl !== null) {
         ppi.adjustVrmEbl(null);
       } else {
@@ -1974,14 +1990,21 @@ function showKeyHelp() {
   title.className = "myr_key_help_title";
   title.textContent = "Keyboard";
 
-  const list = document.createElement("dl");
-  list.className = "myr_key_help_list";
-  for (const [key, meaning] of KEY_HELP) {
-    const dt = document.createElement("dt");
-    dt.textContent = key;
-    const dd = document.createElement("dd");
-    dd.textContent = meaning;
-    list.append(dt, dd);
+  dialog.append(title);
+  for (const [where, keys] of KEY_HELP) {
+    const heading = document.createElement("h3");
+    heading.className = "myr_key_help_where";
+    heading.textContent = where;
+    const list = document.createElement("dl");
+    list.className = "myr_key_help_list";
+    for (const [key, meaning] of keys) {
+      const dt = document.createElement("dt");
+      dt.textContent = key;
+      const dd = document.createElement("dd");
+      dd.textContent = meaning;
+      list.append(dt, dd);
+    }
+    dialog.append(heading, list);
   }
 
   const close = document.createElement("button");
@@ -1990,7 +2013,7 @@ function showKeyHelp() {
   close.textContent = "Close";
   close.addEventListener("click", () => dialog.close());
 
-  dialog.append(title, list, close);
+  dialog.append(close);
   dialog.addEventListener("close", () => dialog.remove());
   document.body.appendChild(dialog);
   dialog.showModal();
@@ -2083,23 +2106,47 @@ function createHamburgerMenu() {
   hamburgerBtn.addEventListener("click", () => {
     if (controller) {
       controller.classList.add("myr_controller_open");
+      // The keys work on the first slider without clicking it
+      const slider = [...controller.querySelectorAll("input")].find(
+        (input) => isSlider(input) && !input.disabled && input.offsetParent !== null
+      );
+      if (slider) {
+        scrollPanelTo(controller, slider);
+        slider.focus({ preventScroll: true });
+      }
     }
   });
 
-  // Close controls panel
   if (closeBtn) {
-    closeBtn.addEventListener("click", () => {
-      if (controller) {
-        controller.classList.remove("myr_controller_open");
-        // A slider that keeps the keyboard would go on changing out of sight
-        if (controller.contains(document.activeElement)) {
-          document.activeElement.blur();
-        }
-      }
-    });
+    closeBtn.addEventListener("click", closeControls);
+  }
+
+  if (controller) {
+    const sliderKeys = new SliderKeys(closeControls);
+    controller.addEventListener("focusin", (event) => sliderKeys.focus(event.target));
+    controller.addEventListener("keydown", (event) => sliderKeys.keyDown(event));
   }
 
   container.appendChild(hamburgerBtn);
+}
+
+// Bring an element of the controls panel into its view. The browser's own
+// scrolling would also move the page, as the panel is still sliding in.
+function scrollPanelTo(panel, element) {
+  const view = panel.getBoundingClientRect();
+  const box = element.getBoundingClientRect();
+  if (box.top >= view.top && box.bottom <= view.bottom) return;
+  panel.scrollTop += box.top - view.top - (view.height - box.height) / 2;
+}
+
+function closeControls() {
+  const controller = document.getElementById("myr_controller");
+  if (!controller) return;
+  controller.classList.remove("myr_controller_open");
+  // A slider that keeps the keyboard would go on changing out of sight
+  if (controller.contains(document.activeElement)) {
+    document.activeElement.blur();
+  }
 }
 
 // Check WebGPU availability
@@ -2357,6 +2404,9 @@ function controlUpdate(controlId, value) {
     updatePowerLozenge(powerState);
   } else if (controlId === "userName") {
     updatePowerLozenge(undefined, value.value);
+  } else if (isBeingEdited(controlId)) {
+    // The picture keeps the shape the user is moving. Leaving the editor draws
+    // the latest from the server.
   } else if (controlId === "guardZone1") {
     if (ppi) {
       ppi.setGuardZone(0, parseGuardZone(value));
@@ -2631,17 +2681,26 @@ function setSectorEditMode(controlId, editing, onDragEnd = null) {
     return;
   }
 
-  let sectorIndex = null;
-  const match = controlId.match(/noTransmitSector(\d)/);
-  if (match) {
-    sectorIndex = parseInt(match[1]) - 1;
-  }
-
-  if (sectorIndex === null || sectorIndex < 0 || sectorIndex > 3) return;
+  const sectorIndex = noTransmitSectorIndex(controlId);
+  if (sectorIndex === null) return;
 
   const wrappedCallback = onDragEnd
     ? (index, sector) => onDragEnd(sector)
     : null;
 
   ppi.setEditingSector(sectorIndex, wrappedCallback);
+}
+
+/**
+ * Update a sector's angles for live preview during editing.
+ */
+function updateSectorForEditing(controlId, sector) {
+  const sectorIndex = noTransmitSectorIndex(controlId);
+  if (!ppi || sectorIndex === null) return;
+  ppi.setNoTransmitSector(sectorIndex, sector);
+}
+
+function noTransmitSectorIndex(controlId) {
+  const match = controlId.match(/^noTransmitSector([1-4])$/);
+  return match ? parseInt(match[1]) - 1 : null;
 }
