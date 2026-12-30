@@ -62,6 +62,7 @@ const VOYAGE: rig::Voyage = rig::Voyage {
     in_view_deg: Some((160.0, 326.0)),
     delay_from_under_way: false,
     fixed_heading_deg: Some(245.0),
+    stationary: false,
 };
 
 /// Plays the recording with `configure` applied to the radar once it is

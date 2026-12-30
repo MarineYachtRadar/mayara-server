@@ -68,6 +68,7 @@ const SCENARIO: rig::Voyage = rig::Voyage {
     in_view_deg: None,
     delay_from_under_way: false,
     fixed_heading_deg: None,
+    stationary: false,
 };
 
 /// Runs the scenario with `configure` applied to the radar before its first

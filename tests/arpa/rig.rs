@@ -56,6 +56,8 @@ pub(crate) struct Voyage {
     /// The bow's true bearing on a radar that stands still and sends no
     /// heading with its spokes.
     pub fixed_heading_deg: Option<f64>,
+    /// Whether the radar stands on shore (`--stationary`).
+    pub stationary: bool,
 }
 
 /// How far an AIS track is extrapolated past its last report.
@@ -142,6 +144,7 @@ fn replay_args(pcap: &Path, voyage: &Voyage, own: &[NavFix]) -> Cli {
         static_position: voyage
             .fixed_heading_deg
             .map(|heading| vec![own[0].lat, own[0].lon, heading]),
+        stationary: voyage.stationary,
         // Ends the session once the capture has played.
         pcap_max_time: Some(u32::MAX),
         ..test_args()

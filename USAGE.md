@@ -132,6 +132,11 @@ the server to accept IP-based SNI or point Mayara at an on-LAN instance.
 | `--stationary`                        | Shore-based radar mode (no vessel motion)               |
 | `--static-position <LAT> <LON> <HDG>` | Fixed position: latitude, longitude, heading in degrees |
 
+With `--stationary`, mayara learns where land, buoys and moored vessels are and keeps them out of
+ARPA target tracking. This takes about five minutes after the radar starts transmitting, and again
+for each range you use for the first time. A moored vessel becomes a target once it leaves; to track
+a fixed echo anyway, acquire it by hand.
+
 ### Operation Modes
 
 | Option          | Description                                          |

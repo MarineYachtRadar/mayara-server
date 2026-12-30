@@ -12,6 +12,7 @@ use super::manager::GUARD_ZONE_COUNT;
 use super::motion::{ImmMotionModel, MotionModel};
 use super::{METERS_PER_DEGREE_LATITUDE, PositionCovariance, meters_per_degree_longitude};
 use crate::radar::GeoPosition;
+use crate::radar::fixed_echoes::HeldSpot;
 
 /// Number of revolutions without update before a target is marked as lost
 pub(super) const LOST_REVOLUTION_COUNT: u64 = 3;
@@ -165,6 +166,19 @@ const SAME_SWEEP_MS: u64 = 500;
 /// A confirmed target's turn is judged only over a leg at least this many
 /// standard deviations of the echo's position long.
 const MIN_TURN_LEG_SIGMAS: f64 = 2.0;
+
+/// How far a target must have come, in meters and in times its own size, to
+/// be known for a vessel that was under way. The echo of a moored one wanders
+/// by a part of its size.
+const MIN_TRAVEL_M: f64 = 100.0;
+const MIN_TRAVEL_SIZES: f64 = 2.0;
+
+/// How far beyond its echo a target holds the water, for the echo wanders.
+const HOLD_MARGIN_M: f64 = 30.0;
+
+/// The farthest a target holds the water around it: an echo that has merged
+/// with a quay's must not hold the quay.
+const MAX_HOLD_M: f64 = 150.0;
 
 /// A target is gated by its own speed from this many echoes on. Until then
 /// its next echo may lie anywhere ARPA Max Speed could have taken it, which
@@ -365,6 +379,7 @@ struct Motion {
     doppler_updates: u32,
     status: TargetStatus,
     confirmed: bool,
+    has_travelled: bool,
     last_radar_key: String,
     last_radar_position: Option<GeoPosition>,
 }
@@ -395,6 +410,11 @@ pub struct ActiveTarget {
     pub id: u64,
     /// Current position
     pub position: GeoPosition,
+    /// Where the target was first seen
+    first_position: GeoPosition,
+    /// Whether it has been tracked well away from there: a vessel, not a
+    /// moored one or a buoy whose echo wanders
+    has_travelled: bool,
     /// Previous position (for initial COG calculation)
     prev_position: Option<GeoPosition>,
     /// The last [`MIN_UPDATES_FOR_TRACKING`] fixes until the target is
@@ -483,6 +503,8 @@ impl ActiveTarget {
         ActiveTarget {
             id,
             position: candidate.position,
+            first_position: candidate.position,
+            has_travelled: false,
             prev_position: Some(candidate.position), // Store for first COG calculation
             fixes: VecDeque::from([Fix::new(candidate)]),
             size_meters: candidate.size_meters,
@@ -531,6 +553,7 @@ impl ActiveTarget {
             doppler_updates: self.doppler_updates,
             status: self.status,
             confirmed: self.confirmed,
+            has_travelled: self.has_travelled,
             last_radar_key: self.last_radar_key.clone(),
             last_radar_position: self.last_radar_position,
         }
@@ -549,6 +572,7 @@ impl ActiveTarget {
         self.doppler_updates = motion.doppler_updates;
         self.status = motion.status;
         self.confirmed = motion.confirmed;
+        self.has_travelled = motion.has_travelled;
         self.last_radar_key = motion.last_radar_key;
         self.last_radar_position = motion.last_radar_position;
     }
@@ -589,6 +613,7 @@ impl ActiveTarget {
                 self.status = TargetStatus::Tracking;
                 self.confirmed = true;
                 self.fixes.clear();
+                self.note_travel();
             }
             before
         } else {
@@ -699,7 +724,38 @@ impl ActiveTarget {
             self.status = TargetStatus::Acquiring;
         }
 
+        self.note_travel();
+
         true
+    }
+
+    fn note_travel(&mut self) {
+        self.has_travelled |= self.confirmed
+            && calculate_distance(&self.first_position, &self.position)
+                > MIN_TRAVEL_M.max(MIN_TRAVEL_SIZES * self.size_meters);
+    }
+
+    /// The water this target holds in the map of fixed echoes, seen from
+    /// `radar_position`.
+    pub(super) fn held_spot(&self, radar_position: &GeoPosition) -> Option<HeldSpot> {
+        if self.status == TargetStatus::Lost || !(self.has_travelled || self.is_manual) {
+            return None;
+        }
+        // Until its first echo a manual target lies where the user clicked,
+        // which may be well beside the echo that was meant
+        let awaits_echo = self.is_manual && self.update_count == 1;
+        let radius = if awaits_echo {
+            MAX_HOLD_M
+        } else {
+            (self.size_meters / 2.0 + HOLD_MARGIN_M).min(MAX_HOLD_M)
+        };
+        Some(HeldSpot {
+            bearing: calculate_bearing(radar_position, &self.position),
+            distance: calculate_distance(radar_position, &self.position),
+            radius,
+            unlearned: self.has_travelled,
+            visible: self.is_manual,
+        })
     }
 
     /// Whether the target moves like one object. A confirmed target has shown
@@ -1900,6 +1956,88 @@ mod tests {
             let stray = &results[if stray_first { 0 } else { 1 }];
             assert_eq!(matches!(stray, ProcessResult::Ignored), !stray_first);
         }
+    }
+
+    /// The target of a guard zone, or of a click, that made `step_m` a sweep
+    /// northwards, 2 km north of the radar.
+    fn target_moving(step_m: f64, zone: u8) -> ActiveTarget {
+        let candidate = |i: u64| {
+            let mut c = make_candidate_at(2000.0 + step_m * i as f64, 0.0, 1000 + i * 3000);
+            c.source = CandidateSource::GuardZone(zone);
+            c
+        };
+        let mut target = ActiveTarget::new(1, &candidate(0));
+        for i in 1..20 {
+            target.update(&candidate(i));
+        }
+        target
+    }
+
+    #[test]
+    fn a_target_that_came_from_elsewhere_holds_the_water_it_lies_in() {
+        let radar = GeoPosition::new(52.0, 4.0);
+        let target = target_moving(15.0, 1);
+        let spot = target.held_spot(&radar).expect("it travelled");
+        assert!(spot.unlearned && !spot.visible);
+        assert!((spot.distance - (2000.0 + 19.0 * 15.0)).abs() < 5.0);
+
+        let acquired_by_hand = target_moving(15.0, 0).held_spot(&radar).unwrap();
+        assert!(acquired_by_hand.unlearned && acquired_by_hand.visible);
+    }
+
+    #[test]
+    fn a_target_lying_still_holds_no_water_unless_the_user_acquired_it() {
+        let radar = GeoPosition::new(52.0, 4.0);
+        assert_eq!(target_moving(0.0, 1).held_spot(&radar), None);
+        let spot = target_moving(0.0, 0).held_spot(&radar).unwrap();
+        assert!(spot.visible && !spot.unlearned);
+    }
+
+    #[test]
+    fn a_click_holds_more_water_until_its_first_echo() {
+        let radar = GeoPosition::new(52.0, 4.0);
+        let mut click = make_candidate_at(2000.0, 0.0, 1000);
+        click.source = CandidateSource::GuardZone(0);
+        let mut target = ActiveTarget::new(1, &click);
+        assert_eq!(target.held_spot(&radar).unwrap().radius, MAX_HOLD_M);
+
+        assert!(target.take(&make_candidate_at(2060.0, 0.0, 3500), 0.5));
+        let spot = target.held_spot(&radar).unwrap();
+        assert_eq!(spot.radius, target.size_meters / 2.0 + HOLD_MARGIN_M);
+    }
+
+    #[test]
+    fn a_target_has_not_travelled_by_an_echo_that_a_better_one_replaced() {
+        let mut target = target_moving(0.0, 1);
+        assert!(target.confirmed);
+        assert!(target.take(&make_candidate_at(2110.0, 0.0, 61_000), 0.9));
+        assert!(target.has_travelled);
+        assert!(target.take(&make_candidate_at(2090.0, 0.0, 61_040), 0.5));
+        assert!(!target.has_travelled);
+    }
+
+    #[test]
+    fn a_target_has_travelled_by_the_echo_that_replaced_its_confirming_one() {
+        let echo = |range: f64, time: u64| make_candidate_at(range, 0.0, time);
+        let sweeps = u64::from(MIN_UPDATES_FOR_TRACKING) - 1;
+        let mut target = ActiveTarget::new(1, &echo(2000.0, 1000));
+        for i in 1..sweeps {
+            assert!(target.take(&echo(2000.0 + 15.0 * i as f64, 1000 + i * 3000), 0.0));
+        }
+        let time = 1000 + sweeps * 3000;
+        assert!(target.take(&echo(2000.0 + 15.0 * sweeps as f64, time), 0.9));
+        assert!(target.confirmed && !target.has_travelled);
+
+        // Too far ahead to confirm the target by itself
+        assert!(target.take(&echo(2160.0, time + 40), 0.5));
+        assert!(target.confirmed && target.has_travelled);
+    }
+
+    #[test]
+    fn a_lost_target_holds_no_water() {
+        let mut target = target_moving(15.0, 1);
+        target.status = TargetStatus::Lost;
+        assert_eq!(target.held_spot(&GeoPosition::new(52.0, 4.0)), None);
     }
 
     #[test]
