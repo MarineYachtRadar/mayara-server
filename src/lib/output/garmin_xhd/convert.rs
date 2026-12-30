@@ -23,7 +23,7 @@ use crate::output::stream::SpokeEncoder;
 use crate::protos::RadarMessage::radar_message::Spoke;
 use crate::radar::{Legend, RadarInfo};
 
-use super::Shared;
+use super::{RANGE_B, RangeIds, Shared};
 
 /// The ranges an xHD offers, in meters: 1/8 NM to 48 NM. The plotter picks
 /// what it shows from this list, so the emulated radar has to speak it too.
@@ -112,6 +112,8 @@ fn motionscope_table(legend: &Legend) -> [u8; 256] {
 /// Turns mayara spokes into xHD spoke packets.
 pub(super) struct XhdEncoder {
     shared: Arc<Shared>,
+    /// Which of the radar's ranges this is the picture of.
+    ids: &'static RangeIds,
     spokes_per_revolution: u64,
     intensity: [u8; 256],
     /// What [`Self::intensity`] is for a radar shown with MotionScope, while
@@ -121,9 +123,15 @@ pub(super) struct XhdEncoder {
 }
 
 impl XhdEncoder {
-    pub(super) fn new(shared: Arc<Shared>, spokes_per_revolution: u16, legend: &Legend) -> Self {
+    pub(super) fn new(
+        shared: Arc<Shared>,
+        ids: &'static RangeIds,
+        spokes_per_revolution: u16,
+        legend: &Legend,
+    ) -> Self {
         let mut encoder = Self {
             shared,
+            ids,
             spokes_per_revolution: 1,
             intensity: [0; 256],
             below_motionscope: [0; 256],
@@ -138,7 +146,9 @@ impl XhdEncoder {
         self.intensity = intensity_table(legend);
         self.below_motionscope = below_motionscope_table(legend);
         self.motionscope = motionscope_table(legend);
-        self.shared.settle_doppler(legend);
+        if let Some(range) = self.shared.range(self.ids) {
+            range.settle_doppler(legend);
+        }
     }
 }
 
@@ -148,12 +158,22 @@ impl SpokeEncoder for XhdEncoder {
     }
 
     fn encode(&mut self, spoke: &Spoke, out: &mut VecDeque<Vec<u8>>) {
+        let both_ranges = self.shared.both_ranges();
+        let second = std::ptr::eq(self.ids, &RANGE_B);
+        // The plotter draws the second range only while it asked for it.
+        if second && !both_ranges {
+            return;
+        }
+        let Some(range) = self.shared.range(self.ids) else {
+            return;
+        };
+
         // The modulo also wraps an angle beyond a revolution — a radar that
         // reports more than it claims, or one whose spoke count changed
         // under us — before it is narrowed.
         let angle = (spoke.angle as u64 * ANGLE_UNITS_PER_REVOLUTION / self.spokes_per_revolution
             % ANGLE_UNITS_PER_REVOLUTION) as u16;
-        let table = match (self.shared.has_doppler(), self.shared.doppler_on()) {
+        let table = match (range.has_doppler(), range.doppler_on()) {
             (true, true) => &self.motionscope,
             (true, false) => &self.below_motionscope,
             (false, _) => &self.intensity,
@@ -162,10 +182,23 @@ impl SpokeEncoder for XhdEncoder {
         out.push_back(spoke_packet(
             angle,
             &samples,
-            self.shared.range_m(),
+            range.range_m(),
             spoke.range,
+            SpokeRange {
+                second,
+                both_ranges,
+            },
         ));
     }
+}
+
+/// Which range a spoke is of, as its header says it.
+#[derive(Clone, Copy, Default)]
+struct SpokeRange {
+    second: bool,
+    /// Whether the radar is sending both ranges. A Fantom sets this on the
+    /// spokes of either range.
+    both_ranges: bool,
 }
 
 /// Build one `0x0998` spoke packet.
@@ -184,15 +217,21 @@ impl SpokeEncoder for XhdEncoder {
 ///   [14] u16 fill_2              0
 ///   [16] u32 range_meters        range the plotter displays
 ///   [20] u32 display_meters      distance the samples cover
-///   [24] u8  range_indicator     0 = range A
-///   [25] u8  dual_range          0
+///   [24] u8  range_indicator     0 = range A, 1 = range B
+///   [25] u8  dual_range          1 while both ranges are sent
 ///   [26] u16 scan_length_bytes_s sample count
 ///   [28] u16 fills_4             0x0108
 ///   [30] u32 scan_length_bytes_i sample count again
 ///   [34] u16 fills_5             0
 ///   [36] u8  line_data[]
 /// ```
-fn spoke_packet(angle: u16, samples: &[u8], range_m: u32, display_m: u32) -> Vec<u8> {
+fn spoke_packet(
+    angle: u16,
+    samples: &[u8],
+    range_m: u32,
+    display_m: u32,
+    range: SpokeRange,
+) -> Vec<u8> {
     let payload_len = (SPOKE_HEADER_SIZE - 8 + samples.len()) as u32;
     let mut packet = Vec::with_capacity(SPOKE_HEADER_SIZE + samples.len());
 
@@ -204,8 +243,8 @@ fn spoke_packet(angle: u16, samples: &[u8], range_m: u32, display_m: u32) -> Vec
     packet.extend_from_slice(&0u16.to_le_bytes()); // fill_2
     packet.extend_from_slice(&range_m.to_le_bytes());
     packet.extend_from_slice(&display_m.to_le_bytes());
-    packet.push(0); // range_indicator: range A
-    packet.push(0); // dual_range
+    packet.push(u8::from(range.second));
+    packet.push(u8::from(range.both_ranges));
     packet.extend_from_slice(&(samples.len() as u16).to_le_bytes());
     packet.extend_from_slice(&FILLS_4.to_le_bytes());
     packet.extend_from_slice(&(samples.len() as u32).to_le_bytes());
@@ -225,7 +264,12 @@ mod tests {
     fn encoder(spokes_per_revolution: u16) -> XhdEncoder {
         let (shared, _echo_rx) = Shared::new(controls());
         let legend = default_legend(&TargetMode::None, 0, false, 16);
-        XhdEncoder::new(Arc::new(shared), spokes_per_revolution, &legend)
+        XhdEncoder::new(
+            Arc::new(shared),
+            &crate::output::garmin_xhd::RANGE_A,
+            spokes_per_revolution,
+            &legend,
+        )
     }
 
     /// An encoder for a radar with 16 echo strengths and `levels` levels of
@@ -239,7 +283,15 @@ mod tests {
             .set(&ControlId::Doppler, doppler_mode, None)
             .unwrap();
         let legend = default_legend(&TargetMode::None, levels, false, 16);
-        (XhdEncoder::new(Arc::new(shared), 1440, &legend), legend)
+        (
+            XhdEncoder::new(
+                Arc::new(shared),
+                &crate::output::garmin_xhd::RANGE_A,
+                1440,
+                &legend,
+            ),
+            legend,
+        )
     }
 
     fn samples(encoder: &mut XhdEncoder, data: &[u8]) -> Vec<u8> {
@@ -313,6 +365,40 @@ mod tests {
         let sent = samples(&mut encoder, &data);
         assert_eq!(sent.len(), MAX_SAMPLES);
         assert_eq!(sent[MAX_SAMPLES / 2], DOPPLER_APPROACHING_START);
+    }
+
+    /// The spokes of a radar's two ranges go out on one address, told apart
+    /// by their header, and the second range only while the plotter shows it.
+    #[test]
+    fn the_second_range_is_sent_while_the_plotter_asks_for_both() {
+        use crate::output::garmin_xhd::tests::shared_with_two_ranges;
+        use crate::output::garmin_xhd::{RANGE_A, RANGE_B};
+        use std::sync::atomic::Ordering;
+
+        const RANGE_INDICATOR: usize = 24;
+        const DUAL_RANGE: usize = 25;
+
+        let (shared, second_controls, _echo_rx) = shared_with_two_ranges();
+        second_controls.set(&ControlId::Range, 926., None).unwrap();
+        let shared = Arc::new(shared);
+        let legend = default_legend(&TargetMode::None, 0, false, 16);
+        let mut first = XhdEncoder::new(shared.clone(), &RANGE_A, 1440, &legend);
+        let mut second = XhdEncoder::new(shared.clone(), &RANGE_B, 1440, &legend);
+        let spoke = spoke(0, 926, &[15; 8]);
+
+        let mut out = VecDeque::new();
+        second.encode(&spoke, &mut out);
+        assert!(out.is_empty(), "one range asked for");
+        let packet = encode(&mut first, &spoke);
+        assert_eq!((packet[RANGE_INDICATOR], packet[DUAL_RANGE]), (0, 0));
+
+        shared.both_ranges.store(true, Ordering::Relaxed);
+        let packet = encode(&mut first, &spoke);
+        assert_eq!((packet[RANGE_INDICATOR], packet[DUAL_RANGE]), (0, 1));
+        let packet = encode(&mut second, &spoke);
+        assert_eq!((packet[RANGE_INDICATOR], packet[DUAL_RANGE]), (1, 1));
+        let range_m = u32::from_le_bytes(packet[16..20].try_into().unwrap());
+        assert_eq!(range_m, 926, "the second range's own range");
     }
 
     fn spoke(angle: u32, range: u32, data: &[u8]) -> Spoke {

@@ -15,13 +15,13 @@ use tokio_graceful_shutdown::SubsystemHandle;
 
 use crate::brand::garmin::capabilities::{GarminCapabilities, cap};
 use crate::brand::garmin::protocol::*;
-use crate::radar::settings::{ControlId, SharedControls};
+use crate::radar::settings::ControlId;
 use crate::radar::{Power, RadarError};
 
 use super::convert::XHD_RANGES_M;
 use super::{
-    GAIN_MODE_AUTO, GAIN_MODE_MANUAL, SEA_MODE_AUTO, SEA_MODE_MANUAL, SEA_MODE_OFF, Shared, packet,
-    packet_u8, packet_u16, packet_u32,
+    GAIN_MODE_AUTO, GAIN_MODE_MANUAL, Range, SEA_MODE_AUTO, SEA_MODE_MANUAL, SEA_MODE_OFF, Shared,
+    packet, packet_u8, packet_u16, packet_u32,
 };
 
 /// Interval between full state broadcasts.
@@ -91,9 +91,6 @@ const STATUS_C: u8 = 0;
 const SCAN_TYPE_SINGLE: u8 = 1;
 const SCAN_TYPE_B: u8 = 0;
 const SCAN_TYPE_C: u8 = 0;
-
-/// Range mode: single range.
-const RANGE_MODE_SINGLE: u8 = 0;
 
 /// Automatic frequency control, which the emulated radar leaves on and offers
 /// no way to change.
@@ -181,24 +178,6 @@ fn reports(shared: &Shared) -> Vec<Vec<u8>> {
         _ => NO_STATE_CHANGE_PENDING,
     };
 
-    let gain_auto = shared.control_auto(ControlId::Gain);
-    let gain = percent_to_wire(shared.control(ControlId::Gain));
-
-    let sea_auto = shared.control_auto(ControlId::Sea);
-    let sea = percent_to_wire(shared.control(ControlId::Sea));
-    let sea_mode = if sea_auto {
-        SEA_MODE_AUTO
-    } else if sea > 0 {
-        SEA_MODE_MANUAL
-    } else {
-        SEA_MODE_OFF
-    };
-
-    // Rain filtering is on or off on an xHD, with no automatic mode. A radar
-    // without such a switch has it off when it is set to filter nothing.
-    let rain = percent_to_wire(shared.control(ControlId::Rain));
-    let rain_mode = u8::from(shared.control_enabled(ControlId::Rain).unwrap_or(rain > 0));
-
     let mut reports = vec![
         packet_u8(MSG_SCANNER_STATE, scanner_state),
         packet_u32(MSG_STATE_CHANGE, state_change),
@@ -207,23 +186,7 @@ fn reports(shared: &Shared) -> Vec<Vec<u8>> {
         packet_u8(MSG_SCAN_TYPE, SCAN_TYPE_SINGLE),
         packet_u8(MSG_SCAN_TYPE_B, SCAN_TYPE_B),
         packet_u8(MSG_SCAN_TYPE_C, SCAN_TYPE_C),
-        packet_u8(MSG_RANGE_MODE, RANGE_MODE_SINGLE),
-        packet_u32(MSG_RANGE_A, shared.range_m()),
-        packet_u32(MSG_RANGE_B, RANGE_B_M),
-        packet_u8(
-            MSG_RANGE_A_GAIN_MODE,
-            if gain_auto {
-                GAIN_MODE_AUTO
-            } else {
-                GAIN_MODE_MANUAL
-            },
-        ),
-        packet_u16(MSG_RANGE_A_GAIN, gain),
-        packet_u8(MSG_RANGE_A_SEA_MODE, sea_mode),
-        packet_u16(MSG_RANGE_A_SEA_GAIN, sea),
-        packet_u8(MSG_RANGE_A_SEA_STATE, OFF),
-        packet_u8(MSG_RANGE_A_RAIN_MODE, rain_mode),
-        packet_u16(MSG_RANGE_A_RAIN_GAIN, rain),
+        packet_u8(MSG_RANGE_MODE, u8::from(shared.both_ranges())),
         packet_u8(MSG_DITHER_MODE, DITHER_OFF),
         packet_u8(MSG_NOISE_BLANKER, NOISE_BLANKER_OFF),
         // The source radar applies its own bearing alignment before it hands
@@ -254,12 +217,52 @@ fn reports(shared: &Shared) -> Vec<Vec<u8>> {
         capability_report(shared),
         range_table(),
     ];
+    reports.extend(range_reports(shared.first()));
+    match shared.second() {
+        Some(second) => reports.extend(range_reports(second)),
+        // The field still has to carry something on a radar with one range.
+        None => reports.push(packet_u32(MSG_RANGE_B, RANGE_B_M)),
+    }
+    reports
+}
+
+/// The settings of one range.
+fn range_reports(range: Range) -> Vec<Vec<u8>> {
+    let ids = range.ids;
+    let gain_mode = if range.control_auto(ControlId::Gain) {
+        GAIN_MODE_AUTO
+    } else {
+        GAIN_MODE_MANUAL
+    };
+    let gain = percent_to_wire(range.control(ControlId::Gain));
+
+    let sea = percent_to_wire(range.control(ControlId::Sea));
+    let sea_mode = if range.control_auto(ControlId::Sea) {
+        SEA_MODE_AUTO
+    } else if sea > 0 {
+        SEA_MODE_MANUAL
+    } else {
+        SEA_MODE_OFF
+    };
+
+    // Rain filtering is on or off on an xHD, with no automatic mode. A radar
+    // without such a switch has it off when it is set to filter nothing.
+    let rain = percent_to_wire(range.control(ControlId::Rain));
+    let rain_mode = u8::from(range.control_enabled(ControlId::Rain).unwrap_or(rain > 0));
+
+    let mut reports = vec![
+        packet_u32(ids.range, range.range_m()),
+        packet_u8(ids.gain_mode, gain_mode),
+        packet_u16(ids.gain, gain),
+        packet_u8(ids.sea_mode, sea_mode),
+        packet_u16(ids.sea_gain, sea),
+        packet_u8(ids.sea_state, OFF),
+        packet_u8(ids.rain_mode, rain_mode),
+        packet_u16(ids.rain_gain, rain),
+    ];
     // An xHD has no MotionScope and reports none.
-    if shared.has_doppler() {
-        reports.push(packet_u8(
-            MSG_RANGE_A_DOPPLER_MODE,
-            u8::from(shared.doppler_on()),
-        ));
+    if range.has_doppler() {
+        reports.push(packet_u8(ids.doppler_mode, u8::from(range.doppler_on())));
     }
     reports
 }
@@ -271,8 +274,7 @@ fn percent_to_wire(percent: Option<f64>) -> u16 {
 
 /// The `0x09B1` capability bitmap of the emulated radar, as five 64-bit words.
 fn capability_report(shared: &Shared) -> Vec<u8> {
-    let capabilities = emulated_capabilities(&shared.controls, shared.has_doppler());
-    packet(MSG_CAPABILITY, &capabilities.to_body())
+    packet(MSG_CAPABILITY, &emulated_capabilities(shared).to_body())
 }
 
 /// What the emulated radar claims it can do: the class bits, plus one bit per
@@ -285,59 +287,79 @@ fn capability_report(shared: &Shared) -> Vec<u8> {
 /// bridge forwards but never claims `GAIN_GROUP` for is a knob the plotter
 /// will not send.
 ///
-/// Notably absent is the Range B block: the bridge presents a single range
-/// whatever the source radar can do. The GMR xHD in
-/// `radar-recordings/garmin/garmin_xhd.pcap` claims dual range even though it
-/// has none — the MFD appears to set that whole word unconditionally — and a
-/// display that believes it offers a second range no spoke ever arrives on.
+/// The Range B block is claimed for a radar that has a second range, and
+/// with it the switch between one range and two. The GMR xHD in
+/// `radar-recordings/garmin/garmin_xhd.pcap` claims dual range even though
+/// it has none — the MFD appears to set that whole word unconditionally —
+/// and a display that believes it offers a second range no spoke ever
+/// arrives on.
 ///
 /// `QUICK_ADJUST_PANEL` is left clear for a different reason: which control
 /// each of its three slots adjusts is not known, and a slot guessed wrong is a
 /// slider that moves the wrong setting.
-fn emulated_capabilities(controls: &SharedControls, has_doppler: bool) -> GarminCapabilities {
+fn emulated_capabilities(shared: &Shared) -> GarminCapabilities {
     let mut bits = CLASS_CAPABILITIES.to_vec();
+    let first = shared.first();
+    let second = shared.second();
 
+    // What the two ranges share. They are ranges of one radar, so what the
+    // first has, the second has.
+    let controls = first.controls;
     if controls.contains_key(&ControlId::Power) {
         bits.push(cap::TRANSMIT_MODE);
     }
+    if controls.contains_key(&ControlId::Gain) {
+        bits.push(cap::GAIN_GROUP);
+    }
+    if controls.contains_key(&ControlId::Sea) {
+        bits.push(cap::SEA_GROUP);
+    }
+    if controls.contains_key(&ControlId::Rain) {
+        bits.push(cap::RAIN_GROUP);
+    }
+    if first.has_doppler() {
+        bits.extend([cap::DOPPLER_GROUP_A, cap::DOPPLER_GROUP_B]);
+    }
+    if second.is_some() {
+        bits.push(cap::RANGE_MODE_TOGGLE);
+    }
+
+    for range in [Some(first), second].into_iter().flatten() {
+        range_capabilities(range, &mut bits);
+    }
+    GarminCapabilities::from_bits(&bits)
+}
+
+/// The bits of the controls of one range.
+fn range_capabilities(range: Range, bits: &mut Vec<u32>) {
+    let ids = range.ids;
+    let controls = range.controls;
     if controls.contains_key(&ControlId::Range) {
-        bits.push(cap::RANGE_A);
+        bits.push(ids.cap_range);
     }
     if let Some(gain) = controls.get(&ControlId::Gain) {
-        bits.extend([cap::GAIN_GROUP, cap::RANGE_A_GAIN]);
+        bits.push(ids.cap_gain);
         // The gain mode command is the one that switches to automatic; a
         // radar that only knows one mode has no use for it.
         if gain.has_auto() {
-            bits.push(cap::RANGE_A_GAIN_MODE);
+            bits.push(ids.cap_gain_mode);
         }
     }
     // Sea clutter mode carries off and manual as well as automatic, so it is
     // claimed whether or not the source radar has an automatic mode.
     if controls.contains_key(&ControlId::Sea) {
-        bits.extend([cap::SEA_GROUP, cap::RANGE_A_SEA_MODE, cap::RANGE_A_SEA_GAIN]);
+        bits.extend([ids.cap_sea_mode, ids.cap_sea_gain]);
     }
-    // Without `RANGE_A_RAIN_CONTROL` a GPSMAP still shows the rain On/Off
+    // Without the rain control bit a GPSMAP still shows the rain On/Off
     // button, but sends nothing when it is pressed.
     if controls.contains_key(&ControlId::Rain) {
-        bits.extend([
-            cap::RAIN_GROUP,
-            cap::RANGE_A_RAIN_CONTROL,
-            cap::RANGE_A_RAIN_MODE,
-            cap::RANGE_A_RAIN_GAIN,
-        ]);
+        bits.extend([ids.cap_rain_control, ids.cap_rain_mode, ids.cap_rain_gain]);
     }
-
     // MotionScope. Its sensitivity is left unclaimed: no other radar has a
     // setting that means the same.
-    if has_doppler {
-        bits.extend([
-            cap::DOPPLER_GROUP_A,
-            cap::DOPPLER_GROUP_B,
-            cap::DOPPLER_RANGE_A,
-        ]);
+    if range.has_doppler() {
+        bits.push(ids.cap_doppler);
     }
-
-    GarminCapabilities::from_bits(&bits)
 }
 
 /// The `0x09B2` range table: a version/length header, an entry count, and the
@@ -361,6 +383,7 @@ mod tests {
     use super::*;
     use crate::brand::garmin::range_table;
     use crate::output::garmin_xhd::tests::{controls, controls_with, controls_with_rain_switch};
+    use crate::radar::settings::SharedControls;
 
     /// The payload of one report, by message id.
     fn report_of(reports: &[Vec<u8>], message_id: u32) -> Vec<u8> {
@@ -537,7 +560,7 @@ mod tests {
         use crate::output::garmin_xhd::tests::{controls_with_doppler, shared_with_doppler};
 
         let (shared, _echo_rx) = shared_with_doppler();
-        let reported = super::emulated_capabilities(&shared.controls, shared.has_doppler());
+        let reported = super::emulated_capabilities(&shared);
 
         // A HALO 20 has the Doppler control but no Doppler.
         assert!(!claimed(controls_with_doppler()).has(cap::DOPPLER_GROUP_A));
@@ -556,6 +579,51 @@ mod tests {
         // On in any mode the radar has it on in.
         shared.controls.set(&ControlId::Doppler, 2., None).unwrap();
         assert_eq!(mode(&shared), [1]);
+    }
+
+    #[test]
+    fn a_radar_with_two_ranges_reports_and_claims_both() {
+        use crate::output::garmin_xhd::tests::shared_with_two_ranges;
+        use std::sync::atomic::Ordering;
+
+        let (shared, second, _echo_rx) = shared_with_two_ranges();
+        shared.controls.set(&ControlId::Range, 3704., None).unwrap();
+        second.set(&ControlId::Range, 926., None).unwrap();
+        second.set(&ControlId::Gain, 40., None).unwrap();
+        second.set(&ControlId::Doppler, 1., None).unwrap();
+
+        let reports = super::reports(&shared);
+        let long = |id| u32::from_le_bytes(report_of(&reports, id).try_into().unwrap());
+        assert_eq!(long(MSG_RANGE_A), 3704);
+        assert_eq!(long(MSG_RANGE_B), 926);
+        assert_eq!(report_of(&reports, MSG_RANGE_B_GAIN), 4000u16.to_le_bytes());
+        assert_eq!(report_of(&reports, MSG_RANGE_A_DOPPLER_MODE), [0]);
+        assert_eq!(report_of(&reports, MSG_RANGE_B_DOPPLER_MODE), [1]);
+        // One range until the plotter asks for both.
+        assert_eq!(report_of(&reports, MSG_RANGE_MODE), [0]);
+        shared.both_ranges.store(true, Ordering::Relaxed);
+        assert_eq!(report_of(&super::reports(&shared), MSG_RANGE_MODE), [1]);
+
+        let claimed = GarminCapabilities::parse(&report_of(&reports, MSG_CAPABILITY))
+            .expect("valid capabilities");
+        for bit in [
+            cap::RANGE_MODE_TOGGLE,
+            cap::RANGE_B,
+            cap::RANGE_B_GAIN,
+            cap::RANGE_B_GAIN_MODE,
+            cap::DOPPLER_RANGE_B,
+        ] {
+            assert!(claimed.has(bit), "capability 0x{bit:02x} not claimed");
+        }
+        assert!(!claimed.has(cap::RANGE_B_SEA_MODE), "this radar has none");
+    }
+
+    #[test]
+    fn a_radar_with_one_range_claims_no_second() {
+        let reported = claimed(controls());
+        for bit in [cap::RANGE_MODE_TOGGLE, cap::RANGE_B, cap::RANGE_B_GAIN] {
+            assert!(!reported.has(bit), "capability 0x{bit:02x} claimed");
+        }
     }
 
     #[test]

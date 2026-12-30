@@ -24,8 +24,8 @@ Radars that were shown on a real plotter this way, and what was checked:
 | ----------------- | -------------------- | ------------------------------------------- | ------------------------------------------- | ------------------------------------------- |
 | Mayara's emulator | picture, controls, moving targets with MotionScope | picture, controls                           | picture, Doppler on and off with moving targets in the plotter's colours | not tried                                   |
 | Garmin Fantom 18x | its own plotter      | picture, controls, distance of fixed echoes | picture, controls, distance of fixed echoes | not tried                                   |
-| Furuno DRS2D-NXT  | picture, transmit, range and MotionScope on/off from the plotter, distance of fixed echoes | picture, transmit, range and moving targets from the plotter, both ranges, distance of fixed echoes | picture, transmit from the plotter, distance of a fixed echo | its own display                             |
-| Navico 4G         | picture, controls, distance of fixed echoes | its own plotter                             | not tried                                   | picture, controls, distance of fixed echoes |
+| Furuno DRS2D-NXT  | picture, transmit, range and MotionScope on/off from the plotter, both ranges, distance of fixed echoes | picture, transmit, range and moving targets from the plotter, both ranges, distance of fixed echoes | picture, transmit from the plotter, distance of a fixed echo | its own display                             |
+| Navico 4G         | picture, controls, distance of fixed echoes, both ranges | its own plotter                             | not tried                                   | picture, controls, distance of fixed echoes |
 | Raymarine Quantum Q24D | picture, distance of a fixed echo | not tried | its own plotter | picture, distance of fixed echoes |
 | ONWA KRA1009 | warm-up countdown | picture, controls, warm-up countdown | picture, controls | not tried |
 | Koden MDS-51R | not tried | picture, controls | picture, controls | not tried |
@@ -58,10 +58,10 @@ The other radars stay available through Mayara's own GUI and the Signal K API
 as usual.
 
 A dual range radar is two radars to Mayara, `fur1234A` and `fur1234B`. A
-Navico plotter is shown both, as the two ranges of one HALO, so there it
-counts as one radar: alone it needs no naming, and next to another radar any
-of `fur1234A`, `fur1234B` and `fur1234` names it. The other plotter brands are
-shown one range, which has to be named.
+Garmin or Navico plotter is shown both, as the two ranges of one radar, so
+there it counts as one radar: alone it needs no naming, and next to another
+radar any of `fur1234A`, `fur1234B` and `fur1234` names it. The other plotter
+brands are shown one range, which has to be named.
 
 Without `--multiple-radar` Mayara stops looking once it has found a radar, so
 it does not see a second antenna and shows the first; the two ranges of a dual
@@ -130,11 +130,12 @@ controls an xHD has:
 | Sea clutter   | Sea clutter: off, manual, or automatic                          |
 | Rain clutter  | Rain clutter: off, or a level. Switching it on uses the level the radar had, or 50% |
 | MotionScope   | Doppler on or off, for a radar that has it                      |
+| Dual Range    | Shows the second range of a radar that has two                  |
 
 Those are all the plotter offers. The emulated radar reports only the
 features Mayara can actually pass on, so a control that would do nothing —
-timed transmit, no-transmit zones, antenna rotation speed, a second range — is
-absent rather than dead. Use Mayara's GUI or the Signal K API for those.
+timed transmit, no-transmit zones, antenna rotation speed, a second range on a
+radar with one — is absent rather than dead. Use Mayara's GUI or the Signal K API for those.
 
 A GPSMAP asks the radar for twice the range it shows, to fill the corners of
 its screen: 3/4 NM on the plotter sets the radar to 1.5 NM. A radar whose
@@ -194,8 +195,13 @@ Limits that apply to several radars:
 - **Range.** A range below 1/8 NM or above 48 NM cannot be chosen on the
   plotter; a radar set to one from elsewhere is shown at 1/8 NM or 48 NM. A
   range longer than the radar has gives the radar's longest.
-- **Two ranges.** A radar with two ranges (Navico 4G and HALO except the HALO 20, Furuno
-  DRS-NXT) shows one of them, the one named with `--emulate-radar`.
+- **Two ranges.** Both ranges of a Navico 4G, a HALO other than the HALO 20
+  or a Furuno DRS-NXT are shown: switch **Dual Range** on under Options,
+  Radar Setup, and choose the range to work with **Range Channel**. Each
+  range has its own range, gain, sea and rain clutter and MotionScope. The
+  plotter has one Transmit: it starts the second range too while Dual Range
+  is on, and switching Dual Range off puts the second range in standby.
+  Standby from the plotter puts both ranges in standby.
 - **MotionScope.** On and off switch the radar's own Doppler. A radar with
   several Doppler modes (a HALO's approaching only, a Furuno's rain mode) is
   switched to its first and keeps the mode it is in when already on; choose
