@@ -657,6 +657,8 @@ mod tests {
             (-50, [0x05, 0xc1, 0x32, 0x00]),
             (1800, [0x05, 0xc1, 0x08, 0x07]),
             (-1800, [0x05, 0xc1, 0x08, 0x07]),
+            // Where a command far beyond a turn ends up
+            (i32::MIN, [0x05, 0xc1, 0x50, 0x03]),
         ] {
             let frame = Command::bearing_alignment_command(tenths);
             assert_eq!(frame.to_bytes().unwrap(), expected, "{tenths}");

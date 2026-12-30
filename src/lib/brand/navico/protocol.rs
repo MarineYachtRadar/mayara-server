@@ -241,7 +241,7 @@ const BEARING_ALIGNMENT_FULL_TURN: i32 = 3600;
 /// positive alignment, where a Garmin does for a negative one, as mayara's
 /// control has it.
 pub(crate) fn opposite_bearing_alignment(tenths: i32) -> i32 {
-    (-tenths).rem_euclid(BEARING_ALIGNMENT_FULL_TURN)
+    (-(tenths % BEARING_ALIGNMENT_FULL_TURN)).rem_euclid(BEARING_ALIGNMENT_FULL_TURN)
 }
 
 /// `0xC106` — Generic gain-style multi-variant command (gain, sea, rain,
