@@ -1077,6 +1077,12 @@ div.myr_ppi {
   font-size: 15px;
 }
 
+.myr_key_help_where {
+  margin: 0 0 8px;
+  color: #ffffff;
+  font-size: 13px;
+}
+
 .myr_key_help_list {
   display: grid;
   grid-template-columns: max-content 1fr;

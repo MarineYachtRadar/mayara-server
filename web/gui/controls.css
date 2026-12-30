@@ -366,6 +366,12 @@ div.myr_range_buttons {
   box-sizing: border-box;
 }
 
+/* Which slider the keyboard moves, also after a mouse click on the menu */
+.myr_slider:focus {
+  outline: 2px solid #4dc8ff;
+  outline-offset: 3px;
+}
+
 .myr_slider:disabled {
   opacity: 0.4;
   cursor: not-allowed;

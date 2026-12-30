@@ -24,6 +24,8 @@ export {
   setAcquireTargetMode,
   acquireTargetAtPosition,
   dropTarget,
+  saveOpenEdit,
+  cancelOpenEdit,
   registerAcquireTargetModeCallback,
   getRadarId,
 };
@@ -415,6 +417,46 @@ const SelectValue = (id, name, validValues, descriptions) => {
   );
 };
 
+// The zone, sector or rectangle being edited, as `{ save, cancel }`
+let openEdit = null;
+
+function openedEdit(save, cancel) {
+  openEdit = { save, cancel };
+  // The Edit button would otherwise take the Enter that means Save
+  document.activeElement?.blur();
+}
+
+function closedEdit(cancel) {
+  if (openEdit?.cancel === cancel) openEdit = null;
+}
+
+/** Save what is being edited. Returns whether anything was. */
+function saveOpenEdit() {
+  const edit = openEdit;
+  edit?.save();
+  return edit !== null;
+}
+
+/** Leave what is being edited as it was. Returns whether anything was. */
+function cancelOpenEdit() {
+  const edit = openEdit;
+  edit?.cancel();
+  return edit !== null;
+}
+
+// Enter and Escape in a field or on a checkbox of an edit section. On a
+// button Enter presses that button.
+function onEditKey(event) {
+  if (event.key === "Escape") {
+    cancelOpenEdit();
+  } else if (event.key === "Enter" && event.target.tagName === "INPUT") {
+    saveOpenEdit();
+  } else {
+    return;
+  }
+  event.preventDefault();
+}
+
 /**
  * Sector control - displays start and end angles with optional enabled checkbox
  * Server sends: value (start in radians), endValue (end in radians), enabled (optional)
@@ -461,6 +503,7 @@ const SectorValue = (id, name, control) => {
 
     displaySection.style.display = "none";
     editSection.style.display = "block";
+    openedEdit(saveSector, exitEditMode);
 
     // Enable drag handles on the viewer
     setSectorEditMode(id, true, onDragEnd);
@@ -473,6 +516,7 @@ const SectorValue = (id, name, control) => {
 
     displaySection.style.display = "block";
     editSection.style.display = "none";
+    closedEdit(exitEditMode);
 
     // Disable drag handles on the viewer
     setSectorEditMode(id, false);
@@ -535,7 +579,7 @@ const SectorValue = (id, name, control) => {
     ),
     // Edit section (hidden by default)
     div(
-      { class: "myr_sector_edit", style: "display: none;" },
+      { class: "myr_sector_edit", style: "display: none;", onkeydown: onEditKey },
       div(
         { class: "myr_zone_row" },
         div(
@@ -727,6 +771,7 @@ const ZoneValue = (id, name, control) => {
 
     displaySection.style.display = "none";
     editSection.style.display = "block";
+    openedEdit(saveZone, exitEditMode);
 
     // Enable drag handles on the viewer
     setZoneEditMode(id, true, onDragEnd, onDragMove);
@@ -742,6 +787,7 @@ const ZoneValue = (id, name, control) => {
 
     displaySection.style.display = "block";
     editSection.style.display = "none";
+    closedEdit(exitEditMode);
 
     // Disable drag handles on the viewer
     setZoneEditMode(id, false);
@@ -855,7 +901,7 @@ const ZoneValue = (id, name, control) => {
     ),
     // Edit section (hidden by default)
     div(
-      { class: "myr_zone_edit", style: "display: none;" },
+      { class: "myr_zone_edit", style: "display: none;", onkeydown: onEditKey },
       div(
         { class: "myr_zone_row" },
         div(
@@ -1057,6 +1103,7 @@ const RectValue = (id, name, control) => {
 
     displaySection.style.display = "none";
     editSection.style.display = "block";
+    openedEdit(saveRect, exitEditMode);
 
     updateRectPreview();
   }
@@ -1068,6 +1115,7 @@ const RectValue = (id, name, control) => {
 
     displaySection.style.display = "block";
     editSection.style.display = "none";
+    closedEdit(exitEditMode);
 
     setRectCreateMode(id, false);
 
@@ -1148,7 +1196,7 @@ const RectValue = (id, name, control) => {
       )
     ),
     div(
-      { class: "myr_rect_edit", style: "display: none;" },
+      { class: "myr_rect_edit", style: "display: none;", onkeydown: onEditKey },
       div(
         { class: "myr_zone_row" },
         div(

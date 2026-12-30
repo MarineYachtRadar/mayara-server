@@ -152,3 +152,47 @@ test("A selected target that is gone is no longer selected", () => {
   ppi.removeTarget(7);
   assert.equal(ppi.selectedTarget, null);
 });
+
+test("The arrow keys move the corner of a guard zone, and Space takes the other", () => {
+  const ppi = pictureOf900m();
+  ppi.guardZones[0] = { startAngle: 0, endAngle: 1, startDistance: 200, endDistance: 400 };
+  const saved = [];
+  ppi.setEditingZone(0, (index, zone) => saved.push([index, zone.startDistance, zone.endDistance]));
+  assert.ok(ppi.editingShape);
+
+  ppi.nudgeEditedCorner(3, -10);
+  near(ppi.guardZones[0].startAngle, (0.5 * Math.PI) / 180, 1e-6);
+  ppi.switchEditedCorner();
+  ppi.nudgeEditedCorner(0, -10);
+
+  assert.deepEqual(saved, [
+    [0, 220, 400],
+    [0, 220, 420],
+  ]);
+  assert.equal(ppi.guardZones[0].endAngle, 1);
+});
+
+test("The edges of a guard zone cannot cross", () => {
+  const ppi = pictureOf900m();
+  const zone = { startAngle: 0, endAngle: 1, startDistance: 200, endDistance: 400 };
+  ppi.guardZones[0] = zone;
+  ppi.setEditingZone(0);
+  ppi.nudgeEditedCorner(0, -5000);
+  assert.equal(zone.startDistance, 350);
+  ppi.nudgeEditedCorner(0, 5000);
+  assert.equal(zone.startDistance, 0);
+  ppi.switchEditedCorner();
+  ppi.nudgeEditedCorner(0, 5000);
+  assert.equal(zone.endDistance, 50);
+});
+
+test("The arrow keys turn the sides of a no-transmit sector", () => {
+  const ppi = pictureOf900m();
+  const sector = { startAngle: 0, endAngle: 1 };
+  ppi.noTransmitSectors[2] = sector;
+  let ended = null;
+  ppi.setEditingSector(2, (index) => (ended = index));
+  ppi.nudgeEditedCorner(-3, -10);
+  near(sector.startAngle, (-0.5 * Math.PI) / 180, 1e-6);
+  assert.equal(ended, 2);
+});

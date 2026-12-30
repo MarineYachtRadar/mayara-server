@@ -2,7 +2,7 @@
 // move things while they are held. No DOM access on import, so node tests can
 // use it.
 
-export { KEY_HELP, KeyMover, PictureKeys, elementTakesKey };
+export { KEY_HELP, KeyMover, PictureKeys, SliderKeys, elementTakesKey, isSlider };
 
 // One press of an arrow key, in pixels
 const PRESS_STEP = 3;
@@ -22,8 +22,8 @@ const ARROWS = {
   ArrowRight: { x: 1, y: 0 },
 };
 
-// The list of keys as the help shows it
-const KEY_HELP = [
+// The list of keys as the help shows it, by where they work
+const PICTURE_KEYS = [
   ["← ↑ → ↓", "Move the cursor, or the VRM/EBL while adjusting it"],
   ["Enter, Space", "Make the echo at the cursor a target, or show the data of the target there"],
   ["Delete, Backspace", "Drop the target at the cursor"],
@@ -33,6 +33,23 @@ const KEY_HELP = [
   ["−, Page Down", "Longer range"],
   ["I / O", "Enlarge / shrink the picture"],
   ["?", "Show this list"],
+];
+const SLIDER_KEYS = [
+  ["← ↓ / ↑ →", "Decrease / increase the value"],
+  ["Tab", "Go to the next setting"],
+  ["Enter", "Keep the value and close the controls"],
+  ["Esc", "Put the old value back and close the controls"],
+];
+const ZONE_KEYS = [
+  ["← ↑ → ↓", "Move the inner start corner, or the outer end corner"],
+  ["Space", "Change to the other corner"],
+  ["Enter", "Save"],
+  ["Esc", "Cancel"],
+];
+const KEY_HELP = [
+  ["On the radar picture", PICTURE_KEYS],
+  ["On a slider in the controls", SLIDER_KEYS],
+  ["While editing a guard zone or no-transmit sector", ZONE_KEYS],
 ];
 
 /** The arrow keys held down, turned into steps in pixels. */
@@ -109,7 +126,7 @@ function elementTakesKey(element, key) {
 /**
  * Turns key events into actions on the radar picture.
  *
- * `actions` has `move(x, y)` in pixels, `select()`, `drop()`,
+ * `actions` has `move(x, y)` in pixels, `enter()`, `space()`, `drop()`,
  * `nextMarker()`, `escape()`, `rangeIn()`, `rangeOut()`, `enlarge()`,
  * `shrink()`, `help()`, and `blocked()`, which says whether something on top
  * of the picture has the keyboard.
@@ -173,8 +190,9 @@ class PictureKeys {
     const actions = this.#actions;
     switch (key) {
       case "Enter":
+        return () => actions.enter();
       case " ":
-        return () => actions.select();
+        return () => actions.space();
       case "Delete":
       case "Backspace":
         return () => actions.drop();
@@ -214,5 +232,43 @@ class PictureKeys {
       if (x !== 0 || y !== 0) this.#actions.move(x, y);
       this.#scheduleFrame();
     });
+  }
+}
+
+function isSlider(element) {
+  return element?.tagName === "INPUT" && element.type === "range";
+}
+
+/**
+ * Enter and Escape on a slider. The browser itself moves a slider with the
+ * arrow keys, and every step is sent to the radar, so Escape has to send the
+ * value the slider had when it got the keyboard.
+ */
+class SliderKeys {
+  #close;
+  #slider = null;
+  #oldValue = null;
+
+  constructor(close) {
+    this.#close = close;
+  }
+
+  focus(element) {
+    this.#slider = isSlider(element) ? element : null;
+    this.#oldValue = this.#slider?.value;
+  }
+
+  keyDown(event) {
+    if (!this.#slider || event.target !== this.#slider) return;
+    if (event.key === "Escape") {
+      if (this.#slider.value !== this.#oldValue) {
+        this.#slider.value = this.#oldValue;
+        this.#slider.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    } else if (event.key !== "Enter") {
+      return;
+    }
+    event.preventDefault();
+    this.#close();
   }
 }
