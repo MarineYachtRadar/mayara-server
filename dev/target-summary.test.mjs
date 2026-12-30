@@ -88,3 +88,13 @@ test("A ship keeping station with us has no CPA", () => {
   const motion = { course: NORTH, speed: 5 * KNOT };
   assert.equal(cpaTcpa(EAST, 1000, motion, motion), null);
 });
+
+test("A selected target heads the list, even out of range and behind a danger", () => {
+  const targets = [
+    { label: "danger", range: 500, cpa: 10, tcpa: 60 },
+    { label: "selected", range: 9000, selected: true },
+    { label: "near", range: 100 },
+  ];
+  const labels = rankInteresting(targets, 2, 5000).map((t) => t.label);
+  assert.deepEqual(labels, ["selected", "danger"]);
+});

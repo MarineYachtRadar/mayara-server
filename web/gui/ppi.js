@@ -1,6 +1,7 @@
 export { PPI };
 
 import { SpokeProcessorFactory } from "./spoke_processor.js";
+import { GroundCursor } from "./ground-cursor.js";
 import { isDangerous, bearingDistance, cpaTcpa, motion } from "./target-summary.js";
 
 // Fraction of the shorter canvas axis used as the outer radar range ring radius.
@@ -65,6 +66,17 @@ const NORTH_UP_MAX_FILL_FRACTION = 1 / 32;
 // K heading takes over so overlays keep tracking the boat's yaw.
 const RADAR_HEADING_FRESH_MS = 5000;
 
+// The keyboard cursor: a cross with an open middle, so the echo under it stays
+// visible. Pixels from its centre.
+const CURSOR_GAP = 4;
+const CURSOR_ARM = 13;
+
+// How near the cursor a target counts as being at it, in pixels
+const CURSOR_REACH = 12;
+
+// How far one pixel's worth of an arrow key turns an EBL
+const EBL_RADIANS_PER_PIXEL = (0.5 / 3) * (Math.PI / 180);
+
 // Consecutive spokes without any usable heading before north-up gives up
 // and auto-reverts to head-up. In north-up a heading-less spoke cannot be
 // placed (writing it at its relative angle would corrupt the geographic
@@ -93,6 +105,12 @@ function displayUnits(rangeUnits, range) {
   if (rangeUnits === RANGE_UNITS_STATUTE) return "mi";
   if (rangeUnits === RANGE_UNITS_KILOYARDS) return "kyd";
   return is_metric(range) ? "km" : "nm";
+}
+
+// An angle in radians as [0, 2π)
+function positiveAngle(angle) {
+  const turn = 2 * Math.PI;
+  return ((angle % turn) + turn) % turn;
 }
 
 // Format a distance for a VRM/EBL readout. Unlike `formatRangeValue` (which
@@ -313,6 +331,16 @@ class PPI {
     this.onVrmEblChange = null; // Callback: (markers) => void (for persistence)
     this._vrmEblDrag = null;    // { index, mode: 'ring'|'line'|'point', startBearing, startDistance }
 
+    // Marker the arrow keys adjust, or null
+    this.adjustingVrmEbl = null;
+
+    // Keyboard cursor (GroundCursor), or null while it is hidden
+    this.cursor = null;
+    this.onCursorChange = null; // Callback: (place) => void, see cursorPlace()
+
+    // ARPA target whose data the user asked for, or null
+    this.selectedTarget = null;
+
     // Display zoom (1.0 = 100%, range 0.33 to 3.0)
     this.displayZoom = 1.0;
   }
@@ -382,6 +410,124 @@ class PPI {
 
   getVrmEblMarkers() {
     return this.vrmEbl.map((m) => ({ ...m }));
+  }
+
+  /**
+   * Choose the marker the arrow keys adjust, or null for none
+   */
+  adjustVrmEbl(index) {
+    this.adjustingVrmEbl = index;
+    this.#drawOverlay();
+  }
+
+  /**
+   * Move the marker being adjusted: `x` pixels' worth clockwise and `y`
+   * pixels inwards, so that up lengthens the VRM.
+   */
+  nudgeVrmEbl(x, y) {
+    const marker = this.vrmEbl[this.adjustingVrmEbl];
+    if (!marker || !(this.range > 0)) return;
+    const metersPerPixel = this.range / this.beam_length;
+    // No further than the picture reaches, unless it is already beyond that
+    const limit = Math.max(marker.distance, Math.hypot(this.width, this.height) * metersPerPixel);
+    marker.distance = Math.min(Math.max(0, marker.distance - y * metersPerPixel), limit);
+    marker.bearing = this.#normalizeAngle(marker.bearing + x * EBL_RADIANS_PER_PIXEL);
+    this.#drawOverlay();
+    if (this.onVrmEblChange) this.onVrmEblChange(this.vrmEbl);
+  }
+
+  // ============================================================
+  // Keyboard cursor public API
+  // ============================================================
+
+  /**
+   * Move the cursor by a number of pixels. A hidden cursor appears instead,
+   * at `start` (canvas pixels) or in the centre of the picture.
+   */
+  moveCursor(x, y, start = null) {
+    if (!(this.range > 0)) return;
+    const from = this.cursor
+      ? this.#cursorPixel()
+      : (start ?? { x: this.center_x, y: this.center_y });
+    const step = this.cursor ? { x, y } : { x: 0, y: 0 };
+    const { angle, distance } = this.#pixelToRadarCoords(
+      Math.min(Math.max(from.x + step.x, 0), this.width),
+      Math.min(Math.max(from.y + step.y, 0), this.height)
+    );
+    this.cursor = new GroundCursor(angle, distance, this.#ship());
+    this.#drawOverlay();
+  }
+
+  hideCursor() {
+    this.cursor = null;
+    this.#drawOverlay();
+  }
+
+  /**
+   * Where the cursor is: `{ bearing, distance, isTrue }` in radians and
+   * metres, with the bearing relative to the bow when no heading is known, or
+   * null while the cursor is hidden.
+   */
+  cursorPlace() {
+    if (!this.cursor) return null;
+    const { relativeBearing, distance } = this.cursor.from(this.#ship());
+    const heading = this.#displayHeadingRad();
+    const bearing = positiveAngle(relativeBearing + (heading ?? 0));
+    return { bearing, distance, isTrue: heading !== null };
+  }
+
+  /**
+   * Id of the ARPA target at the cursor, the nearest one if there are more,
+   * or null
+   */
+  targetAtCursor() {
+    const place = this.cursorPlace();
+    if (!place?.isTrue || !(this.range > 0)) return null;
+    const pixelsPerMeter = this.beam_length / this.range;
+    let nearest = null;
+    let reach = CURSOR_REACH;
+    for (const [id, { position, status }] of this.targets) {
+      if (!position || status === "lost") continue;
+      const pixels =
+        pixelsPerMeter *
+        Math.hypot(
+          position.distance * Math.sin(position.bearing) - place.distance * Math.sin(place.bearing),
+          position.distance * Math.cos(position.bearing) - place.distance * Math.cos(place.bearing)
+        );
+      if (pixels <= reach) {
+        nearest = id;
+        reach = pixels;
+      }
+    }
+    return nearest;
+  }
+
+  /**
+   * Show the data of an ARPA target first, or of none in particular (null)
+   */
+  selectTarget(id) {
+    this.selectedTarget = id;
+    this.onTrackedChange?.();
+  }
+
+  // Own ship as GroundCursor wants it. The heading is the raster's, so the
+  // cursor stays on the echo it was put on.
+  #ship() {
+    return {
+      lat: this.ownShipLat ?? null,
+      lon: this.ownShipLon ?? null,
+      heading: this.#displayHeadingRad(),
+    };
+  }
+
+  #cursorPixel() {
+    const { relativeBearing, distance } = this.cursor.from(this.#ship());
+    const angle = relativeBearing + this.#displayRotation();
+    const radius = (distance * this.beam_length) / this.range;
+    return {
+      x: this.center_x + radius * Math.sin(angle),
+      y: this.center_y - radius * Math.cos(angle),
+    };
   }
 
   /**
@@ -817,6 +963,7 @@ class PPI {
    */
   removeTarget(id) {
     this.targets.delete(id);
+    if (this.selectedTarget === id) this.selectedTarget = null;
     this.#drawOverlay();
     this.onTrackedChange?.();
   }
@@ -1313,6 +1460,7 @@ class PPI {
       const danger = target.status === "tracking" ? target.danger : null;
       arpa.push({
         label: `T${id}`,
+        selected: id === this.selectedTarget,
         status: target.status,
         bearing: target.position.bearing,
         range: target.position.distance,
@@ -1425,6 +1573,36 @@ class PPI {
 
     // Draw VRM/EBL markers on top so labels stay readable
     this.#drawVrmEbl(ctx, range);
+
+    if (this.cursor && range > 0) {
+      this.#drawCursor(ctx);
+    }
+    this.onCursorChange?.(this.cursorPlace());
+  }
+
+  #drawCursor(ctx) {
+    const { x, y } = this.#cursorPixel();
+    ctx.save();
+    // A dark edge keeps the cross visible on strong echoes
+    for (const [color, width] of [
+      ["#000000", 4],
+      ["#ffffff", 2],
+    ]) {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.beginPath();
+      for (const [dx, dy] of [
+        [-1, 0],
+        [1, 0],
+        [0, -1],
+        [0, 1],
+      ]) {
+        ctx.moveTo(x + dx * CURSOR_GAP, y + dy * CURSOR_GAP);
+        ctx.lineTo(x + dx * CURSOR_ARM, y + dy * CURSOR_ARM);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
   }
 
   #drawStandbyOverlay(ctx) {
@@ -2086,8 +2264,9 @@ class PPI {
   setOwnShipPosition(lat, lon) {
     this.ownShipLat = lat;
     this.ownShipLon = lon;
-    // Waypoints stay put while the boat moves, so the route has to follow.
-    if (this.coursePlot && this.showRoute) {
+    // Waypoints and the cursor stay put while the boat moves, so the drawing
+    // has to follow.
+    if ((this.coursePlot && this.showRoute) || this.cursor) {
       this.#drawOverlay();
     }
     this.onTrackedChange?.();
@@ -2185,6 +2364,7 @@ class PPI {
 
   #drawVrmEblMarker(ctx, index, marker, pixelsPerMeter, range) {
     const color = PPI.VRM_EBL_COLORS[index];
+    const lineWidth = index === this.adjustingVrmEbl ? 3 : 1.5;
     const screenAngle = marker.bearing + this.#displayRotation();
     const radius = marker.distance * pixelsPerMeter;
     // Line extends to the edge of the PPI so it's always visible even when the
@@ -2202,7 +2382,7 @@ class PPI {
 
     // EBL: dashed bearing line from centre out
     ctx.strokeStyle = color;
-    ctx.lineWidth = 1.5;
+    ctx.lineWidth = lineWidth;
     ctx.setLineDash([6, 4]);
     ctx.beginPath();
     ctx.moveTo(this.center_x, this.center_y);
@@ -2212,7 +2392,7 @@ class PPI {
 
     // VRM: range ring at distance
     if (radius > 0 && radius < this.beam_length * 3) {
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = lineWidth;
       ctx.beginPath();
       ctx.arc(this.center_x, this.center_y, radius, 0, 2 * Math.PI);
       ctx.stroke();
