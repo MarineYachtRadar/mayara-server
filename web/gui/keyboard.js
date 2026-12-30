@@ -25,6 +25,8 @@ const ARROWS = {
 // The list of keys as the help shows it, by where they work
 const PICTURE_KEYS = [
   ["← ↑ → ↓", "Move the cursor, or the VRM/EBL while adjusting it"],
+  ["Shift with ← ↑ → ↓", "Pan the picture"],
+  ["Home", "Put the boat back in the middle"],
   ["Enter, Space", "Make the echo at the cursor a target, or show the data of the target there"],
   ["Delete, Backspace", "Drop the target at the cursor"],
   ["M", "Adjust VRM/EBL 1, then VRM/EBL 2"],
@@ -126,16 +128,17 @@ function elementTakesKey(element, key) {
 /**
  * Turns key events into actions on the radar picture.
  *
- * `actions` has `move(x, y)` in pixels, `enter()`, `space()`, `drop()`,
- * `nextMarker()`, `escape()`, `rangeIn()`, `rangeOut()`, `enlarge()`,
- * `shrink()`, `help()`, and `blocked()`, which says whether something on top
- * of the picture has the keyboard.
+ * `actions` has `move(x, y)` and `pan(x, y)` in pixels, `recentre()`,
+ * `enter()`, `space()`, `drop()`, `nextMarker()`, `escape()`, `rangeIn()`,
+ * `rangeOut()`, `enlarge()`, `shrink()`, `help()`, and `blocked()`, which says
+ * whether something on top of the picture has the keyboard.
  */
 class PictureKeys {
   #actions;
   #requestFrame;
   #mover = new KeyMover();
   #framePending = false;
+  #panning = false;
 
   constructor(actions, requestFrame = (callback) => requestAnimationFrame(callback)) {
     this.#actions = actions;
@@ -155,18 +158,16 @@ class PictureKeys {
     }
 
     if (event.key in ARROWS) {
-      // Shift with an arrow key is kept free for panning
-      if (event.shiftKey) {
-        this.release();
-        return;
-      }
       event.preventDefault();
-      if (this.#mover.isHeld(event.key)) return;
+      // A repeat of a key that is no longer held is left over from a movement
+      // that has ended
+      if (event.repeat || this.#mover.isHeld(event.key)) return;
+      this.#panning = event.shiftKey === true;
       // A button clicked earlier would otherwise get the Enter meant for the
       // cursor
       focused?.blur?.();
       const { x, y } = this.#mover.press(event.key, now);
-      this.#actions.move(x, y);
+      this.#shift(x, y);
       this.#scheduleFrame();
       return;
     }
@@ -179,11 +180,21 @@ class PictureKeys {
 
   keyUp(event) {
     this.#mover.release(event.key);
+    // Going on without Shift would turn panning into moving the cursor
+    if (event.key === "Shift" && this.#panning) this.release();
   }
 
   /** Forget held keys, for when their key-up may go elsewhere. */
   release() {
     this.#mover.releaseAll();
+  }
+
+  #shift(x, y) {
+    if (this.#panning) {
+      this.#actions.pan(x, y);
+    } else {
+      this.#actions.move(x, y);
+    }
   }
 
   #actionFor(key) {
@@ -198,6 +209,8 @@ class PictureKeys {
         return () => actions.drop();
       case "Escape":
         return () => actions.escape();
+      case "Home":
+        return () => actions.recentre();
       // `=` is the key that has the plus on many keyboards
       case "+":
       case "=":
@@ -229,7 +242,7 @@ class PictureKeys {
       if (this.#actions.blocked()) this.release();
       if (!this.#mover.moving) return;
       const { x, y } = this.#mover.step(now);
-      if (x !== 0 || y !== 0) this.#actions.move(x, y);
+      if (x !== 0 || y !== 0) this.#shift(x, y);
       this.#scheduleFrame();
     });
   }

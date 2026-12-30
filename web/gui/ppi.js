@@ -348,6 +348,9 @@ class PPI {
     // ARPA target whose data the user asked for, or null
     this.selectedTarget = null;
 
+    // How far the picture is panned off its own place, in pixels
+    this.pan = { x: 0, y: 0 };
+
     // Display zoom (1.0 = 100%, range 0.33 to 3.0)
     this.displayZoom = 1.0;
   }
@@ -365,6 +368,26 @@ class PPI {
    */
   zoomOut() {
     this.displayZoom = Math.max(0.33, this.displayZoom / 1.1);
+    this.redrawCanvas();
+  }
+
+  /**
+   * Pan the view by a number of pixels: to the right shows more of what is on
+   * the right. The boat stays on the canvas.
+   */
+  panView(x, y) {
+    const centerX = Math.min(Math.max(this.center_x - x, 0), this.width);
+    const centerY = Math.min(Math.max(this.center_y - y, 0), this.height);
+    this.pan.x += centerX - this.center_x;
+    this.pan.y += centerY - this.center_y;
+    this.center_x = centerX;
+    this.center_y = centerY;
+    this.redrawCanvas();
+  }
+
+  /** Undo all panning */
+  recentre() {
+    this.pan = { x: 0, y: 0 };
     this.redrawCanvas();
   }
 
@@ -1454,8 +1477,9 @@ class PPI {
     this.width = w;
     this.height = h;
     const { centerX, halfSize } = this.#ppiPlacement(w, h);
-    this.center_x = centerX;
-    this.center_y = h / 2;
+    // Kept on the canvas when the window has become smaller since
+    this.center_x = Math.min(Math.max(centerX + this.pan.x, 0), w);
+    this.center_y = Math.min(Math.max(h / 2 + this.pan.y, 0), h);
     this.beam_length = Math.trunc(halfSize * RANGE_SCALE * this.displayZoom);
 
     // Draw overlay

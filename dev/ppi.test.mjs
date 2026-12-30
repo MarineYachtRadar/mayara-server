@@ -205,3 +205,14 @@ test("The arrow keys turn the sides of a no-transmit sector", () => {
   near(sector.startAngle, (-0.5 * Math.PI) / 180, 1e-6);
   assert.equal(ended, 2);
 });
+
+test("Panning keeps the cursor on its spot and the boat on the canvas", () => {
+  const ppi = pictureOf900m();
+  ppi.moveCursor(0, 0, { x: 500, y: 400 });
+  ppi.panView(100, 0);
+  assert.equal(ppi.center_x, 400);
+  near(ppi.cursorPlace().distance, 200);
+  ppi.panView(5000, -5000);
+  assert.deepEqual([ppi.center_x, ppi.center_y], [0, 1000]);
+  assert.deepEqual(ppi.pan, { x: -500, y: 500 });
+});

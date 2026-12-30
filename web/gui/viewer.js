@@ -1871,6 +1871,8 @@ function setupPictureKeys() {
         ppi.moveCursor(x, y, mouse);
       }
     },
+    pan: (x, y) => ppi.panView(x, y),
+    recentre: () => ppi.recentre(),
     enter: () => {
       if (!saveOpenEdit()) selectAtCursor();
     },
