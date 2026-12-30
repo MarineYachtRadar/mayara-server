@@ -185,7 +185,13 @@ mod tests {
     const LEVELS: u8 = 128;
 
     fn legend() -> Legend {
-        build_legend(&TargetMode::Arpa, 1, false, LEVELS, true)
+        build_legend(
+            &TargetMode::Arpa,
+            1,
+            false,
+            LEVELS,
+            crate::radar::StaticBackgroundLayout::Shades,
+        )
     }
 
     const DOPPLER: u8 = 200;

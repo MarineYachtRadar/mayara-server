@@ -166,4 +166,4 @@ class LocalView {
 /** The one view of this page */
 const localView = new LocalView();
 
-export { LocalView, localView, refusesChanges, zoomSteps };
+export { LocalView, localView, refusesChanges, staticBackground, zoomSteps };

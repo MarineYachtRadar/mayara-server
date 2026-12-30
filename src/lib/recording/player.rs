@@ -14,8 +14,8 @@ use tokio::sync::{RwLock, broadcast};
 
 use crate::Brand;
 use crate::Cli;
-use crate::radar::SharedRadars;
 use crate::radar::settings::{ControlId, SharedControls, new_string};
+use crate::radar::{RadarInfo, SharedRadars};
 
 use super::file_format::MrrReader;
 use super::identity::RecordingIdentity;
@@ -205,6 +205,21 @@ fn playback_controls(
     SharedControls::new(radar_id, sk_client_tx, args, controls)
 }
 
+/// Reshape the legend to match the source radar's wire format. Without this
+/// the legend would default to the no-Doppler / no-rain-class shape of this
+/// server's own settings and incoming spoke indices would land in the wrong
+/// palette slots (see fix(furuno): rebuild wire-to-legend LUT after legend
+/// reshape).
+fn shape_legend(info: &mut RadarInfo, identity: &RecordingIdentity) {
+    info.set_static_background(identity.static_background());
+    if identity.doppler_levels > 0 {
+        info.set_doppler_levels(identity.doppler_levels);
+    }
+    if identity.has_rain_class {
+        info.set_has_rain_class(identity.has_rain_class);
+    }
+}
+
 /// Load a recording and prepare for playback
 pub async fn load_recording(
     args: &Cli,
@@ -257,6 +272,7 @@ pub async fn load_recording(
                 dual: None,
                 sparse_spokes: false,
                 stationary: false,
+                static_background: None,
                 serial_no: None,
                 user_name: None,
                 model_name: None,
@@ -272,7 +288,7 @@ pub async fn load_recording(
     let serial_no = format!("PB-{}", base_name);
     let fake_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
 
-    let mut info = crate::radar::RadarInfo::new(
+    let mut info = RadarInfo::new(
         radars,
         args,
         brand,
@@ -292,16 +308,7 @@ pub async fn load_recording(
         identity.sparse_spokes,
     );
 
-    // Reshape the legend to match the source radar's wire format. Without
-    // these calls the legend would default to the no-Doppler / no-rain-class
-    // shape and incoming spoke indices would land in the wrong palette slots
-    // (see fix(furuno): rebuild wire-to-legend LUT after legend reshape).
-    if identity.doppler_levels > 0 {
-        info.set_doppler_levels(identity.doppler_levels);
-    }
-    if identity.has_rain_class {
-        info.set_has_rain_class(identity.has_rain_class);
-    }
+    shape_legend(&mut info, &identity);
     info.set_replay(true);
 
     let radar_key = info.key();
@@ -570,4 +577,41 @@ async fn playback_task(
 pub fn unregister_playback_radar(radars: &SharedRadars, radar_key: &str) {
     info!("Unregistering playback radar: key={}", radar_key);
     radars.remove(radar_key);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    /// Where a Doppler radar's legend has its first approaching and last
+    /// history entry, playing a recording with these fields on a server
+    /// started with `options`.
+    fn doppler_and_history(layout: &str, options: &[&str]) -> (u8, usize) {
+        let json = format!(
+            r#"{{"brandId": 1, "spokesPerRevolution": 2048, "maxSpokeLen": 1024,
+                "pixelValues": 16, "dopplerLevels": 1, "hasRainClass": false,
+                "doppler": true, "targets": "arpa", "dualRange": false,
+                "sparseSpokes": false, "stationary": false{layout}}}"#
+        );
+        let identity = RecordingIdentity::from_json(json.as_bytes()).unwrap();
+        let args = Cli::parse_from(["mayara-server"].iter().chain(options));
+        let mut info = crate::radar::ui_strings::radar_info(Brand::Playback, &args, |id, tx| {
+            playback_controls(id, tx, &args, &identity)
+        });
+        shape_legend(&mut info, &identity);
+        let legend = info.get_legend();
+        (legend.doppler_approaching.unwrap().0, legend.pixels.len())
+    }
+
+    #[test]
+    fn a_recording_plays_with_the_legend_it_was_made_with() {
+        const HISTORY: usize = 32;
+        for options in [&[][..], &["--stationary"][..]] {
+            let of = |layout| doppler_and_history(layout, options);
+            assert_eq!(of(""), (17, 19 + HISTORY), "an older one");
+            assert_eq!(of(r#", "staticBackground": "absent""#), (16, 18 + HISTORY));
+            assert_eq!(of(r#", "staticBackground": "shades""#), (24, 26 + HISTORY));
+        }
+    }
 }

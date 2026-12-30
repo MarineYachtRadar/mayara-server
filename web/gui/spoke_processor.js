@@ -530,13 +530,18 @@ class SmoothingSpokeProcessor extends ReduceSpokeProcessor {
     // - Isolated weak signals (scatter) get killed
     // - Doppler and trails are colors, not strengths, so they stay as they are.
     //   As a neighbor, a moving target is a solid echo; a trail is nothing.
+    //   A fixed echo's shade does tell its strength.
     const { strongReturn, mediumReturn, specialStart } = this.legend;
     const maxNormal = specialStart - 1;
     const offset = row * maxSpokeLength;
     const spokeLen = spoke.data.length;
-    const historyStart = this.legend.historyStart;
+    const { historyStart, staticBackground: fixed } = this.legend;
     const strength = (value) => {
       if (value < specialStart) return value;
+      const shade = value - fixed?.first;
+      if (shade >= 0 && shade < fixed.count) {
+        return Math.ceil(((shade + 1) * maxNormal) / fixed.count);
+      }
       return historyStart > 0 && value >= historyStart ? 0 : strongReturn;
     };
 

@@ -274,7 +274,13 @@ mod tests {
     }
 
     fn legend() -> Legend {
-        build_legend(&TargetMode::Arpa, 1, false, 16, true)
+        build_legend(
+            &TargetMode::Arpa,
+            1,
+            false,
+            16,
+            crate::radar::StaticBackgroundLayout::Shades,
+        )
     }
 
     impl Rig {

@@ -4,8 +4,8 @@ use bytes::Bytes;
 use enum_primitive_derive::Primitive;
 use portable_atomic::AtomicU64;
 use protobuf::Message;
-use serde::Serialize;
 use serde::ser::Serializer;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cmp::{max, min};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -333,6 +333,37 @@ pub struct Legend {
 /// Shades of the static background.
 const STATIC_BACKGROUND_LEVELS: u8 = 8;
 
+/// What a legend has between the echo strengths and the Doppler colors.
+/// Recordings store it, as their spokes hold legend indices.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StaticBackgroundLayout {
+    /// Nothing: the radar moves
+    Absent,
+    /// One entry that no spoke uses, as in recordings that do not tell
+    Unused,
+    /// The shades of a stationary radar
+    Shades,
+}
+
+impl StaticBackgroundLayout {
+    fn of(stationary: bool) -> Self {
+        if stationary {
+            Self::Shades
+        } else {
+            Self::Absent
+        }
+    }
+
+    fn entries(self) -> u8 {
+        match self {
+            Self::Absent => 0,
+            Self::Unused => 1,
+            Self::Shades => STATIC_BACKGROUND_LEVELS,
+        }
+    }
+}
+
 impl Legend {
     /// The legend indices of the static background; empty without one.
     pub(crate) fn static_background_range(&self) -> std::ops::Range<u8> {
@@ -353,14 +384,14 @@ impl Legend {
         }
     }
 
-    /// The echo strength, below `pixel_colors`, that the static background
+    /// The strongest echo, below `pixel_colors`, that the static background
     /// entry `value` stands for, or `None` when it is no such entry.
     pub(crate) fn static_background_strength(&self, value: u8) -> Option<u8> {
         let range = self.static_background_range();
         range.contains(&value).then(|| {
             let level = u16::from(value - range.start) + 1;
-            (level * u16::from(self.pixel_colors.saturating_sub(1))
-                / u16::from(STATIC_BACKGROUND_LEVELS)) as u8
+            (level * u16::from(self.pixel_colors.saturating_sub(1)))
+                .div_ceil(u16::from(STATIC_BACKGROUND_LEVELS)) as u8
         })
     }
 }
@@ -492,6 +523,7 @@ pub struct RadarInfo {
     pub dual_range: bool,                // Is it dual range capable?
     pub sparse_spokes: bool,             // Does it produce fewer spokes than spokes_per_revolution?
     pub stationary: bool,                // Is radar stationary (shore-based)?
+    static_background: StaticBackgroundLayout,
     rotation_timestamp: Instant,
 
     /// The grid mayara resamples the picture onto for clients, when it does.
@@ -720,12 +752,13 @@ impl RadarInfo {
         let (targets, replay, output) = { (args.targets.clone(), args.is_replay(), args.output) };
         let doppler_levels = if doppler { 1 } else { 0 };
         let has_rain_class = false;
+        let static_background = StaticBackgroundLayout::of(args.stationary);
         let legend = build_legend(
             &targets,
             doppler_levels,
             has_rain_class,
             pixel_values,
-            args.stationary,
+            static_background,
         );
 
         // Normalize an empty serial to absent so both the key and the stored
@@ -774,6 +807,7 @@ impl RadarInfo {
             sparse_spokes,
             picture: None,
             stationary: args.stationary,
+            static_background,
             rotation_timestamp: Instant::now() - Duration::from_secs(2),
             // Start non-idle so the first ~5s of operation always processes
             // frames; the data_loop's periodic re-check will flip it once
@@ -1043,7 +1077,7 @@ impl RadarInfo {
                 self.doppler_levels,
                 self.has_rain_class,
                 self.pixel_values,
-                self.stationary,
+                self.static_background,
             );
             log::debug!("Doppler changed to {}", doppler);
         }
@@ -1059,7 +1093,7 @@ impl RadarInfo {
             self.doppler_levels,
             self.has_rain_class,
             self.pixel_values,
-            self.stationary,
+            self.static_background,
         );
         log::debug!(
             "Doppler levels changed to {} (doppler={})",
@@ -1079,10 +1113,26 @@ impl RadarInfo {
                 self.doppler_levels,
                 self.has_rain_class,
                 self.pixel_values,
-                self.stationary,
+                self.static_background,
             );
             log::debug!("Rain class changed to {}", has_rain_class);
         }
+    }
+
+    pub(crate) fn static_background(&self) -> StaticBackgroundLayout {
+        self.static_background
+    }
+
+    /// Give the legend the layout a recording was made with.
+    pub(crate) fn set_static_background(&mut self, layout: StaticBackgroundLayout) {
+        self.static_background = layout;
+        self.legend = build_legend(
+            &self.targets,
+            self.doppler_levels,
+            self.has_rain_class,
+            self.pixel_values,
+            layout,
+        );
     }
 
     pub fn set_pixel_values(&mut self, pixel_values: u8) {
@@ -1092,7 +1142,7 @@ impl RadarInfo {
                 self.doppler_levels,
                 self.has_rain_class,
                 pixel_values,
-                self.stationary,
+                self.static_background,
             );
             log::debug!("Pixel_values changed to {}", pixel_values);
         }
@@ -2188,13 +2238,13 @@ const OPAQUE: u8 = 255;
 /// - `1` — single flat Doppler color per direction (Navico HALO)
 /// - `4` — 4-level brightness gradient per direction (Garmin Fantom)
 ///
-/// A `stationary` radar gets shades for the static background too.
+/// `static_background` tells what comes between those and the echoes.
 pub(crate) fn build_legend(
     targets: &TargetMode,
     doppler_levels: u8,
     has_rain_class: bool,
     pixel_values: u8,
-    stationary: bool,
+    static_background: StaticBackgroundLayout,
 ) -> Legend {
     let mut legend = Legend {
         pixels: Vec::new(),
@@ -2217,11 +2267,7 @@ pub(crate) fn build_legend(
     let doppler_total = doppler_levels * 2 + rain_levels;
 
     // Calculate extra colors needed for special purposes
-    let static_levels: u8 = if stationary {
-        STATIC_BACKGROUND_LEVELS
-    } else {
-        0
-    };
+    let static_levels = static_background.entries();
     let pixel_values = min(
         pixel_values,
         u8::MAX
@@ -2283,7 +2329,13 @@ pub(crate) fn build_legend(
         });
     }
 
-    if stationary {
+    if static_background == StaticBackgroundLayout::Unused {
+        legend.pixels.push(Lookup {
+            r#type: PixelType::History,
+            color: Color::from("#505050"),
+        });
+    }
+    if static_background == StaticBackgroundLayout::Shades {
         // The buff that charts paint land in, dim to bright
         const WEAKEST: [f64; 3] = [58.0, 50.0, 36.0];
         const STRONGEST: [f64; 3] = [214.0, 190.0, 140.0];
@@ -2398,7 +2450,13 @@ pub(crate) fn default_legend(
     has_rain_class: bool,
     pixel_values: u8,
 ) -> Legend {
-    build_legend(targets, doppler_levels, has_rain_class, pixel_values, false)
+    build_legend(
+        targets,
+        doppler_levels,
+        has_rain_class,
+        pixel_values,
+        StaticBackgroundLayout::Absent,
+    )
 }
 
 pub(crate) struct CommonRadar {
@@ -4495,7 +4553,13 @@ pub(crate) mod tests {
     #[test]
     fn a_stationary_radar_has_shades_for_the_static_background() {
         for pixel_values in [16, 128, 255] {
-            let legend = build_legend(&TargetMode::Arpa, 4, true, pixel_values, true);
+            let legend = build_legend(
+                &TargetMode::Arpa,
+                4,
+                true,
+                pixel_values,
+                StaticBackgroundLayout::Shades,
+            );
             let shades = legend.static_background_range();
             let of_strength: Vec<u8> = (1..legend.pixel_colors)
                 .map(|v| legend.as_static_background(v))
@@ -4509,6 +4573,19 @@ pub(crate) mod tests {
             }
             assert_eq!(legend.as_static_background(0), 0, "no echo");
             assert_eq!(legend.pixels.len(), legend.history_start as usize + 32);
+        }
+
+        // Koden has fewer strengths than there are shades
+        let few = build_legend(
+            &TargetMode::Arpa,
+            0,
+            false,
+            8,
+            StaticBackgroundLayout::Shades,
+        );
+        for strength in 1..few.pixel_colors {
+            let shade = few.as_static_background(strength);
+            assert_eq!(few.static_background_strength(shade), Some(strength));
         }
 
         let moving = default_legend(&TargetMode::Arpa, 1, false, 16);

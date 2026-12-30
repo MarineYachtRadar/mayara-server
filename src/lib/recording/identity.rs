@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::TargetMode;
-use crate::radar::RadarInfo;
+use crate::radar::{RadarInfo, StaticBackgroundLayout};
 
 /// Identity of the source radar at record time. Stored as the capabilities
 /// JSON inside an `.mrr` file. Field set is the minimum required for the
@@ -44,6 +44,10 @@ pub struct RecordingIdentity {
     pub dual: Option<String>,
     pub sparse_spokes: bool,
     pub stationary: bool,
+    /// What the legend has between the echo strengths and the Doppler colors;
+    /// see [`Self::static_background`] for a recording that does not tell.
+    #[serde(default)]
+    pub static_background: Option<StaticBackgroundLayout>,
     /// Source radar's serial number, if any. Used to keep the playback radar
     /// key visually identifiable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,10 +85,22 @@ impl RecordingIdentity {
             dual: info.dual.clone(),
             sparse_spokes: info.sparse_spokes,
             stationary: info.stationary,
+            static_background: Some(info.static_background()),
             serial_no: info.serial_no.clone(),
             user_name,
             model_name,
         }
+    }
+
+    /// The legend's layout. Without one in the file it had one unused entry
+    /// when targets were tracked, stationary or not.
+    pub(crate) fn static_background(&self) -> StaticBackgroundLayout {
+        self.static_background
+            .unwrap_or(if self.targets == TargetMode::Arpa {
+                StaticBackgroundLayout::Unused
+            } else {
+                StaticBackgroundLayout::Absent
+            })
     }
 
     /// Serialize to JSON bytes for writing into the `.mrr` capabilities slot.
@@ -116,6 +132,7 @@ mod tests {
             dual: Some("A".to_string()),
             sparse_spokes: true,
             stationary: false,
+            static_background: Some(StaticBackgroundLayout::Shades),
             serial_no: Some("PB-fixture".to_string()),
             user_name: Some("Test Radar".to_string()),
             model_name: Some("DRS4D-NXT".to_string()),
@@ -143,6 +160,7 @@ mod tests {
         assert_eq!(decoded.dual, original.dual);
         assert_eq!(decoded.sparse_spokes, original.sparse_spokes);
         assert_eq!(decoded.stationary, original.stationary);
+        assert_eq!(decoded.static_background, original.static_background);
         assert_eq!(decoded.serial_no, original.serial_no);
         assert_eq!(decoded.user_name, original.user_name);
         assert_eq!(decoded.model_name, original.model_name);

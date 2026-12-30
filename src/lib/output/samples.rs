@@ -114,7 +114,7 @@ pub(super) fn rescale(
 mod tests {
     use super::*;
     use crate::TargetMode;
-    use crate::radar::{build_legend, default_legend};
+    use crate::radar::{StaticBackgroundLayout, build_legend, default_legend};
 
     fn legend(pixel_values: u8, doppler_levels: u8) -> Legend {
         default_legend(&TargetMode::None, doppler_levels, false, pixel_values)
@@ -142,13 +142,20 @@ mod tests {
 
     #[test]
     fn the_static_background_keeps_its_strength() {
-        let legend = build_legend(&TargetMode::Arpa, 0, false, 16, true);
+        let legend = build_legend(
+            &TargetMode::Arpa,
+            0,
+            false,
+            16,
+            StaticBackgroundLayout::Shades,
+        );
         let table = intensity_table(&legend);
         let shades: Vec<u8> = legend
             .static_background_range()
             .map(|i| table[i as usize])
             .collect();
-        assert!(shades[0] > 0 && shades.is_sorted(), "{shades:?}");
+        assert!(shades[0] > 0, "{shades:?}");
+        assert!(shades.is_sorted_by(|a, b| a < b), "{shades:?}");
         assert_eq!(shades.last(), Some(&u8::MAX));
     }
 
