@@ -33,8 +33,8 @@ Radars that were shown on a real plotter this way, and what was checked:
 Any other combination is expected to work and has not been tried.
 
 A Furuno TZMAP9 showed the Navico 4G as a DRS4D-NXT: its picture and
-controls, both ranges side by side, transmit and standby of both from the
-display. It showed Mayara's emulator as a DRS4D-NXT with moving targets
+controls, both ranges side by side and each set to its own distance,
+transmit and standby of both from the display. It showed Mayara's emulator as a DRS4D-NXT with moving targets
 marked. The display's own Target Analyzer switch was not tried, and the
 distance of echoes was not measured there.
 
@@ -574,7 +574,8 @@ nav1234: shown to Furuno displays as a DRS4DL+ on 172.31.3.150
 ```
 
 The display lists the radar under the host name `MAYARA` and shows it as a
-`DRS4DL` or a `DRS4D-NXT`. In TimeZero, choose it under **Options > Radar > Radar Initial
+`DRS4DL` or a `DRS4D-NXT`. A TZMAP9 that had shown Mayara as a `DRS4DL` before
+kept that name in its list for a `DRS4D-NXT`. In TimeZero, choose it under **Options > Radar > Radar Initial
 Setup > Radar Host**. On a TZtouch or TZMAP display, choose it under
 **Settings > Radar > User Settings > Radar Source**. The display may first
 ask whether the device may connect; allow it.
