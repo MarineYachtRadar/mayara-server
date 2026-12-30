@@ -23,6 +23,7 @@ use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tokio_graceful_shutdown::SubsystemHandle;
 
 use crate::brand::furuno::protocol::{
@@ -40,6 +41,9 @@ const COMMAND_PORT_OFFSET: u16 = 100;
 
 /// How often a connection looks whether the radar's state changed.
 const STATE_INTERVAL: Duration = Duration::from_secs(1);
+/// How long after a set the display is told what the radar made of it. The
+/// second range takes a few seconds to follow the first.
+const SETTLE_TIME: Duration = Duration::from_secs(5);
 /// How often the radar says it is still there. A display does the same.
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 /// Replies to forwarded commands that may queue up before they are read.
@@ -273,11 +277,20 @@ fn range_line(range: WireRange, id: u8) -> String {
     format!("$N{RANGE},{},{},{id}", range.index, range.unit)
 }
 
+/// A set that the display was told is done, before the radar had done it.
+struct Echoed {
+    range: u8,
+    what: String,
+    at: Instant,
+}
+
 /// One display's command connection.
 struct Connection {
     shared: Arc<Shared>,
     /// What this display was last told of each range.
     told: [Reported; 2],
+    /// The sets whose outcome the display is still to be told.
+    echoed: Vec<Echoed>,
     reply_tx: tokio::sync::mpsc::Sender<ControlValue>,
     reply_rx: tokio::sync::mpsc::Receiver<ControlValue>,
     range_reply: Option<Replies>,
@@ -291,6 +304,7 @@ impl Connection {
         Self {
             shared,
             told: Default::default(),
+            echoed: Vec::new(),
             reply_tx,
             reply_rx,
             range_reply: None,
@@ -362,17 +376,30 @@ impl Connection {
         }
     }
 
-    /// The lines for what changed since this display was last told.
+    /// The lines for what changed since this display was last told, and for
+    /// what became of the settings it asked for a while ago. Those are told
+    /// changed or not: when the radar did not act on one, nothing changed,
+    /// but the display took the echo for its answer.
     fn changes(&mut self) -> Vec<String> {
         let mut changed = Vec::new();
+        let (settled, waiting) = std::mem::take(&mut self.echoed)
+            .into_iter()
+            .partition(|echoed| echoed.at.elapsed() >= SETTLE_TIME);
+        self.echoed = waiting;
+        let settled: Vec<Echoed> = settled;
         for id in [FIRST_RANGE, SECOND_RANGE] {
             let Some(now) = Reported::of_id(&self.shared, id) else {
                 continue;
             };
             let told = &mut self.told[id as usize];
+            let echoed = |line: &String| {
+                settled
+                    .iter()
+                    .any(|echoed| echoed.range == id && now.line(&echoed.what) == Some(line))
+            };
             changed.extend(
                 now.lines()
-                    .filter(|line| !told.lines().any(|told| told == *line))
+                    .filter(|line| echoed(line) || !told.lines().any(|told| told == *line))
                     .cloned(),
             );
             *told = now;
@@ -467,6 +494,13 @@ impl Connection {
             range.pending_range.set(meters as u32);
         }
         self.follow_on_second(&shared, id, &control);
+        self.echoed
+            .retain(|echoed| (echoed.range, echoed.what.as_str()) != (id, what));
+        self.echoed.push(Echoed {
+            range: id,
+            what: what.to_string(),
+            at: Instant::now(),
+        });
         vec![line.replacen("$S", "$N", 1)]
     }
 
@@ -1006,6 +1040,44 @@ mod tests {
             );
         }
         assert!(connection.shared.second_shown().is_some());
+    }
+
+    /// Standby from a TZMAP9 names both ranges, transmit only the first.
+    /// Pressed right after each other, the second range never stops, so the
+    /// echo that it had left the display showing standby over its picture.
+    #[tokio::test(start_paused = true)]
+    async fn a_standby_that_did_not_happen_is_put_right_on_the_display() {
+        let (mut connection, second) = nxt_connection();
+        let _first_updates = connection.shared.first.controls.control_update_subscribe();
+        let _second_updates = second.control_update_subscribe();
+        connection
+            .shared
+            .second_shown
+            .store(true, Ordering::Relaxed);
+        for controls in [&connection.shared.first.controls, &second] {
+            let transmit = Power::Transmit as u32 as f64;
+            controls.set(&ControlId::Power, transmit, None).unwrap();
+        }
+        connection.changes();
+
+        connection.handle("$S69,1,0,0,0,0,0\r\n");
+        assert_eq!(
+            connection.handle("$S69,1,1,0,0,0,0\r\n"),
+            ["$N69,1,1,0,0,0,0"]
+        );
+        connection.handle("$S69,2,0,0,0,0,0\r\n");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            connection.changes().is_empty(),
+            "the radar gets time to act"
+        );
+
+        tokio::time::sleep(SETTLE_TIME).await;
+        assert_eq!(
+            connection.changes(),
+            ["$N69,2,0,0,0,0,0", "$N69,2,1,0,0,0,0"]
+        );
+        assert!(connection.changes().is_empty(), "told once");
     }
 
     #[tokio::test]
