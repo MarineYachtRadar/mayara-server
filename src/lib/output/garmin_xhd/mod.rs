@@ -28,7 +28,9 @@ use tokio_graceful_shutdown::{SubsystemBuilder, SubsystemHandle};
 
 use crate::brand::garmin::capabilities::cap;
 use crate::brand::garmin::protocol::*;
-use crate::output::{MoreRanges, PendingRange, PlotterWatch, Running, multicast_send, stream};
+use crate::output::{
+    MoreRanges, PendingRange, PlotterWatch, Running, SecondRangeFollows, multicast_send, stream,
+};
 use crate::radar::settings::{ControlId, SharedControls};
 use crate::radar::{Legend, RadarError, RadarInfo, SharedRadars};
 
@@ -216,6 +218,8 @@ pub(super) struct Shared {
     /// Whether the plotter asked for both ranges. It asks for the second one
     /// only on a page that shows it.
     both_ranges: AtomicBool,
+    /// Takes the second range to transmit and standby with the first.
+    second_follows: SecondRangeFollows,
     /// Fed by everything a plotter sends the emulated radar.
     plotter: Arc<PlotterWatch>,
     /// Command acknowledgements waiting to go out on the report stream, which
@@ -236,6 +240,7 @@ impl Shared {
                 pending_range: PendingRange::default(),
                 second: OnceLock::new(),
                 both_ranges: AtomicBool::new(false),
+                second_follows: SecondRangeFollows::default(),
                 plotter: Arc::default(),
                 echo_tx,
                 doppler_picture: AtomicBool::new(false),

@@ -11,7 +11,8 @@
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::net::UdpSocket;
@@ -164,7 +165,7 @@ const FIRST_RANGE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a radar gets to take its second range to standby with its first.
 const SECOND_RANGE_FOLLOWS: Duration = Duration::from_secs(2);
 
-/// Have the second range of a radar follow its first into transmit or
+/// Has the second range of a radar follow its first into transmit or
 /// standby, after the first was asked to go there.
 ///
 /// Radars differ. One ignores a transmit for its second range while it is
@@ -172,37 +173,52 @@ const SECOND_RANGE_FOLLOWS: Duration = Duration::from_secs(2);
 /// transmits. On one the first range takes the second to standby with it,
 /// and a standby of the second alone switches the first back on; on another
 /// each range has its own. So the second is stood down only if it is found
-/// still transmitting a moment after the first stopped, and the first was
-/// not asked to transmit again meanwhile.
-fn second_range_follows(
-    first: SharedControls,
-    second: SharedControls,
-    power: Power,
-    reply_tx: tokio::sync::mpsc::Sender<ControlValue>,
-) {
-    tokio::spawn(async move {
-        let deadline = tokio::time::Instant::now() + FIRST_RANGE_TIMEOUT;
-        while first.get_status() != Some(power) {
-            if tokio::time::Instant::now() >= deadline {
+/// still transmitting a moment after the first stopped.
+///
+/// Following takes a while, and the plotter may ask for the opposite
+/// meanwhile. Only the latest request is followed: the radar may not have
+/// reported yet that it acted on it, so its state alone does not tell.
+#[derive(Default)]
+pub(crate) struct SecondRangeFollows {
+    /// Counts the requests, so one that was overtaken knows.
+    latest: Arc<AtomicU64>,
+}
+
+impl SecondRangeFollows {
+    fn follow(
+        &self,
+        first: SharedControls,
+        second: SharedControls,
+        power: Power,
+        reply_tx: tokio::sync::mpsc::Sender<ControlValue>,
+    ) {
+        let latest = self.latest.clone();
+        let request = latest.fetch_add(1, Ordering::Relaxed) + 1;
+        let overtaken = move || latest.load(Ordering::Relaxed) != request;
+        tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + FIRST_RANGE_TIMEOUT;
+            while first.get_status() != Some(power) {
+                if overtaken() || tokio::time::Instant::now() >= deadline {
+                    return;
+                }
+                tokio::time::sleep(FIRST_RANGE_POLL).await;
+            }
+            let follows = if power == Power::Transmit {
+                second.get_status() != Some(Power::Transmit)
+            } else {
+                tokio::time::sleep(SECOND_RANGE_FOLLOWS).await;
+                first.get_status() == Some(Power::Standby)
+                    && second.get_status() == Some(Power::Transmit)
+            };
+            if !follows || overtaken() {
                 return;
             }
-            tokio::time::sleep(FIRST_RANGE_POLL).await;
-        }
-        let follows = if power == Power::Transmit {
-            second.get_status() != Some(Power::Transmit)
-        } else {
-            tokio::time::sleep(SECOND_RANGE_FOLLOWS).await;
-            first.get_status() == Some(Power::Standby)
-                && second.get_status() == Some(Power::Transmit)
-        };
-        if !follows {
-            return;
-        }
-        let control = ControlValue::new(ControlId::Power, (power as u32).into());
-        if let Err(e) = second.process_plotter_request(control, reply_tx) {
-            log::warn!("{power:?} of the second range cannot be forwarded: {e}");
-        }
-    });
+            let control = ControlValue::new(ControlId::Power, (power as u32).into());
+            if let Err(e) = second.process_plotter_request(control, reply_tx) {
+                log::warn!("{power:?} of the second range cannot be forwarded: {e}");
+            }
+        });
+    }
 }
 
 /// The range the plotter last asked for, reported back to it until the radar

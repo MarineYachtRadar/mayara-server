@@ -157,7 +157,7 @@ fn handle(
             (Some(Power::Transmit), true) => set_power(second, Power::Transmit, reply_tx),
             (Some(Power::Transmit), false) => set_power(second, Power::Standby, reply_tx),
             // Still starting up after a Transmit that was for one range.
-            (Some(Power::Preparing), true) => crate::output::second_range_follows(
+            (Some(Power::Preparing), true) => shared.second_follows.follow(
                 shared.controls.clone(),
                 second.controls.clone(),
                 Power::Transmit,
@@ -292,7 +292,7 @@ fn handle(
         && let Some(second) = shared.second()
     {
         let follow = |power| {
-            crate::output::second_range_follows(
+            shared.second_follows.follow(
                 shared.controls.clone(),
                 second.controls.clone(),
                 power,
@@ -791,6 +791,34 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
 
         assert!(second_updates.try_recv().is_err(), "left transmitting");
+    }
+
+    /// The same with a radar that is slow to say it transmits again: when
+    /// the second range is looked at, the first still reports standby.
+    #[tokio::test(start_paused = true)]
+    async fn a_standby_taken_back_is_dropped_before_the_radar_reports_it() {
+        use crate::output::garmin_xhd::tests::shared_with_two_ranges;
+
+        let (shared, second, _echo_rx) = shared_with_two_ranges();
+        let mut second_updates = second.control_update_subscribe();
+        let set = |controls: &crate::radar::settings::SharedControls, power: Power| {
+            controls
+                .set(&ControlId::Power, power as u32 as f64, None)
+                .unwrap();
+        };
+        shared.both_ranges.store(true, Ordering::Relaxed);
+        set(&second, Power::Transmit);
+        set(&shared.controls, Power::Standby);
+
+        command(&shared, &packet_u8(MSG_TRANSMIT_MODE, 0));
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        command(&shared, &packet_u8(MSG_TRANSMIT_MODE, 1));
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        assert!(second_updates.try_recv().is_err(), "left transmitting");
+
+        set(&shared.controls, Power::Transmit);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(second_updates.try_recv().is_err(), "it transmits already");
     }
 
     #[test]
