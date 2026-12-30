@@ -73,6 +73,39 @@ static PARENT_FEED: AtomicBool = AtomicBool::new(false);
 /// and AIS: while recent, what the chart plotter sends is not used.
 static LAST_OWN_NAV: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 static LAST_OWN_AIS: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+/// When the chart plotter's own-ship navigation was last used.
+static LAST_PARENT_NAV: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// Whether the magnetic heading came from a source mayara found itself, so a
+/// true heading derived from it counts as one too.
+static HEADING_MAGNETIC_OWN: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// Set while a delta from the chart plotter is applied. What arrives this
+    /// way is told apart by how it came in, not by its source label: a
+    /// Signal K server mayara found may well call a source "parent".
+    static FROM_PARENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn from_parent() -> bool {
+    FROM_PARENT.with(std::cell::Cell::get)
+}
+
+/// Marks what is applied as the chart plotter's while it lives.
+struct FromParent;
+
+impl FromParent {
+    fn enter() -> Self {
+        FROM_PARENT.with(|f| f.set(true));
+        FromParent
+    }
+}
+
+impl Drop for FromParent {
+    fn drop(&mut self) {
+        FROM_PARENT.with(|f| f.set(false));
+    }
+}
 
 /// Own-ship navigation as the sources other than the emulator last reported
 /// it. While one reports a position, the emulator sits where that source puts
@@ -305,14 +338,22 @@ pub fn nav_status(args: &Cli) -> NavStatus {
 /// Update AIS vessel data from Signal K message
 fn update_ais_vessel(context: &str, updates: &Value) {
     if let Some(store) = AIS_STORE.get() {
-        mark_now(&LAST_OWN_AIS);
+        // Only a vessel the store takes is AIS of mayara's own: another
+        // context (a Signal K uuid, say) has no MMSI and is dropped there.
+        if AisVesselStore::extract_mmsi(context).is_some() {
+            mark_now(&LAST_OWN_AIS);
+        }
         store.update(context, updates);
     }
 }
 
 fn mark_now(at: &std::sync::Mutex<Option<std::time::Instant>>) {
+    mark_at(at, std::time::Instant::now());
+}
+
+fn mark_at(at: &std::sync::Mutex<Option<std::time::Instant>>, when: std::time::Instant) {
     if let Ok(mut at) = at.lock() {
-        *at = Some(std::time::Instant::now());
+        *at = Some(when);
     }
 }
 
@@ -326,7 +367,7 @@ fn is_recent(at: &std::sync::Mutex<Option<std::time::Instant>>) -> bool {
 /// Whether `source` is one mayara found itself, rather than its own emulator
 /// or the chart plotter that started it.
 fn is_own_source(source: &str) -> bool {
-    source != PARENT_SOURCE && source != EMULATOR_SOURCE
+    source != EMULATOR_SOURCE && !from_parent()
 }
 
 /// Take navigation from the chart plotter that started mayara (`--parent`).
@@ -350,6 +391,10 @@ pub enum ParentDelta {
 /// own context. Each is a fallback, used only while no source mayara found
 /// itself gives the same, so a boat with its own Signal K server or NMEA feed
 /// works as it would without a chart plotter.
+///
+/// The check and the write are not one step: a source of mayara's own that
+/// writes in between is overwritten by this delta, and puts its value back
+/// with its next update, which also defers the chart plotter again.
 pub fn apply_parent_delta(delta: &Value) -> ParentDelta {
     if !PARENT_FEED.load(Ordering::Acquire) {
         return ParentDelta::Refused;
@@ -360,6 +405,8 @@ pub fn apply_parent_delta(delta: &Value) -> ParentDelta {
         if is_recent(&LAST_OWN_NAV) {
             return ParentDelta::Deferred;
         }
+        let _from_parent = FromParent::enter();
+        mark_now(&LAST_PARENT_NAV);
         for values in updates
             .as_array()
             .into_iter()
@@ -615,6 +662,12 @@ pub(crate) fn set_heading_true(heading: Option<f64>, source: &str) {
 
 /// As [`set_heading_true`], for a heading that came in at `seen`.
 fn set_heading_true_seen(heading: Option<f64>, source: &str, seen: std::time::Instant) {
+    set_heading_true_from(heading, source, seen, is_own_source(source));
+}
+
+/// As [`set_heading_true_seen`]; `own` says whether it counts as navigation
+/// from a source mayara found itself.
+fn set_heading_true_from(heading: Option<f64>, source: &str, seen: std::time::Instant, own: bool) {
     use std::f64::consts::TAU;
 
     if static_nav_refuses(static_nav_holds(), source) {
@@ -629,16 +682,19 @@ fn set_heading_true_seen(heading: Option<f64>, source: &str, seen: std::time::In
         );
         // Any real true-heading source (SignalK headingTrue, NMEA0183 HDT,
         // static config) takes permanent precedence over a value derived
-        // from magnetic heading + variation. The emulator does not: a source
-        // it later follows may only send magnetic heading and variation.
-        if source != DERIVED_SOURCE && source != EMULATOR_SOURCE {
+        // from magnetic heading + variation. The emulator and the chart
+        // plotter do not: a source mayara finds later may only send magnetic
+        // heading and variation.
+        if source != DERIVED_SOURCE && source != EMULATOR_SOURCE && !from_parent() {
             TRUE_HEADING_AUTHORITATIVE.store(true, Ordering::Release);
         }
         let h = h.rem_euclid(TAU);
 
         mark_own_ship_nav_fresh();
-        if is_own_source(source) {
-            mark_now(&LAST_OWN_NAV);
+        if own {
+            // When the heading was seen, not now: a variation update that
+            // recomputes an old derived heading must not make it fresh.
+            mark_at(&LAST_OWN_NAV, seen);
         }
         HEADING_FROM_EMULATOR.store(source == EMULATOR_SOURCE, Ordering::Release);
         if source != EMULATOR_SOURCE {
@@ -698,6 +754,7 @@ fn set_heading_magnetic_seen(heading: Option<f64>, source: &str, seen: std::time
         );
         let h = h.rem_euclid(TAU);
         *HEADING_MAGNETIC_SEEN.lock().unwrap() = Some(seen);
+        HEADING_MAGNETIC_OWN.store(is_own_source(source), Ordering::Release);
         let old = HEADING_MAGNETIC.swap(h, Ordering::AcqRel);
         if (old - h).abs() > 0.001 || old.is_nan() {
             broadcast_nav_update("navigation.headingMagnetic", h, source);
@@ -743,8 +800,13 @@ fn recompute_derived_true() {
     };
     let seen = *HEADING_MAGNETIC_SEEN.lock().unwrap();
     if let (Some(t), Some(seen)) = (derive_true_heading(magnetic, variation), seen) {
-        set_heading_true_seen(Some(t), DERIVED_SOURCE, seen);
-        mark_signalk_own_ship_nav_seen();
+        // Derived from the chart plotter's magnetic heading, it is the chart
+        // plotter's too.
+        let own = HEADING_MAGNETIC_OWN.load(Ordering::Acquire);
+        set_heading_true_from(Some(t), DERIVED_SOURCE, seen, own);
+        if own {
+            mark_signalk_own_ship_nav_seen();
+        }
     }
 }
 
@@ -894,6 +956,11 @@ pub(crate) fn clear_own_ship_nav() {
         return;
     }
     if own_ship_nav_age_secs().is_none() {
+        return;
+    }
+    // Nor does the chart plotter's navigation, which is what is shown while
+    // it is being used: it did not come from the upstream that went away.
+    if is_recent(&LAST_PARENT_NAV) {
         return;
     }
     set_heading_true(None, "disconnect");
@@ -4155,6 +4222,8 @@ mod tests {
             PARENT_FEED.store(false, Ordering::Release);
             *LAST_OWN_NAV.lock().unwrap() = None;
             *LAST_OWN_AIS.lock().unwrap() = None;
+            *LAST_PARENT_NAV.lock().unwrap() = None;
+            HEADING_MAGNETIC_OWN.store(false, Ordering::Release);
             set_heading_true(None, "test-reset");
             set_heading_magnetic(None, "test-reset");
             set_magnetic_variation(None);
@@ -4311,6 +4380,98 @@ mod tests {
         );
         assert!(store.get_all_active().iter().all(|v| v.mmsi != "244654321"));
         store.evict(&ais_context(244_000_001));
+    }
+
+    /// A Signal K server mayara found may call a source "parent": that is
+    /// still a source of its own. Only what came in from the chart plotter
+    /// is the chart plotter's.
+    #[test]
+    fn an_upstream_source_called_parent_is_still_its_own() {
+        let _globals = nav_globals();
+        SIGNALK_OWN_SHIP_NAV_SEEN.store(false, Ordering::SeqCst);
+
+        apply_signalk_value(
+            &serde_json::json!({"path": "navigation.position",
+                                "value": {"latitude": 53.19, "longitude": 5.33}}),
+            "parent",
+        );
+        assert!(own_ship_nav_seen());
+        assert!(is_recent(&LAST_OWN_NAV));
+    }
+
+    /// A heading the chart plotter sends as magnetic heading and variation
+    /// stays the chart plotter's once made true, so its next delta is used.
+    #[test]
+    fn a_heading_derived_from_the_chart_plotters_stays_the_chart_plotters() {
+        let _globals = nav_globals();
+        enable_parent_feed();
+        SIGNALK_OWN_SHIP_NAV_SEEN.store(false, Ordering::SeqCst);
+        let magnetic = serde_json::json!({
+            "context": "vessels.self",
+            "updates": [{"values": [
+                {"path": "navigation.headingMagnetic", "value": 1.0},
+                {"path": "navigation.magneticVariation", "value": 0.1},
+            ]}]
+        });
+
+        assert_eq!(apply_parent_delta(&magnetic), ParentDelta::Applied);
+        assert!((get_heading_true().unwrap() - 1.1).abs() < 1e-9);
+        assert!(!own_ship_nav_seen());
+        assert_eq!(apply_parent_delta(&magnetic), ParentDelta::Applied);
+    }
+
+    /// The chart plotter's true heading does not stop a source mayara finds
+    /// later from giving its heading as magnetic heading and variation.
+    #[test]
+    fn the_chart_plotters_heading_does_not_block_a_derived_one() {
+        let _globals = nav_globals();
+        enable_parent_feed();
+        apply_parent_delta(&parent_nav(53.17, 5.41, 4.28));
+        assert!(!TRUE_HEADING_AUTHORITATIVE.load(Ordering::Acquire));
+
+        set_heading_magnetic(Some(1.0), "signalk");
+        set_magnetic_variation(Some(0.1));
+        assert!((get_heading_true().unwrap() - 1.1).abs() < 1e-9);
+    }
+
+    /// A new variation does not make an old magnetic heading fresh again,
+    /// so the chart plotter is not kept out by a heading that stopped.
+    #[test]
+    fn a_new_variation_does_not_freshen_an_old_heading() {
+        let _globals = nav_globals();
+        let long_ago = std::time::Instant::now()
+            .checked_sub(Duration::from_secs(NAV_STALE_AFTER_SECS + 1))
+            .unwrap();
+        set_heading_magnetic_seen(Some(1.0), "signalk", long_ago);
+        set_magnetic_variation(Some(0.1));
+        assert!(!is_recent(&LAST_OWN_NAV));
+    }
+
+    /// A vessel the AIS store cannot take (no MMSI) is not AIS of mayara's
+    /// own, and does not keep the chart plotter's AIS out.
+    #[test]
+    fn a_vessel_without_an_mmsi_is_not_ais_of_its_own() {
+        let _globals = nav_globals();
+        init_ais_store(tokio::sync::broadcast::channel(16).0);
+
+        update_ais_vessel(
+            "vessels.urn:mrn:signalk:uuid:c0d79334-4e25-4245-8892-54e8ccc8021d",
+            &serde_json::json!([{"values": [{"path": "navigation.position",
+                "value": {"latitude": 53.0, "longitude": 5.0}}]}]),
+        );
+        assert!(!is_recent(&LAST_OWN_AIS));
+    }
+
+    /// An upstream going away does not take the chart plotter's navigation,
+    /// which is what is in use, with it.
+    #[test]
+    fn an_upstream_going_away_leaves_the_chart_plotters_navigation() {
+        let _globals = nav_globals();
+        enable_parent_feed();
+        apply_parent_delta(&parent_nav(53.17, 5.41, 4.28));
+
+        clear_own_ship_nav();
+        assert_eq!(get_position(), (Some(53.17), Some(5.41)));
     }
 
     /// Once the followed source disconnects, the emulator moves its boat
