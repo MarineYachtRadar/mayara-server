@@ -207,6 +207,8 @@ class PictureKeys {
     this.#framePending = true;
     this.#requestFrame((now) => {
       this.#framePending = false;
+      // Something may have opened on top while the key was held
+      if (this.#actions.blocked()) this.release();
       if (!this.#mover.moving) return;
       const { x, y } = this.#mover.step(now);
       if (x !== 0 || y !== 0) this.#actions.move(x, y);

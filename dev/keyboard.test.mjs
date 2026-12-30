@@ -18,13 +18,14 @@ const ACTIONS = [
 
 // PictureKeys with every action logged and frames run by hand
 function picture({ blocked = false } = {}) {
+  const block = (now) => (blocked = now);
   const log = [];
   const frames = [];
   const actions = Object.fromEntries(ACTIONS.map((name) => [name, () => log.push(name)]));
   actions.move = (x, y) => log.push([Math.sign(x), Math.sign(y)]);
   actions.blocked = () => blocked;
   const keys = new PictureKeys(actions, (callback) => frames.push(callback));
-  return { keys, log, frame: (now) => frames.shift()?.(now) };
+  return { keys, log, block, frame: (now) => frames.shift()?.(now) };
 }
 
 function key(name, more = {}) {
@@ -156,4 +157,32 @@ test("Moving the cursor takes the keyboard off a button clicked before", () => {
   let blurred = false;
   keys.keyDown(key("ArrowLeft"), { tagName: "BUTTON", blur: () => (blurred = true) }, 0);
   assert.ok(blurred);
+});
+
+test("A held key stops moving when a dialog opens over the picture", () => {
+  const { keys, log, block, frame } = picture();
+  keys.keyDown(key("ArrowRight"), null, 0);
+  block(true);
+  frame(300);
+  block(false);
+  frame(600);
+  assert.equal(log.length, 1);
+});
+
+test("A focused field, slider or button gets its keys instead of the picture", () => {
+  const cases = [
+    [{ tagName: "INPUT", type: "text" }, "i"],
+    [{ tagName: "INPUT", type: "range" }, "ArrowLeft"],
+    [{ tagName: "BUTTON" }, "Enter"],
+  ];
+  for (const [element, name] of cases) {
+    const { keys, log } = picture();
+    let blurred = false;
+    const event = key(name);
+    keys.keyDown(event, { ...element, blur: () => (blurred = true) }, 0);
+    assert.deepEqual([log, event.prevented, blurred], [[], false, false], name);
+
+    keys.keyDown(event, { tagName: "BODY" }, 0);
+    assert.equal(log.length, 1, name);
+  }
 });

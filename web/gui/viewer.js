@@ -1872,6 +1872,7 @@ function setupPictureKeys() {
       if (ppi.adjustingVrmEbl !== null) {
         ppi.adjustVrmEbl(null);
       } else {
+        latestSelection++;
         ppi.selectTarget(null);
         ppi.hideCursor();
       }
@@ -1912,6 +1913,10 @@ function noteAtCursor(text) {
   showCursorReadout(ppi.cursorPlace());
 }
 
+// Counts what was selected, or cleared, with the keys. An acquired target is
+// selected only if nothing else was since it was asked for.
+let latestSelection = 0;
+
 // Enter or Space: the data of the target at the cursor, or else a new target
 async function selectAtCursor() {
   if (ppi.adjustingVrmEbl !== null) {
@@ -1921,6 +1926,7 @@ async function selectAtCursor() {
   const place = ppi.cursorPlace();
   if (place === null) return;
 
+  const selection = ++latestSelection;
   const id = ppi.targetAtCursor();
   if (id !== null) {
     ppi.selectTarget(id);
@@ -1933,6 +1939,7 @@ async function selectAtCursor() {
   }
   noteAtCursor("Acquiring…");
   const result = await acquireTargetAtPosition(place.bearing, place.distance);
+  if (selection !== latestSelection) return;
   if (result) {
     ppi.selectTarget(result.targetId);
     noteAtCursor(`Target T${result.targetId}`);
