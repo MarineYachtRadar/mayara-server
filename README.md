@@ -33,12 +33,13 @@ Fully supported and tested with real hardware:
 - [**Navico**](docs/navico-setup.md) — BR24, 3G, 4G, HALO 20, HALO 20+, HALO 24, HALO 2000–6000
 - [**Raymarine**](docs/raymarine-setup.md) — Quantum and Quantum 2 (with or without a chartplotter), RD and HD radomes, analogue radomes shared by an E-Series Classic chartplotter
 - [**Furuno**](docs/furuno-setup.md) — DRS-NXT series (DRS4D-NXT, DRS6A-NXT, DRS12A-NXT, DRS25A-NXT) including dual range, DRS4W WiFi ("1st Watch"), FAR-2xx7 series
+- [**Garmin**](docs/garmin-setup.md) — Fantom 18x, including dual range and MotionScope (Doppler). We expect every other Fantom, such as the Fantom 24 and the Fantom Pro series, to work as well: Mayara reads from the radar itself what it can do, and offers the controls that go with it
 - [**ONWA**](docs/onwa-setup.md) — KRA-1009, as used with K-ASTRAL chartplotters
 - [**Koden**](docs/koden-setup.md) — RADARpc MDS-51R
 
 Implemented but awaiting real-hardware validation:
 
-- [**Garmin**](docs/garmin-setup.md) — HD, xHD, xHD2, xHD3, Fantom, Fantom Pro (all models including dual range and MotionScope/Doppler)
+- [**Garmin**](docs/garmin-setup.md) — HD, xHD, xHD2, xHD3
 - [**Furuno**](docs/furuno-setup.md) — DRS2D, DRS4DL, DRS6A X-Class, FAR-15x3, FAR-3000
 - [**Koden**](docs/koden-setup.md) — RADARpc series: MDS-50R, MDS-52R, MDS-61R, MDS-62R, MDS-63R, MDS-1R/8R, MDS-9R, MDS-10R, through an MDS-5R, MDS-6R or MDS-11R control box
 - [**Raymarine**](docs/raymarine-setup.md) — Open Array HD/SHD, Magnum, Cyclone
