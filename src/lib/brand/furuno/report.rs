@@ -492,7 +492,7 @@ impl FurunoReportReceiver {
                     match r {
                         Err(_) => {},
                         Ok(cv) => {
-                            if self.take_replayed_target_analyzer(&cv).await {
+                            if self.take_replayed_target_analyzer(0, &cv).await {
                                 continue;
                             }
                             if let Some(ref mut cs) = self.command_sender {
@@ -517,7 +517,7 @@ impl FurunoReportReceiver {
                     match r {
                         Err(_) => {},
                         Ok(cv) => {
-                            if self.take_replayed_target_analyzer(&cv).await {
+                            if self.take_replayed_target_analyzer(1, &cv).await {
                                 continue;
                             }
                             if let Some(ref mut cs) = self.command_sender {
@@ -810,7 +810,7 @@ impl FurunoReportReceiver {
                 // $N63,{auto},{val},{drid},{auto_val},0
                 // $N62,{wire_idx},{unit},{drid}
                 // $N75,{auto},{value},{drid}
-                // $NEF,{enabled},{mode},{screen}
+                // $NEF,{enabled},{mode},{drid},1
                 numbers.get(2).copied().unwrap_or(0.0)
             }
             CommandId::RezBoost | CommandId::BirdMode => {
@@ -1248,7 +1248,7 @@ impl FurunoReportReceiver {
                 }
             }
             CommandId::TargetAnalyzer => {
-                // Response format: $NEF,{enabled},{mode},{screen}
+                // Response format: $NEF,{enabled},{mode},{drid},1
                 // Wire format: enabled=0/1, mode=0(Target)/1(Rain)
                 // Control value: 0=Off, 1=Target, 2=Rain
                 if numbers.len() < 2 {
@@ -1267,7 +1267,8 @@ impl FurunoReportReceiver {
                 } else {
                     2.0 // Rain
                 };
-                self.set_target_analyzer(value);
+                let drid = self.extract_drid(&command_id, &numbers);
+                self.set_target_analyzer(drid, value);
             }
 
             CommandId::Tune => {
@@ -2191,51 +2192,40 @@ impl FurunoReportReceiver {
         lut
     }
 
-    /// Take a confirmed Target Analyzer state, as `0` Off, `1` Target or
-    /// `2` Rain.
-    ///
-    /// Target Analyzer is shared between the ranges of a dual-range antenna:
-    /// the firmware mirrors the state, and the radar only reports it for the
-    /// range the controlling client addressed. Apply it to both ranges so
-    /// Range B's emission gate lifts even when the confirmation arrives as
-    /// Range A.
-    fn set_target_analyzer(&mut self, value: f64) {
-        let range_indices: &[u8] = if self.common_b.is_some() {
-            &[0, 1]
-        } else {
-            &[0]
+    /// Take a confirmed Target Analyzer state of one range, as `0` Off, `1`
+    /// Target or `2` Rain. Each range of a dual-range antenna has its own, and
+    /// only the spokes of a range that has it on carry Doppler classes.
+    fn set_target_analyzer(&mut self, range_idx: u8, value: f64) {
+        let idx = range_idx as usize;
+        let old_mode = self.doppler_wire_mode_for(idx);
+        self.common_for_range(range_idx)
+            .set_value(&ControlId::Doppler, value);
+        let new_mode = self.doppler_wire_mode_for(idx);
+        let common = match self.common_b {
+            Some(ref common_b) if range_idx == 1 => common_b,
+            _ => &self.common,
         };
-        for &range_idx in range_indices {
-            let old_mode = self.doppler_wire_mode_for(range_idx as usize);
-            self.common_for_range(range_idx)
-                .set_value(&ControlId::Doppler, value);
-            let new_mode = self.doppler_wire_mode_for(range_idx as usize);
-            let key = if range_idx == 1 {
-                &self.common_b.as_ref().unwrap().key
-            } else {
-                &self.common.key
-            };
-            if old_mode != new_mode {
-                let low_power = self.model.is_low_power();
-                let legend = if range_idx == 1 {
-                    self.common_b.as_ref().unwrap().info.get_legend()
-                } else {
-                    self.common.info.get_legend()
-                };
-                self.wire_to_legend[range_idx as usize] =
-                    Self::wire_to_legend(&legend, new_mode, low_power);
-                log::debug!("{}: Doppler wire mode changed to {:?}", key, new_mode);
-            }
-            // The first confirmation makes the LUT trustworthy, so spoke
-            // emission can resume.
-            if !self.target_analyzer_known[range_idx as usize] {
-                self.target_analyzer_known[range_idx as usize] = true;
-                log::info!(
-                    "{}: Target Analyzer state confirmed (mode {:?}), spoke output enabled",
-                    key,
-                    self.doppler_wire_mode_for(range_idx as usize)
-                );
-            }
+        if old_mode != new_mode {
+            self.wire_to_legend[idx] = Self::wire_to_legend(
+                &common.info.get_legend(),
+                new_mode,
+                self.model.is_low_power(),
+            );
+            log::debug!(
+                "{}: Doppler wire mode changed to {:?}",
+                common.key,
+                new_mode
+            );
+        }
+        // The first confirmation makes the LUT trustworthy, so spoke
+        // emission can resume.
+        if !self.target_analyzer_known[idx] {
+            self.target_analyzer_known[idx] = true;
+            log::info!(
+                "{}: Target Analyzer state confirmed (mode {:?}), spoke output enabled",
+                common.key,
+                new_mode
+            );
         }
     }
 
@@ -2244,13 +2234,19 @@ impl FurunoReportReceiver {
     /// stands for the state the capture was recorded in. Returns whether
     /// `update` was taken that way; one that is not a value this model's
     /// Doppler control offers is refused.
-    async fn take_replayed_target_analyzer(&mut self, update: &ControlUpdate) -> bool {
+    async fn take_replayed_target_analyzer(
+        &mut self,
+        range_idx: u8,
+        update: &ControlUpdate,
+    ) -> bool {
         let cv = &update.control_value;
         if !self.common.replay || cv.id != ControlId::Doppler {
             return false;
         }
         match cv.as_value().ok().and_then(|v| v.as_f64()) {
-            Some(value) if self.offers_doppler_value(value) => self.set_target_analyzer(value),
+            Some(value) if self.offers_doppler_value(value) => {
+                self.set_target_analyzer(range_idx, value)
+            }
             _ => {
                 let e = RadarError::CannotSetControlId(cv.id);
                 let controls = &self.common.info.controls;
@@ -2914,7 +2910,7 @@ mod tests {
     }
 
     /// A replay takes a client's Target Analyzer setting as the state its
-    /// capture was recorded in, for both ranges, since no `$NEF` will come;
+    /// capture was recorded in, for the range it is set on, since no `$NEF` will come;
     /// a live radar's setting waits for the radar to confirm it.
     #[tokio::test]
     async fn a_replay_decodes_doppler_once_a_client_sets_target_analyzer() {
@@ -2933,17 +2929,22 @@ mod tests {
         let mut live = dual_range_receiver();
         assert!(
             !live
-                .take_replayed_target_analyzer(&update(target.clone()))
+                .take_replayed_target_analyzer(0, &update(target.clone()))
                 .await
         );
         assert_ne!(live.wire_to_legend[0], on(&live));
 
         let mut replay = dual_range_receiver();
         replay.common.replay = true;
-        assert!(replay.take_replayed_target_analyzer(&update(target)).await);
         for range_idx in [0, 1] {
-            assert_eq!(replay.wire_to_legend[range_idx], on(&replay));
-            assert!(replay.target_analyzer_known[range_idx]);
+            assert_ne!(replay.wire_to_legend[range_idx as usize], on(&replay));
+            assert!(
+                replay
+                    .take_replayed_target_analyzer(range_idx, &update(target.clone()))
+                    .await
+            );
+            assert_eq!(replay.wire_to_legend[range_idx as usize], on(&replay));
+            assert!(replay.target_analyzer_known[range_idx as usize]);
         }
         let doppler = |common: &CommonRadar| {
             common
@@ -2954,6 +2955,27 @@ mod tests {
         };
         assert_eq!(doppler(&replay.common), Some(1.));
         assert_eq!(doppler(replay.common_b.as_ref().unwrap()), Some(1.));
+    }
+
+    /// Each range has its own Target Analyzer. Taking Range A's state for
+    /// both painted Range B's plain echoes as moving targets.
+    #[tokio::test]
+    async fn target_analyzer_on_one_range_leaves_the_other_plain() {
+        let mut receiver = dual_range_receiver();
+        let legend = receiver.common.info.get_legend();
+        let low_power = receiver.model.is_low_power();
+        let plain = FurunoReportReceiver::wire_to_legend(&legend, DopplerWireMode::Off, low_power);
+        let doppler = FurunoReportReceiver::wire_to_legend(&legend, DopplerWireMode::On, low_power);
+
+        receiver.process_report("$NEF,1,0,0,1").unwrap();
+        assert_eq!(receiver.target_analyzer_known, [true, false]);
+        receiver.process_report("$NEF,0,0,1,1").unwrap();
+        assert_eq!(receiver.target_analyzer_known, [true, true]);
+        assert!(receiver.wire_to_legend == [doppler, plain]);
+
+        receiver.process_report("$NEF,0,0,0,1").unwrap();
+        receiver.process_report("$NEF,1,0,1,1").unwrap();
+        assert!(receiver.wire_to_legend == [plain, doppler]);
     }
 
     /// A replayed Target Analyzer setting that is not a number is refused
@@ -2969,7 +2991,7 @@ mod tests {
             control_value: ControlValue::new(ControlId::Doppler, Value::from("Target")),
         };
 
-        assert!(replay.take_replayed_target_analyzer(&update).await);
+        assert!(replay.take_replayed_target_analyzer(0, &update).await);
         let reply = reply_rx.try_recv().expect("a reply");
         assert!(reply.error.is_some(), "{reply:?}");
         assert_eq!(replay.wire_to_legend, before);
@@ -2990,7 +3012,7 @@ mod tests {
                 control_value: ControlValue::new(ControlId::Doppler, value.clone()),
             };
 
-            assert!(replay.take_replayed_target_analyzer(&update).await);
+            assert!(replay.take_replayed_target_analyzer(0, &update).await);
             let reply = reply_rx.try_recv().expect("a reply");
             assert!(reply.error.is_some(), "{value}: {reply:?}");
             assert_eq!(replay.wire_to_legend, before, "{value}");

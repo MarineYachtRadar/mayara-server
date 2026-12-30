@@ -354,6 +354,9 @@ impl Command {
                 (CommandId::BirdMode, &[0, RANGE_B]),                   // $RED,0,1
             ]);
         }
+        if self.controls.contains_key(&ControlId::Doppler) {
+            requests.push((CommandId::TargetAnalyzer, &[0, 0, RANGE_B])); // $REF,0,0,1
+        }
         if self.controls.contains_key(&ControlId::ScanAverageMode) {
             requests.push((
                 CommandId::SignalProcessing,
@@ -664,7 +667,7 @@ impl CommandSender for Command {
                 CommandId::ImoEchoSwitch
             }
             ControlId::Doppler => {
-                // Format: $SEF,{enabled},{mode},0,1
+                // Per-range: $SEF,{enabled},{mode},{drid},1
                 // Target Analyzer: value 0=Off, 1=Target, 2=Rain
                 // Wire format: enabled=0/1, mode=0(Target)/1(Rain)
                 let (enabled, mode) = match value {
@@ -675,7 +678,7 @@ impl CommandSender for Command {
                 };
                 cmd.push(enabled);
                 cmd.push(mode);
-                cmd.push(0); // screen: 0=Primary
+                cmd.push(self.dual_range_id);
                 // A chartplotter sends 1 here. Left out, the radar reads
                 // 999 and reports that before putting the 1 back.
                 cmd.push(1);
@@ -1494,6 +1497,18 @@ mod tests {
         }
     }
 
+    /// Range B has a Target Analyzer of its own. Sent without its number, the
+    /// setting changes Range A instead.
+    #[tokio::test]
+    async fn doppler_on_range_b_names_range_b() {
+        let (mut command, info, wire) = nxt();
+        command.dual_range_id = RANGE_B;
+
+        set(&mut command, &info, cv(ControlId::Doppler, json!(1))).await;
+
+        assert_eq!(wire.first(), "$SEF,1,0,1,1");
+    }
+
     /// The level controls that take a screen argument, and the ones that take
     /// the dual range id. Both trail their value with a number that is not the
     /// value, which is exactly the kind of thing that gets swapped.
@@ -1684,6 +1699,7 @@ mod tests {
                 "$R67,0,0,0,1",
                 "$REE,0,1",
                 "$RED,0,1",
+                "$REF,0,0,1",
                 "$R67,0,2,0,1",
             ]
         );
