@@ -35,7 +35,8 @@ function setControls(open) {
 // A step without a `target` is shown centred on the plot. A step whose target
 // is not on the page is skipped, which is how the radar selector step drops
 // out for anyone with a single radar. `panel: "open"` means the step needs the
-// controls panel open to have something to point at.
+// controls panel open to have something to point at. A step with a `when` is
+// shown only if that returns true.
 const STEPS = [
   {
     title: "This is the PPI plot",
@@ -92,7 +93,21 @@ const STEPS = [
       "Close the controls again with this button. The radar keeps running " +
       "and the plot stays live behind the panel.",
   },
+  {
+    when: likelyHasKeyboard,
+    title: "Using the keyboard",
+    text:
+      "The arrow keys move a cursor over the plot, and Enter makes the echo " +
+      "under it a target. + and − change the range, and M sets a range and " +
+      "bearing marker. Press ? at any time for all the keys.",
+  },
 ];
+
+// No browser says whether there is a keyboard. One with a mouse or trackpad
+// nearly always has one, and a phone or tablet on its own has neither.
+function likelyHasKeyboard() {
+  return window.matchMedia("(any-hover: hover) and (any-pointer: fine)").matches;
+}
 
 let steps = [];
 let stepIndex = 0;
@@ -352,7 +367,10 @@ export function startTourIfFirstVisit() {
   // fight for the same screen.
   if (window.self !== window.top) return;
 
-  steps = STEPS.filter((step) => !step.target || document.querySelector(step.target));
+  steps = STEPS.filter(
+    (step) =>
+      (!step.target || document.querySelector(step.target)) && (!step.when || step.when())
+  );
   if (steps.length === 0) return;
 
   // Recorded on showing, not on finishing: closing the tab, navigating away

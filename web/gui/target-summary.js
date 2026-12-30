@@ -2,6 +2,7 @@
 // data boxes. No DOM access, so node tests can import it.
 
 export {
+  EARTH_RADIUS_M,
   DANGER_CPA_M,
   DANGER_TCPA_S,
   isDangerous,
@@ -92,17 +93,21 @@ function unsettled(target) {
  * The `max` most interesting targets: collision dangers first, then tracked
  * targets before ones still acquiring or lost, each group nearest first. A target beyond `maxRange` only makes
  * the list when it is a danger — a fast ship closing from outside the
- * displayed range still deserves a box.
+ * displayed range still deserves a box. A target the user selected heads the
+ * list wherever it is.
  *
- * @param {Array<{range:number, cpa?:number|null, tcpa?:number|null}>} targets
+ * @param {Array<{range:number, selected?:boolean, cpa?:number|null, tcpa?:number|null}>} targets
  */
 function rankInteresting(targets, max, maxRange = Infinity) {
   return targets
     .map((t) => ({ t, danger: isDangerous(t.cpa, t.tcpa) }))
-    .filter(({ t, danger }) => danger || t.range <= maxRange)
+    .filter(({ t, danger }) => t.selected || danger || t.range <= maxRange)
     .sort(
       (a, b) =>
-        b.danger - a.danger || unsettled(a.t) - unsettled(b.t) || a.t.range - b.t.range
+        Boolean(b.t.selected) - Boolean(a.t.selected) ||
+        b.danger - a.danger ||
+        unsettled(a.t) - unsettled(b.t) ||
+        a.t.range - b.t.range
     )
     .slice(0, max)
     .map(({ t, danger }) => ({ ...t, danger }));

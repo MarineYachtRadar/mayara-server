@@ -989,6 +989,11 @@ div.myr_ppi {
   border-color: #ff0000;
 }
 
+.myr_data_box_selected {
+  outline: 2px solid #ffffff;
+  outline-offset: -2px;
+}
+
 .myr_data_box_header {
   display: flex;
   justify-content: space-between;
@@ -1022,4 +1027,77 @@ div.myr_ppi {
   margin: 0;
   text-align: right;
   font-variant-numeric: tabular-nums;
+}
+
+/* The keyboard cursor's bearing and range, in the corner beside the route
+   lozenge so it never covers the echoes being measured. */
+.myr_cursor_readout {
+  position: absolute;
+  bottom: 20px;
+  left: 112px; /* Right of route lozenge (66px + 36px + 2 x 2px border + 6px gap) */
+  height: 36px;
+  padding: 0 14px;
+  display: flex;
+  align-items: center;
+  background: rgba(0, 0, 0, 0.7);
+  border: 2px solid #446;
+  border-radius: 18px;
+  z-index: 100;
+  pointer-events: none;
+  font-family: Verdana, Geneva, sans-serif;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: #ffffff;
+}
+
+.myr_cursor_readout[hidden] {
+  display: none;
+}
+
+.myr_key_help {
+  max-width: min(560px, calc(100vw - 24px));
+  box-sizing: border-box;
+  padding: 16px 20px;
+  background: #111;
+  color: rgb(152, 217, 204);
+  border: 2px solid #446;
+  border-radius: 8px;
+  font-family: Verdana, Geneva, sans-serif;
+  font-size: 13px;
+}
+
+.myr_key_help::backdrop {
+  background: rgba(0, 0, 0, 0.5);
+}
+
+.myr_key_help_title {
+  margin: 0 0 12px;
+  color: #8cf;
+  font-size: 15px;
+}
+
+.myr_key_help_list {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 8px 18px;
+  margin: 0 0 14px;
+}
+
+.myr_key_help_list dt {
+  color: #ffffff;
+  font-weight: bold;
+}
+
+.myr_key_help_list dd {
+  margin: 0;
+}
+
+.myr_key_help_close {
+  padding: 6px 16px;
+  background: #222;
+  color: #8cf;
+  border: 2px solid #446;
+  border-radius: 14px;
+  cursor: pointer;
 }

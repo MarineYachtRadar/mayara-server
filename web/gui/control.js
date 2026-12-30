@@ -23,6 +23,7 @@ export {
   isAcquireTargetMode,
   setAcquireTargetMode,
   acquireTargetAtPosition,
+  dropTarget,
   registerAcquireTargetModeCallback,
   getRadarId,
 };
@@ -35,6 +36,7 @@ import {
   fetchCapabilities,
   setControl as apiSetControl,
   acquireTarget as apiAcquireTarget,
+  deleteTarget as apiDeleteTarget,
   detectMode,
   isStandaloneMode,
   isPlaybackRadar,
@@ -2415,4 +2417,14 @@ async function acquireTargetAtPosition(bearing, distance) {
   }
 
   return result;
+}
+
+/**
+ * Stop tracking a target of the loaded radar
+ * @param {number} targetId
+ * @returns {Promise<boolean>} Whether the server accepted it
+ */
+async function dropTarget(targetId) {
+  if (!radarId || playbackMode) return false;
+  return apiDeleteTarget(radarId, targetId);
 }

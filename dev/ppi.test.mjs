@@ -76,3 +76,79 @@ test("A resolution confirmed by the radar is no second change", () => {
 
   assert.equal(ppi.spokeProcessor, processor);
 });
+
+// A 900 m range on a 1000 x 1000 canvas: two metres to the pixel, with the
+// boat at (500, 500).
+function pictureOf900m({ heading = 0 } = {}) {
+  const ppi = new PPI(null, null, null);
+  ppi.range = 900;
+  ppi.width = ppi.height = 1000;
+  ppi.center_x = ppi.center_y = 500;
+  ppi.beam_length = 450;
+  ppi.trueHeading = heading;
+  return ppi;
+}
+
+function near(actual, expected, tolerance = 0.01) {
+  assert.ok(Math.abs(actual - expected) <= tolerance, `${actual}, not ${expected}`);
+}
+
+test("The cursor appears where the mouse was, and then moves", () => {
+  const ppi = pictureOf900m();
+  ppi.moveCursor(3, 0, { x: 500, y: 400 });
+  near(ppi.cursorPlace().distance, 200);
+  near(ppi.cursorPlace().bearing, 0);
+  ppi.moveCursor(0, -50);
+  near(ppi.cursorPlace().distance, 300);
+});
+
+test("The cursor cannot leave the canvas", () => {
+  const ppi = pictureOf900m();
+  ppi.moveCursor(0, 0);
+  ppi.moveCursor(0, -5000);
+  near(ppi.cursorPlace().distance, 1000);
+});
+
+test("The cursor finds the nearest target within reach, but no lost one", () => {
+  const ppi = pictureOf900m({ heading: Math.PI / 2 });
+  const at = (distance, status = "tracking") => ({
+    status,
+    position: { bearing: Math.PI / 2, distance },
+  });
+  ppi.targets.set(1, at(210));
+  ppi.targets.set(2, at(204));
+  ppi.targets.set(3, at(200, "lost"));
+  ppi.moveCursor(0, 0, { x: 500, y: 400 });
+  near(ppi.cursorPlace().bearing, Math.PI / 2);
+  assert.equal(ppi.targetAtCursor(), 2);
+  ppi.moveCursor(0, -100);
+  assert.equal(ppi.targetAtCursor(), null);
+});
+
+test("Without a heading the cursor's bearing is not called true", () => {
+  const ppi = pictureOf900m({ heading: null });
+  ppi.moveCursor(0, 0, { x: 600, y: 500 });
+  assert.equal(ppi.cursorPlace().isTrue, false);
+  near(ppi.cursorPlace().bearing, Math.PI / 2);
+  assert.equal(ppi.targetAtCursor(), null);
+});
+
+test("Up lengthens the VRM being adjusted and right turns its EBL clockwise", () => {
+  const ppi = pictureOf900m();
+  ppi.setVrmEblMarkers([{ enabled: true, bearing: 0, distance: 100 }]);
+  ppi.adjustVrmEbl(0);
+  ppi.nudgeVrmEbl(3, -10);
+  near(ppi.vrmEbl[0].distance, 120);
+  near(ppi.vrmEbl[0].bearing, (0.5 * Math.PI) / 180, 1e-6);
+  ppi.nudgeVrmEbl(0, 5000);
+  assert.equal(ppi.vrmEbl[0].distance, 0);
+});
+
+test("A selected target that is gone is no longer selected", () => {
+  const ppi = pictureOf900m();
+  ppi.updateTarget(7, { status: "tracking", position: { bearing: 0, distance: 100 } });
+  ppi.selectTarget(7);
+  assert.equal(ppi.getTrackedTargets().arpa[0].selected, true);
+  ppi.removeTarget(7);
+  assert.equal(ppi.selectedTarget, null);
+});

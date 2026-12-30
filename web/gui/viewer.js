@@ -23,6 +23,7 @@ import {
   getCurrentRangeDisplay,
   isAcquireTargetMode,
   acquireTargetAtPosition,
+  dropTarget,
   isPlaybackMode,
 } from "./control.js";
 import {
@@ -39,6 +40,7 @@ import "./vendor/protobuf.min.js";
 import { WebGPURenderer } from "./render_webgpu.js";
 import { WebGLRenderer } from "./render_webgl.js";
 import { PPI } from "./ppi.js";
+import { KEY_HELP, PictureKeys } from "./keyboard.js";
 import { localView } from "./local-view.js";
 import { SpokeBacklog, ClockReader, dropLateSpokes } from "./spoke-backlog.js";
 import { TargetDataBoxes } from "./data-boxes.js";
@@ -355,14 +357,7 @@ window.onload = async function () {
     window.addEventListener("orientationchange", () => ppi.redrawCanvas());
   }
 
-  // Keyboard shortcuts for display zoom
-  document.addEventListener("keydown", (event) => {
-    if (event.key === "i" || event.key === "I") {
-      ppi.zoomIn();
-    } else if (event.key === "o" || event.key === "O") {
-      ppi.zoomOut();
-    }
-  });
+  setupPictureKeys();
 };
 
 // Subscribe to own-ship navigation.headingTrue and navigation.position via the
@@ -1790,7 +1785,15 @@ function cycleVrmEbl(direction) {
   const next =
     (cur + (direction >= 0 ? 1 : VRM_EBL_CYCLE.length - 1)) %
     VRM_EBL_CYCLE.length;
-  vrmEblVisible = VRM_EBL_CYCLE[next];
+  showVrmEbl(VRM_EBL_CYCLE[next]);
+}
+
+function showVrmEbl(visible) {
+  vrmEblVisible = visible;
+  // The arrow keys go back to the cursor once their marker is hidden
+  if (ppi.adjustingVrmEbl !== null && !(visible & (1 << ppi.adjustingVrmEbl))) {
+    ppi.adjustVrmEbl(null);
+  }
   ppi.setVrmEblEnabled(0, (vrmEblVisible & 0x1) !== 0);
   ppi.setVrmEblEnabled(1, (vrmEblVisible & 0x2) !== 0);
   try {
@@ -1822,6 +1825,175 @@ function persistVrmEbl(markers) {
   } catch {
     // ignore quota errors
   }
+}
+
+// ============================================================
+// Keyboard
+// ============================================================
+
+const VRM_EBL_COUNT = 2;
+
+// How long a message about the cursor stays in its readout
+const CURSOR_NOTE_MS = 4000;
+
+let cursorNote = null;
+let cursorNoteTimer = null;
+
+function setupPictureKeys() {
+  const container = document.querySelector(".myr_ppi");
+  const readout = document.createElement("div");
+  readout.className = "myr_cursor_readout";
+  readout.setAttribute("role", "status");
+  readout.hidden = true;
+  container.appendChild(readout);
+  ppi.onCursorChange = showCursorReadout;
+
+  // The cursor first appears where the mouse was last
+  let mouse = null;
+  container.addEventListener("mousemove", (event) => {
+    const rect = container.getBoundingClientRect();
+    mouse = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+  });
+
+  const keys = new PictureKeys({
+    blocked: () =>
+      document.querySelector("dialog[open], .myr_tour, .myr_radar_menu_open") !== null,
+    move: (x, y) => {
+      if (ppi.adjustingVrmEbl !== null) {
+        ppi.nudgeVrmEbl(x, y);
+      } else {
+        ppi.moveCursor(x, y, mouse);
+      }
+    },
+    select: selectAtCursor,
+    drop: dropAtCursor,
+    nextMarker: adjustNextVrmEbl,
+    escape: () => {
+      if (ppi.adjustingVrmEbl !== null) {
+        ppi.adjustVrmEbl(null);
+      } else {
+        latestSelection++;
+        ppi.selectTarget(null);
+        ppi.hideCursor();
+      }
+    },
+    rangeIn: zoomIn,
+    rangeOut: zoomOut,
+    enlarge: () => ppi.zoomIn(),
+    shrink: () => ppi.zoomOut(),
+    help: showKeyHelp,
+  });
+  document.addEventListener("keydown", (event) => keys.keyDown(event, document.activeElement));
+  document.addEventListener("keyup", (event) => keys.keyUp(event));
+  window.addEventListener("blur", () => keys.release());
+}
+
+function showCursorReadout(place) {
+  const readout = document.querySelector(".myr_cursor_readout");
+  readout.hidden = place === null;
+  if (place === null) {
+    cursorNote = null;
+    return;
+  }
+  const degrees = Math.round((place.bearing * 180) / Math.PI) % 360;
+  const bearing = `${String(degrees).padStart(3, "0")}° ${place.isTrue ? "T" : "R"}`;
+  const text = [bearing, ppi.formatDistance(place.distance), cursorNote]
+    .filter((part) => part !== null)
+    .join("  ·  ");
+  if (readout.textContent !== text) readout.textContent = text;
+}
+
+function noteAtCursor(text) {
+  cursorNote = text;
+  clearTimeout(cursorNoteTimer);
+  cursorNoteTimer = setTimeout(() => {
+    cursorNote = null;
+    showCursorReadout(ppi.cursorPlace());
+  }, CURSOR_NOTE_MS);
+  showCursorReadout(ppi.cursorPlace());
+}
+
+// Counts what was selected, or cleared, with the keys. An acquired target is
+// selected only if nothing else was since it was asked for.
+let latestSelection = 0;
+
+// Enter or Space: the data of the target at the cursor, or else a new target
+async function selectAtCursor() {
+  if (ppi.adjustingVrmEbl !== null) {
+    ppi.adjustVrmEbl(null);
+    return;
+  }
+  const place = ppi.cursorPlace();
+  if (place === null) return;
+
+  const selection = ++latestSelection;
+  const id = ppi.targetAtCursor();
+  if (id !== null) {
+    ppi.selectTarget(id);
+    noteAtCursor(`Target T${id}`);
+    return;
+  }
+  if (!place.isTrue) {
+    noteAtCursor("No heading data, cannot acquire");
+    return;
+  }
+  noteAtCursor("Acquiring…");
+  const result = await acquireTargetAtPosition(place.bearing, place.distance);
+  if (selection !== latestSelection) return;
+  if (result) {
+    ppi.selectTarget(result.targetId);
+    noteAtCursor(`Target T${result.targetId}`);
+  } else {
+    noteAtCursor("Could not acquire a target here");
+  }
+}
+
+async function dropAtCursor() {
+  if (ppi.adjustingVrmEbl !== null) return;
+  const id = ppi.targetAtCursor();
+  if (id === null) return;
+  noteAtCursor((await dropTarget(id)) ? `Dropped T${id}` : `Could not drop T${id}`);
+}
+
+// M: adjust marker 1, then marker 2, then go back to the cursor
+function adjustNextVrmEbl() {
+  const next = ppi.adjustingVrmEbl === null ? 0 : ppi.adjustingVrmEbl + 1;
+  if (next >= VRM_EBL_COUNT) {
+    ppi.adjustVrmEbl(null);
+    return;
+  }
+  showVrmEbl(vrmEblVisible | (1 << next));
+  ppi.adjustVrmEbl(next);
+}
+
+function showKeyHelp() {
+  const dialog = document.createElement("dialog");
+  dialog.className = "myr_key_help";
+
+  const title = document.createElement("h2");
+  title.className = "myr_key_help_title";
+  title.textContent = "Keyboard";
+
+  const list = document.createElement("dl");
+  list.className = "myr_key_help_list";
+  for (const [key, meaning] of KEY_HELP) {
+    const dt = document.createElement("dt");
+    dt.textContent = key;
+    const dd = document.createElement("dd");
+    dd.textContent = meaning;
+    list.append(dt, dd);
+  }
+
+  const close = document.createElement("button");
+  close.type = "button";
+  close.className = "myr_key_help_close";
+  close.textContent = "Close";
+  close.addEventListener("click", () => dialog.close());
+
+  dialog.append(title, list, close);
+  dialog.addEventListener("close", () => dialog.remove());
+  document.body.appendChild(dialog);
+  dialog.showModal();
 }
 
 // Play an audio alert
@@ -1919,6 +2091,10 @@ function createHamburgerMenu() {
     closeBtn.addEventListener("click", () => {
       if (controller) {
         controller.classList.remove("myr_controller_open");
+        // A slider that keeps the keyboard would go on changing out of sight
+        if (controller.contains(document.activeElement)) {
+          document.activeElement.blur();
+        }
       }
     });
   }

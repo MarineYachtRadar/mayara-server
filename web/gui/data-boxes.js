@@ -84,6 +84,7 @@ class TargetDataBoxes {
   #box(target, kindClass) {
     const box = document.createElement("div");
     box.className = `myr_data_box ${kindClass}`;
+    if (target.selected) box.classList.add("myr_data_box_selected");
     if (target.danger) box.classList.add("myr_data_box_danger");
     if (target.status) box.classList.add(`myr_data_box_${target.status}`);
 

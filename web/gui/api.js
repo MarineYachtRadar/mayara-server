@@ -446,6 +446,26 @@ export async function acquireTarget(radarId, bearing, distance) {
 }
 
 /**
+ * Stop tracking a target
+ *
+ * @param {string} radarId - The radar ID
+ * @param {number} targetId - The target ID
+ * @returns {Promise<boolean>} True if the server accepted it
+ */
+export async function deleteTarget(radarId, targetId) {
+  await detectMode();
+  try {
+    const response = await apiFetch(`${getRadarsPath()}/${radarId}/targets/${targetId}`, {
+      method: "DELETE",
+    });
+    return response.ok;
+  } catch (e) {
+    console.error(`Target deletion error: ${e}`);
+    return false;
+  }
+}
+
+/**
  * Send a control command to a radar via REST API (v5 format)
  *
  * SignalK Radar API v5 format:
