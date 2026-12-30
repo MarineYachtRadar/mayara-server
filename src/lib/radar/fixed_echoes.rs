@@ -3,12 +3,14 @@
 //! They come back in the same place sweep after sweep, so a map of how often
 //! each spot returns an echo tells them from vessels under way. Target
 //! tracking is not shown them: a passing vessel then neither loses its track
-//! to a buoy nor becomes part of the quay's echo.
+//! to a buoy nor becomes part of the quay's echo. Clients get them in colors of
+//! their own.
 
 use std::f64::consts::{PI, TAU};
 use std::sync::{Arc, Mutex};
 
 use crate::protos::RadarMessage::radar_message::Spoke;
+use crate::radar::Legend;
 
 /// The time over which a spot's echoes are averaged, and for which it is
 /// watched before it can be fixed.
@@ -137,11 +139,19 @@ impl EchoMap {
     }
 }
 
-/// Learns where the fixed echoes of one radar are, and hides them.
+/// Learns where the fixed echoes of one radar are, to hide them from target
+/// tracking and give them their own color.
+///
+/// Each spoke is first given to [`learn`](Self::learn), which decides what
+/// in it is fixed for the calls that follow.
 pub(crate) struct FixedEchoes {
     spokes_per_revolution: usize,
     /// The most recently used first.
     maps: Vec<EchoMap>,
+    /// Which samples of the last spoke learned lie on a fixed spot.
+    fixed: Vec<bool>,
+    /// Which of those the user acquired.
+    acquired: Vec<bool>,
 }
 
 impl FixedEchoes {
@@ -149,25 +159,28 @@ impl FixedEchoes {
         FixedEchoes {
             spokes_per_revolution: usize::from(spokes_per_revolution),
             maps: Vec::new(),
+            fixed: Vec::new(),
+            acquired: Vec::new(),
         }
     }
 
-    /// `spoke` without its fixed echoes, after which the spoke is learned
-    /// from. An echo is a sample of at least `strong_return`, the least that
-    /// tracking looks at.
+    /// Find the fixed spots under `spoke`, and learn from it. An echo is a
+    /// sample of at least `strong_return`, the least that tracking looks at.
     ///
-    /// A Doppler colour does not keep an echo from being fixed: a stationary
+    /// A Doppler color does not keep a spot from being fixed: a stationary
     /// HALO marks the clutter around itself as moving in every sweep.
-    pub(crate) fn hide(&mut self, spoke: &Spoke, held: &[HeldSpot], strong_return: u8) -> Spoke {
-        let mut seen = spoke.clone();
+    pub(crate) fn learn(&mut self, spoke: &Spoke, held: Vec<HeldSpot>, strong_return: u8) {
         let spoke_len = spoke.data.len();
+        self.fixed.clear();
+        self.fixed.resize(spoke_len, false);
+        self.acquired.clear();
+        self.acquired.resize(spoke_len, false);
         if spoke_len == 0 || spoke.range == 0 {
-            return seen;
+            return;
         }
         let spokes = self.spokes_per_revolution;
         let bearings = spokes.min(MAX_BEARINGS);
         let bearing = spoke.angle as usize % spokes * bearings / spokes;
-        let map = self.map_for(spoke.range, spoke_len, bearings);
 
         let true_bearing = spoke.bearing.map(|b| f64::from(b) / spokes as f64 * TAU);
         let sample_m = f64::from(spoke.range) / spoke_len as f64;
@@ -178,23 +191,47 @@ impl FixedEchoes {
             })
         };
 
+        self.select_map(spoke.range, spoke_len, bearings);
+        let map = &mut self.maps[0];
         if map.is_learned(bearing) {
-            for (sample, value) in seen.data.iter_mut().enumerate() {
-                if *value >= strong_return
-                    && map.is_fixed(bearing, sample)
-                    && !is_held(sample, |spot| spot.visible)
-                {
-                    *value = 0;
+            for (sample, &value) in spoke.data.iter().enumerate() {
+                if value > 0 && map.is_fixed(bearing, sample) {
+                    self.fixed[sample] = true;
+                    self.acquired[sample] = is_held(sample, |spot| spot.visible);
                 }
             }
         }
         map.learn(bearing, spoke.time.unwrap_or_default(), |sample| {
             (!is_held(sample, |spot| spot.unlearned)).then(|| spoke.data[sample] >= strong_return)
         });
+    }
+
+    /// The last spoke learned, as target tracking is to see it: without its
+    /// fixed echoes, but for one the user acquired.
+    pub(crate) fn hide(&self, spoke: &Spoke) -> Spoke {
+        let mut seen = spoke.clone();
+        for (sample, value) in seen.data.iter_mut().enumerate() {
+            if self.fixed[sample] && !self.acquired[sample] {
+                *value = 0;
+            }
+        }
         seen
     }
 
-    fn map_for(&mut self, range: u32, spoke_len: usize, bearings: usize) -> &mut EchoMap {
+    /// Give the fixed echoes in `data`, of the last spoke learned, the shades
+    /// of the static background.
+    pub(crate) fn color(&self, data: &mut [u8], legend: &Legend) {
+        for (value, _) in data
+            .iter_mut()
+            .zip(&self.fixed)
+            .filter(|(_, fixed)| **fixed)
+        {
+            *value = legend.as_static_background(*value);
+        }
+    }
+
+    /// Bring the map for this range to the front.
+    fn select_map(&mut self, range: u32, spoke_len: usize, bearings: usize) {
         let known = self
             .maps
             .iter()
@@ -208,20 +245,22 @@ impl FixedEchoes {
                     .insert(0, EchoMap::new(range, spoke_len, bearings));
             }
         }
-        &mut self.maps[0]
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TargetMode;
+    use crate::radar::build_legend;
 
     const SPOKES: u16 = 360;
     const LEN: usize = 100;
     /// One sample is 10 m.
     const RANGE: u32 = 1000;
     const STRONG: u8 = 10;
-    const DOPPLER: u8 = 17;
+    /// An echo mark of a Doppler class in [`legend`].
+    const DOPPLER: u8 = 24;
     const SWEEP_MS: u64 = 2500;
     const LEARN_SWEEPS: u64 = LEARN_MS / SWEEP_MS + 1;
 
@@ -230,6 +269,12 @@ mod tests {
         fixed: FixedEchoes,
         time: u64,
         held: Vec<HeldSpot>,
+        /// What clients see of the last spoke.
+        drawn: Vec<u8>,
+    }
+
+    fn legend() -> Legend {
+        build_legend(&TargetMode::Arpa, 1, false, 16, true)
     }
 
     impl Rig {
@@ -238,6 +283,7 @@ mod tests {
                 fixed: FixedEchoes::new(SPOKES),
                 time: 1_000_000,
                 held: Vec::new(),
+                drawn: Vec::new(),
             }
         }
 
@@ -256,7 +302,10 @@ mod tests {
                 data,
                 ..Default::default()
             };
-            self.fixed.hide(&spoke, &self.held, STRONG).data.to_vec()
+            self.fixed.learn(&spoke, self.held.clone(), STRONG);
+            self.drawn = spoke.data.clone();
+            self.fixed.color(&mut self.drawn, &legend());
+            self.fixed.hide(&spoke).data
         }
 
         fn sweep(&mut self, echoes: &[(usize, u8)]) -> Vec<u8> {
@@ -283,6 +332,21 @@ mod tests {
         let mut rig = Rig::new();
         rig.sweeps(LEARN_SWEEPS + 1, &[(50, DOPPLER)]);
         assert_eq!(rig.sweep(&[(50, DOPPLER)])[50], 0);
+    }
+
+    #[test]
+    fn a_fixed_echo_is_drawn_as_static_background() {
+        let mut rig = Rig::new();
+        rig.sweeps(LEARN_SWEEPS, &[(50, 15)]);
+        assert_eq!(rig.drawn[50], 15, "still learning");
+
+        rig.sweep(&[(49, 1), (50, 15), (51, DOPPLER), (60, 15)]);
+        let shades = legend().static_background_range();
+        assert_eq!(rig.drawn[49], shades.start);
+        assert_eq!(rig.drawn[50], shades.end - 1);
+        assert_eq!(rig.drawn[51], DOPPLER, "a vessel passing");
+        assert_eq!(rig.drawn[60], 15, "not fixed");
+        assert_eq!(rig.drawn[48], 0, "no echo");
     }
 
     #[test]

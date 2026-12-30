@@ -6,8 +6,8 @@ use crate::radar::Legend;
 ///
 /// Legend indices below `pixel_colors` are echo strengths on a scale the radar
 /// chose, and scale linearly onto 0..=255. Above that sit the Doppler classes
-/// and the rendering-only entries (target history, static background), which
-/// are not echoes and map to nothing.
+/// and the target history, which is no echo and maps to nothing. The static
+/// background is echo that mayara gave its own color: it keeps its strength.
 pub(super) fn intensity_table(legend: &Legend) -> [u8; 256] {
     let mut table = [0u8; 256];
 
@@ -19,6 +19,12 @@ pub(super) fn intensity_table(legend: &Legend) -> [u8; 256] {
             .take(legend.pixel_colors as usize)
         {
             *entry = (index * u8::MAX as usize / top as usize) as u8;
+        }
+    }
+
+    for index in legend.static_background_range() {
+        if let Some(strength) = legend.static_background_strength(index) {
+            table[index as usize] = table[strength as usize];
         }
     }
 
@@ -108,7 +114,7 @@ pub(super) fn rescale(
 mod tests {
     use super::*;
     use crate::TargetMode;
-    use crate::radar::default_legend;
+    use crate::radar::{build_legend, default_legend};
 
     fn legend(pixel_values: u8, doppler_levels: u8) -> Legend {
         default_legend(&TargetMode::None, doppler_levels, false, pixel_values)
@@ -132,6 +138,18 @@ mod tests {
         let (first, count) = legend.doppler_approaching.expect("doppler legend");
         let table = intensity_table(&legend);
         assert_eq!(table[(first + count - 1) as usize], u8::MAX);
+    }
+
+    #[test]
+    fn the_static_background_keeps_its_strength() {
+        let legend = build_legend(&TargetMode::Arpa, 0, false, 16, true);
+        let table = intensity_table(&legend);
+        let shades: Vec<u8> = legend
+            .static_background_range()
+            .map(|i| table[i as usize])
+            .collect();
+        assert!(shades[0] > 0 && shades.is_sorted(), "{shades:?}");
+        assert_eq!(shades.last(), Some(&u8::MAX));
     }
 
     #[test]

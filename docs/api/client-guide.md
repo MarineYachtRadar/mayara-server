@@ -287,8 +287,11 @@ a suggested `color` (`#rrggbbaa`).
 - Doppler echoes have their own entries. `dopplerApproaching`, `dopplerReceding` and `dopplerRain`
   are each `[first index, count]`, or `null` if the radar does not have them. With a count above 1,
   a higher index is a stronger echo.
-- Entries of type `history` are target trails, starting at `historyStart`. The entry at
-  `staticBackground` also has this type.
+- Entries of type `staticBackground` are echoes that stay in place: land, buoys and moored vessels. The
+  field `staticBackground` is the index of the first, and they run from weak to strong. Only a server
+  started with `--stationary` has them; otherwise the field is left out. The control
+  `colorFixedEchoes` turns them off, and those echoes are then sent as `normal`.
+- Entries of type `history` are target trails, starting at `historyStart`.
 
 The layout differs per radar and per server setting. Read it from the capabilities; do not hardcode
 indices.

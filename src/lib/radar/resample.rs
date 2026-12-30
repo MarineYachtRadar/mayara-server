@@ -16,10 +16,12 @@
 //! between a spoke and the one after it. A legend index above the strength
 //! levels, such as Doppler or a trail, is never blended into another colour:
 //! a cell takes the nearest real cell's index when that is one, and counts it
-//! as the strongest echo when blending its neighbours.
+//! as the strongest echo when blending its neighbours. The static background is
+//! not blended either, but counts for its own strength.
 
 use crate::protos::RadarMessage::radar_message::Spoke;
 
+use super::Legend;
 use super::spoke::GenericSpoke;
 
 /// A polar grid: spokes a turn and samples a spoke.
@@ -59,15 +61,9 @@ impl SpokeResampler {
     /// Take a finished spoke, its angles counted in native spokes, and return
     /// the spokes it completes on the output angles. Without a grid it goes
     /// out as it is, at its own angle. On a grid it is blended with the spoke
-    /// before it, so its own angles go out with the next one. Legend indices
-    /// below `strength_levels` are echo strengths: the radar's legend can
-    /// change after it is found.
-    pub(crate) fn push(
-        &mut self,
-        spoke: Spoke,
-        grid: Option<Grid>,
-        strength_levels: u8,
-    ) -> Vec<Spoke> {
+    /// before it, so its own angles go out with the next one. The legend comes
+    /// with each spoke: it can change after the radar is found.
+    pub(crate) fn push(&mut self, spoke: Spoke, grid: Option<Grid>, legend: &Legend) -> Vec<Spoke> {
         let mut out = Vec::new();
         let Some(grid) = grid else {
             // A spoke still waiting from a grid just left goes out as it came
@@ -79,16 +75,10 @@ impl SpokeResampler {
         };
         if let Some(previous) = self.held.take() {
             if self.follows(&previous, &spoke) {
-                self.blend(&previous, &spoke.data, grid, strength_levels, &mut out);
+                self.blend(&previous, &spoke.data, grid, legend, &mut out);
             } else {
                 // Nothing to blend with across a missing spoke or a new range
-                let alone = blend_cells(
-                    &previous.data,
-                    &previous.data,
-                    0.,
-                    grid.samples,
-                    strength_levels,
-                );
+                let alone = blend_cells(&previous.data, &previous.data, 0., grid.samples, legend);
                 out.push(self.at_own_angle(&previous, alone));
             }
         }
@@ -128,7 +118,7 @@ impl SpokeResampler {
         previous: &Spoke,
         next: &[u8],
         grid: Grid,
-        strength_levels: u8,
+        legend: &Legend,
         out: &mut Vec<Spoke>,
     ) {
         let native = self.native_spokes;
@@ -139,7 +129,7 @@ impl SpokeResampler {
         let step = self.out_spokes / spokes;
         for v in first..end {
             let t = (v * native - a * spokes) as f32 / spokes as f32;
-            let data = blend_cells(&previous.data, next, t, grid.samples, strength_levels);
+            let data = blend_cells(&previous.data, next, t, grid.samples, legend);
             out.push(self.output(previous, (v % spokes) * step, data));
         }
     }
@@ -147,13 +137,17 @@ impl SpokeResampler {
 
 /// `samples` cells a fraction `t` of the way from spoke `a` to spoke `b`,
 /// which have the same length.
-fn blend_cells(a: &[u8], b: &[u8], t: f32, samples: usize, strength_levels: u8) -> GenericSpoke {
+fn blend_cells(a: &[u8], b: &[u8], t: f32, samples: usize, legend: &Legend) -> GenericSpoke {
     let n = a.len();
     if n == 0 {
         return GenericSpoke::new();
     }
-    let strongest = strength_levels.saturating_sub(1);
-    let strength = |v: u8| v.min(strongest) as f32;
+    let strongest = legend.pixel_colors.saturating_sub(1);
+    let strength = |v: u8| {
+        legend
+            .static_background_strength(v)
+            .unwrap_or(v.min(strongest)) as f32
+    };
     (0..samples)
         .map(|i| {
             let source =
@@ -171,7 +165,7 @@ fn blend_cells(a: &[u8], b: &[u8], t: f32, samples: usize, strength_levels: u8) 
                 .iter()
                 .fold(corners[0], |best, &c| if c.1 > best.1 { c } else { best })
                 .0;
-            if nearest >= strength_levels {
+            if nearest >= legend.pixel_colors {
                 return nearest;
             }
             let value: f32 = corners.iter().map(|&(v, w)| strength(v) * w).sum();
@@ -183,10 +177,17 @@ fn blend_cells(a: &[u8], b: &[u8], t: f32, samples: usize, strength_levels: u8) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TargetMode;
+    use crate::radar::build_legend;
 
     const NATIVE: u16 = 250;
     const OUT: u16 = 2000;
     const LEVELS: u8 = 128;
+
+    fn legend() -> Legend {
+        build_legend(&TargetMode::Arpa, 1, false, LEVELS, true)
+    }
+
     const DOPPLER: u8 = 200;
 
     fn resampler() -> SpokeResampler {
@@ -209,7 +210,7 @@ mod tests {
         let mut seen = vec![0; OUT as usize];
         // One spoke past the turn, which completes its last spoke
         for angle in (0..NATIVE as u32).chain([0]) {
-            for out in resampler.push(spoke(angle, 1852, vec![10; 252]), grid, LEVELS) {
+            for out in resampler.push(spoke(angle, 1852, vec![10; 252]), grid, &legend()) {
                 seen[out.angle as usize] += 1;
             }
         }
@@ -223,7 +224,7 @@ mod tests {
         assert_eq!(coverage(None).iter().sum::<u32>(), NATIVE as u32 + 1);
 
         let mut resampler = resampler();
-        let sent = resampler.push(spoke(1, 1852, vec![1, 2, 3]), None, LEVELS);
+        let sent = resampler.push(spoke(1, 1852, vec![1, 2, 3]), None, &legend());
         // 2000 / 250 is 8
         let mut expected = spoke(1, 1852, vec![1, 2, 3]);
         expected.angle = 8;
@@ -255,11 +256,11 @@ mod tests {
         let mut resampler = resampler();
         assert!(
             resampler
-                .push(spoke(0, 1852, vec![0; 4]), grid, LEVELS)
+                .push(spoke(0, 1852, vec![0; 4]), grid, &legend())
                 .is_empty()
         );
 
-        let sent = resampler.push(spoke(1, 1852, vec![100; 4]), grid, LEVELS);
+        let sent = resampler.push(spoke(1, 1852, vec![100; 4]), grid, &legend());
 
         // The spokes from 0 up to 1, rising from the first to the second
         assert_eq!(sent.first().unwrap().data, [0; 4]);
@@ -283,7 +284,7 @@ mod tests {
         for angle in [0, 1, 2] {
             let mut real = spoke(angle, 1852, vec![0; 2]);
             real.bearing = Some(east + angle);
-            for out in resampler.push(real, grid, LEVELS) {
+            for out in resampler.push(real, grid, &legend()) {
                 let heading = (out.bearing.unwrap() + OUT as u32 - out.angle) % OUT as u32;
                 assert_eq!(heading, east * OUT as u32 / NATIVE as u32, "{}", out.angle);
             }
@@ -293,17 +294,17 @@ mod tests {
     #[test]
     fn range_resampling_ramps_between_samples() {
         assert_eq!(
-            blend_cells(&[0, 100], &[0, 100], 0., 4, LEVELS),
+            blend_cells(&[0, 100], &[0, 100], 0., 4, &legend()),
             [0, 25, 75, 100]
         );
-        assert_eq!(blend_cells(&[7; 3], &[7; 3], 0.5, 9, LEVELS), [7; 9]);
+        assert_eq!(blend_cells(&[7; 3], &[7; 3], 0.5, 9, &legend()), [7; 9]);
     }
 
     /// Doppler is a colour of its own: a cell takes it from the nearest real
     /// cell, or blends strengths with Doppler counted as the strongest echo.
     #[test]
     fn doppler_is_never_blended_into_another_colour() {
-        let cells = blend_cells(&[0, DOPPLER, 0], &[0, DOPPLER, 0], 0., 12, LEVELS);
+        let cells = blend_cells(&[0, DOPPLER, 0], &[0, DOPPLER, 0], 0., 12, &legend());
 
         assert!(cells.contains(&DOPPLER));
         assert!(
@@ -321,9 +322,9 @@ mod tests {
             samples: 4,
         });
         let mut resampler = resampler();
-        resampler.push(spoke(0, 1852, vec![50; 2]), grid, LEVELS);
+        resampler.push(spoke(0, 1852, vec![50; 2]), grid, &legend());
 
-        let sent = resampler.push(spoke(1, 1852, vec![60; 2]), None, LEVELS);
+        let sent = resampler.push(spoke(1, 1852, vec![60; 2]), None, &legend());
 
         let angles: Vec<_> = sent.iter().map(|s| (s.angle, s.data.clone())).collect();
         assert_eq!(angles, [(0, vec![50, 50]), (8, vec![60, 60])]);
@@ -337,11 +338,23 @@ mod tests {
         });
         for (angle, range) in [(2, 1852), (1, 3704)] {
             let mut resampler = resampler();
-            resampler.push(spoke(0, 1852, vec![50; 2]), grid, LEVELS);
+            resampler.push(spoke(0, 1852, vec![50; 2]), grid, &legend());
 
-            let sent = resampler.push(spoke(angle, range, vec![100; 2]), grid, LEVELS);
+            let sent = resampler.push(spoke(angle, range, vec![100; 2]), grid, &legend());
 
             assert_eq!(sent, [spoke(0, 1852, vec![50, 50])]);
         }
+    }
+
+    /// A weak fixed echo beside open water does not smear a strong one.
+    #[test]
+    fn the_static_background_blends_by_its_strength() {
+        let weakest = legend().static_background_range().start;
+        let cells = blend_cells(&[0, weakest, 0], &[0, weakest, 0], 0., 12, &legend());
+        assert!(cells.contains(&weakest));
+        assert!(
+            cells.iter().all(|&c| c == weakest || c <= LEVELS / 8),
+            "{cells:?}"
+        );
     }
 }

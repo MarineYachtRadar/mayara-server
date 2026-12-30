@@ -111,6 +111,9 @@ pub(crate) struct Radar {
     pub doppler_auto_track: bool,
     #[serde(default)]
     pub arpa_show_acquiring: bool,
+    /// Absent means on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_fixed_echoes: Option<bool>,
 }
 
 /// Where the answer to the telemetry question lives, so the user is asked
@@ -653,6 +656,18 @@ impl Persistence {
             }
         }
 
+        // Only a stationary radar has this control.
+        if radar_info
+            .controls
+            .contains_key(&ControlId::ColorFixedEchoes)
+        {
+            let color_fixed_echoes = Some(radar_info.controls.color_fixed_echoes());
+            if radar.color_fixed_echoes != color_fixed_echoes {
+                radar.color_fixed_echoes = color_fixed_echoes;
+                modified = true;
+            }
+        }
+
         // Until the model is known there is no Doppler Auto Track control,
         // and its absence must not overwrite the saved choice.
         if radar_info
@@ -775,6 +790,9 @@ impl Persistence {
             }
             info.controls.set_arpa_max_speed(p.arpa_max_speed);
             info.controls.set_arpa_show_acquiring(p.arpa_show_acquiring);
+            if let Some(on) = p.color_fixed_echoes {
+                info.controls.set_color_fixed_echoes(on);
+            }
         }
     }
 }
@@ -1126,6 +1144,30 @@ mod tests {
         with_arpa.controls.set_arpa_show_acquiring(false);
         p.store(&with_arpa);
         assert!(!p.config.radars[&key].arpa_show_acquiring);
+    }
+
+    /// The color of fixed echoes is on until the user turns it off, and a run
+    /// that is not stationary does not undo that.
+    #[test]
+    fn color_fixed_echoes_survives_a_run_that_is_not_stationary() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = persistence_at(dir.path().join("settings.json"));
+        let mut stationary = found_radar_started_with(&["--stationary"]);
+        let key = stationary.key();
+        stationary.controls.set_user_name("Quay".to_string());
+        p.update_info_from_persistence(&mut stationary);
+        assert!(stationary.controls.color_fixed_echoes());
+        stationary.controls.set_color_fixed_echoes(false);
+        p.store(&stationary);
+
+        let mut moving = found_radar();
+        p.update_info_from_persistence(&mut moving);
+        p.store(&moving);
+        assert_eq!(p.config.radars[&key].color_fixed_echoes, Some(false));
+
+        let mut again = found_radar_started_with(&["--stationary"]);
+        p.update_info_from_persistence(&mut again);
+        assert!(!again.controls.color_fixed_echoes());
     }
 
     /// A radar removed and found again under the same key, as when an

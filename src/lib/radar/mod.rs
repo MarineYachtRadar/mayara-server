@@ -214,6 +214,7 @@ enum PixelType {
     DopplerApproaching,
     DopplerReceding,
     DopplerRain,
+    StaticBackground,
     History,
 }
 
@@ -321,8 +322,47 @@ pub struct Legend {
     pub strong_return: u8,
     pub pixel_colors: u8,
     pub pixels: Vec<Lookup>,
-    /// Color for static background in Static ARPA mode (light grey)
+    /// The first of the shades for echoes that stay in place: land, buoys and
+    /// moored vessels. The entries of type `staticBackground` from here on
+    /// run from the weakest echo to the strongest. Left out unless the radar
+    /// is stationary.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub static_background: Option<u8>,
+}
+
+/// Shades of the static background.
+const STATIC_BACKGROUND_LEVELS: u8 = 8;
+
+impl Legend {
+    /// The legend indices of the static background; empty without one.
+    pub(crate) fn static_background_range(&self) -> std::ops::Range<u8> {
+        self.static_background
+            .map_or(0..0, |first| first..first + STATIC_BACKGROUND_LEVELS)
+    }
+
+    /// `value` in the shade of the static background for its strength. What
+    /// is no plain echo keeps its value: a Doppler color is a vessel's.
+    fn as_static_background(&self, value: u8) -> u8 {
+        match self.static_background {
+            Some(first) if (1..self.pixel_colors).contains(&value) => {
+                let level = u16::from(value - 1) * u16::from(STATIC_BACKGROUND_LEVELS)
+                    / u16::from(self.pixel_colors - 1);
+                first + level as u8
+            }
+            _ => value,
+        }
+    }
+
+    /// The echo strength, below `pixel_colors`, that the static background
+    /// entry `value` stands for, or `None` when it is no such entry.
+    pub(crate) fn static_background_strength(&self, value: u8) -> Option<u8> {
+        let range = self.static_background_range();
+        range.contains(&value).then(|| {
+            let level = u16::from(value - range.start) + 1;
+            (level * u16::from(self.pixel_colors.saturating_sub(1))
+                / u16::from(STATIC_BACKGROUND_LEVELS)) as u8
+        })
+    }
 }
 
 /// A geographic position expressed in degrees latitude and longitude.
@@ -680,7 +720,13 @@ impl RadarInfo {
         let (targets, replay, output) = { (args.targets.clone(), args.is_replay(), args.output) };
         let doppler_levels = if doppler { 1 } else { 0 };
         let has_rain_class = false;
-        let legend = default_legend(&targets, doppler_levels, has_rain_class, pixel_values);
+        let legend = build_legend(
+            &targets,
+            doppler_levels,
+            has_rain_class,
+            pixel_values,
+            args.stationary,
+        );
 
         // Normalize an empty serial to absent so both the key and the stored
         // `serial_no` field treat it the same way (avoids a `Some("")` that
@@ -992,11 +1038,12 @@ impl RadarInfo {
         if doppler != self.doppler {
             self.doppler = doppler;
             self.doppler_levels = if doppler { 1 } else { 0 };
-            self.legend = default_legend(
+            self.legend = build_legend(
                 &self.targets,
                 self.doppler_levels,
                 self.has_rain_class,
                 self.pixel_values,
+                self.stationary,
             );
             log::debug!("Doppler changed to {}", doppler);
         }
@@ -1007,11 +1054,12 @@ impl RadarInfo {
     pub fn set_doppler_levels(&mut self, levels: u8) {
         self.doppler = levels > 0;
         self.doppler_levels = levels;
-        self.legend = default_legend(
+        self.legend = build_legend(
             &self.targets,
             self.doppler_levels,
             self.has_rain_class,
             self.pixel_values,
+            self.stationary,
         );
         log::debug!(
             "Doppler levels changed to {} (doppler={})",
@@ -1026,11 +1074,12 @@ impl RadarInfo {
     pub(crate) fn set_has_rain_class(&mut self, has_rain_class: bool) {
         if has_rain_class != self.has_rain_class {
             self.has_rain_class = has_rain_class;
-            self.legend = default_legend(
+            self.legend = build_legend(
                 &self.targets,
                 self.doppler_levels,
                 self.has_rain_class,
                 self.pixel_values,
+                self.stationary,
             );
             log::debug!("Rain class changed to {}", has_rain_class);
         }
@@ -1038,11 +1087,12 @@ impl RadarInfo {
 
     pub fn set_pixel_values(&mut self, pixel_values: u8) {
         if pixel_values != self.pixel_values {
-            self.legend = default_legend(
+            self.legend = build_legend(
                 &self.targets,
                 self.doppler_levels,
                 self.has_rain_class,
                 pixel_values,
+                self.stationary,
             );
             log::debug!("Pixel_values changed to {}", pixel_values);
         }
@@ -2137,11 +2187,14 @@ const OPAQUE: u8 = 255;
 /// - `0` — no Doppler (HD, plain xHD)
 /// - `1` — single flat Doppler color per direction (Navico HALO)
 /// - `4` — 4-level brightness gradient per direction (Garmin Fantom)
-pub(crate) fn default_legend(
+///
+/// A `stationary` radar gets shades for the static background too.
+pub(crate) fn build_legend(
     targets: &TargetMode,
     doppler_levels: u8,
     has_rain_class: bool,
     pixel_values: u8,
+    stationary: bool,
 ) -> Legend {
     let mut legend = Legend {
         pixels: Vec::new(),
@@ -2164,8 +2217,8 @@ pub(crate) fn default_legend(
     let doppler_total = doppler_levels * 2 + rain_levels;
 
     // Calculate extra colors needed for special purposes
-    let arpa_extra_colors: u8 = if *targets == TargetMode::Arpa {
-        1 // static_background
+    let static_levels: u8 = if stationary {
+        STATIC_BACKGROUND_LEVELS
     } else {
         0
     };
@@ -2178,7 +2231,7 @@ pub(crate) fn default_legend(
                 0
             }
             - 1 // transparent/none color
-            - arpa_extra_colors
+            - static_levels
             - doppler_total,
     );
 
@@ -2230,13 +2283,24 @@ pub(crate) fn default_legend(
         });
     }
 
-    if *targets == TargetMode::Arpa {
-        // Static background color (light grey) for Static ARPA mode
+    if stationary {
+        // The buff that charts paint land in, dim to bright
+        const WEAKEST: [f64; 3] = [58.0, 50.0, 36.0];
+        const STRONGEST: [f64; 3] = [214.0, 190.0, 140.0];
         legend.static_background = Some(legend.pixels.len() as u8);
-        legend.pixels.push(Lookup {
-            r#type: PixelType::History, // Reuse History type for static background
-            color: Color::from("#505050"),
-        });
+        for level in 0..static_levels {
+            let t = f64::from(level) / f64::from(static_levels - 1);
+            let mix = |i: usize| (WEAKEST[i] + (STRONGEST[i] - WEAKEST[i]) * t) as u8;
+            legend.pixels.push(Lookup {
+                r#type: PixelType::StaticBackground,
+                color: Color {
+                    r: mix(0),
+                    g: mix(1),
+                    b: mix(2),
+                    a: OPAQUE,
+                },
+            });
+        }
     }
 
     if doppler_levels > 0 {
@@ -2326,6 +2390,17 @@ pub(crate) fn default_legend(
     legend
 }
 
+/// The legend of a radar that is not stationary.
+#[cfg(test)]
+pub(crate) fn default_legend(
+    targets: &TargetMode,
+    doppler_levels: u8,
+    has_rain_class: bool,
+    pixel_values: u8,
+) -> Legend {
+    build_legend(targets, doppler_levels, has_rain_class, pixel_values, false)
+}
+
 pub(crate) struct CommonRadar {
     pub key: String,
     pub info: RadarInfo,
@@ -2336,8 +2411,8 @@ pub(crate) struct CommonRadar {
     // Common state so we can process spokes
     trails: TrailBuffer,
     blob_detector: Option<BlobDetector>,
-    /// Fixed echoes, kept from the blob detector (stationary installations
-    /// only).
+    /// Fixed echoes, kept from the blob detector and given their own color
+    /// (stationary installations only).
     fixed_echoes: Option<FixedEchoes>,
     /// Where the tracker asks `fixed_echoes` to spare its targets.
     held_spots: HeldSpots,
@@ -2422,7 +2497,8 @@ impl CommonRadar {
             None
         };
 
-        let fixed_echoes = (info.stationary && blob_detector.is_some())
+        let fixed_echoes = info
+            .stationary
             .then(|| FixedEchoes::new(info.spokes_per_revolution));
 
         // Initialize exclusion zones from control values (stationary only)
@@ -2624,6 +2700,7 @@ impl CommonRadar {
                     }
                     ControlId::ArpaDetectMaxSpeed
                     | ControlId::ArpaShowAcquiring
+                    | ControlId::ColorFixedEchoes
                     | ControlId::DopplerAutoTrack => {
                         let value = cv.as_value()?;
                         let result = self
@@ -2994,14 +3071,15 @@ impl CommonRadar {
             // from where the antenna was.
             self.last_spoke_position = spoke_position(&spoke);
 
+            if let Some(fixed) = &mut self.fixed_echoes {
+                let strong_return = self.info.legend.strong_return;
+                fixed.learn(&spoke, self.held_spots.get(), strong_return);
+            }
+
             // Feed spoke to blob detector for target tracking
             if let Some(ref mut detector) = self.blob_detector {
-                let completed_blobs = match &mut self.fixed_echoes {
-                    Some(fixed) => detector.process_spoke(&fixed.hide(
-                        &spoke,
-                        &self.held_spots.get(),
-                        self.info.legend.strong_return,
-                    )),
+                let completed_blobs = match &self.fixed_echoes {
+                    Some(fixed) => detector.process_spoke(&fixed.hide(&spoke)),
                     None => detector.process_spoke(&spoke),
                 };
 
@@ -3048,10 +3126,15 @@ impl CommonRadar {
             // Always broadcast spoke to clients
             self.trails
                 .update_trails(&mut spoke, &self.info.legend, &self.info.controls);
+            // Last, for the trails and the tracker want echo strengths
+            if let Some(fixed) = &self.fixed_echoes
+                && self.info.controls.color_fixed_echoes()
+            {
+                fixed.color(&mut spoke.data, &self.info.legend);
+            }
             match &mut self.picture {
                 Some(resampler) => {
-                    let strength_levels = self.info.legend.pixel_colors;
-                    picture = resampler.push(spoke, picture_grid, strength_levels);
+                    picture = resampler.push(spoke, picture_grid, &self.info.legend);
                 }
                 None => message.spokes.push(spoke),
             }
@@ -4405,6 +4488,34 @@ pub(crate) mod tests {
 
         assert!(!a.stand_down() && !b.stand_down());
         assert_eq!(b.unwatched_for_at(later), Duration::ZERO);
+    }
+
+    /// The static background is there on a stationary radar only, its shades
+    /// run with the strength of the echo, and each gives that strength back.
+    #[test]
+    fn a_stationary_radar_has_shades_for_the_static_background() {
+        for pixel_values in [16, 128, 255] {
+            let legend = build_legend(&TargetMode::Arpa, 4, true, pixel_values, true);
+            let shades = legend.static_background_range();
+            let of_strength: Vec<u8> = (1..legend.pixel_colors)
+                .map(|v| legend.as_static_background(v))
+                .collect();
+            assert!(of_strength.is_sorted(), "{pixel_values}");
+            assert_eq!(of_strength.first(), Some(&shades.start));
+            assert_eq!(of_strength.last(), Some(&(shades.end - 1)));
+            for shade in shades {
+                let strength = legend.static_background_strength(shade).unwrap();
+                assert_eq!(legend.as_static_background(strength), shade);
+            }
+            assert_eq!(legend.as_static_background(0), 0, "no echo");
+            assert_eq!(legend.pixels.len(), legend.history_start as usize + 32);
+        }
+
+        let moving = default_legend(&TargetMode::Arpa, 1, false, 16);
+        assert_eq!(moving.static_background, None);
+        assert_eq!(moving.static_background_strength(16), None);
+        let json = serde_json::to_value(&moving).unwrap();
+        assert!(json.get("staticBackground").is_none(), "left out, not null");
     }
 
     /// Trails, the picture and the tracker all index by angle, so a spoke at

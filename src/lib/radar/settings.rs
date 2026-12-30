@@ -114,6 +114,7 @@ pub enum ControlId {
     ExclusionRect2,
     ExclusionRect3,
     ExclusionRect4,
+    ColorFixedEchoes,
 
     // Trails
     TargetTrails,
@@ -260,6 +261,7 @@ impl ControlId {
             | ControlId::ExclusionRect2
             | ControlId::ExclusionRect3
             | ControlId::ExclusionRect4
+            | ControlId::ColorFixedEchoes
             | ControlId::RangeUnits => Category::Installation,
             ControlId::UserName
             | ControlId::ModelName
@@ -353,6 +355,9 @@ impl ControlId {
             ControlId::ExclusionRect2 => "Second rectangular exclusion zone (stationary only)",
             ControlId::ExclusionRect3 => "Third rectangular exclusion zone (stationary only)",
             ControlId::ExclusionRect4 => "Fourth rectangular exclusion zone (stationary only)",
+            ControlId::ColorFixedEchoes => {
+                "Show land, buoys and moored vessels in a color of their own (stationary only)"
+            }
             ControlId::TargetTrails => "Whether target trails are shown",
             ControlId::TrailsMotion => "How target trails behave",
             ControlId::DopplerTrailsOnly => "Convert only Doppler targets to target trails",
@@ -465,6 +470,7 @@ impl ControlId {
             ControlId::ExclusionRect2 => "Exclusion rect (2)",
             ControlId::ExclusionRect3 => "Exclusion rect (3)",
             ControlId::ExclusionRect4 => "Exclusion rect (4)",
+            ControlId::ColorFixedEchoes => "Color fixed echoes",
             ControlId::InterferenceRejection => "Interference rejection",
             ControlId::LocalInterferenceRejection => "Local interference rejection",
             ControlId::BirdMode => "Bird mode",
@@ -558,6 +564,7 @@ impl ControlId {
             ControlId::ExclusionRect2 => ControlDestination::Target,
             ControlId::ExclusionRect3 => ControlDestination::Target,
             ControlId::ExclusionRect4 => ControlDestination::Target,
+            ControlId::ColorFixedEchoes => ControlDestination::Target,
             ControlId::Sea => ControlDestination::Command,
             ControlId::SeaState => ControlDestination::Command,
             ControlId::Rain => ControlDestination::Command,
@@ -979,6 +986,10 @@ impl SharedControls {
                 .build(&mut controls);
             new_rect(ControlId::ExclusionRect4, 100000.)
                 .wire_units(Units::Meters)
+                .build(&mut controls);
+
+            new_list(ControlId::ColorFixedEchoes, &["Off", "On"])
+                .default_value(1.)
                 .build(&mut controls);
         }
 
@@ -2293,6 +2304,20 @@ impl SharedControls {
     pub fn set_arpa_show_acquiring(&self, value: bool) {
         let mut locked = self.controls.write().unwrap();
         if let Some(control) = locked.controls.get_mut(&ControlId::ArpaShowAcquiring) {
+            let _ = control.set(if value { 1.0 } else { 0.0 }, None, None, None);
+        }
+    }
+
+    /// Whether fixed echoes are drawn in their own color. Unlike other
+    /// switches it is on until the user turns it off.
+    pub fn color_fixed_echoes(&self) -> bool {
+        self.get(&ControlId::ColorFixedEchoes)
+            .is_some_and(|c| c.value != Some(0.0))
+    }
+
+    pub fn set_color_fixed_echoes(&self, value: bool) {
+        let mut locked = self.controls.write().unwrap();
+        if let Some(control) = locked.controls.get_mut(&ControlId::ColorFixedEchoes) {
             let _ = control.set(if value { 1.0 } else { 0.0 }, None, None, None);
         }
     }
