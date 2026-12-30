@@ -441,6 +441,59 @@ pub(super) mod tests {
             .collect()
     }
 
+    /// A radar with one range, or with two when `dual` names this one.
+    fn radar(dual: Option<&str>) -> RadarInfo {
+        use std::net::SocketAddrV4;
+
+        const ADDR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 10000);
+        let args = Cli::parse_from(["mayara"]);
+        RadarInfo::new(
+            &SharedRadars::new(),
+            &args,
+            crate::Brand::Navico,
+            Some("TEST0001"),
+            None,
+            dual,
+            16,
+            2048,
+            1024,
+            ADDR,
+            *ADDR.ip(),
+            ADDR,
+            ADDR,
+            ADDR,
+            |_, _| controls(),
+            false,
+            false,
+        )
+    }
+
+    #[test]
+    fn a_radar_with_doppler_or_two_ranges_is_shown_as_an_nxt() {
+        for (dual, doppler, model) in [
+            (None, false, Model::Drs4dl),
+            (None, true, Model::Drs4dNxt),
+            (Some("A"), false, Model::Drs4dNxt),
+            (Some("A"), true, Model::Drs4dNxt),
+        ] {
+            let mut info = radar(dual);
+            info.set_doppler(doppler);
+            assert_eq!(Model::for_radar(&info), model, "{dual:?} {doppler}");
+        }
+    }
+
+    /// Some radars say only after they are found that they have Doppler.
+    #[test]
+    fn a_radar_found_to_have_doppler_later_becomes_an_nxt() {
+        let mut info = radar(None);
+        let shared = Shared::new(controls(), Model::for_radar(&info));
+        assert_eq!(shared.model(), Model::Drs4dl);
+
+        info.set_doppler(true);
+        shared.settle_model("test", Model::for_radar(&info));
+        assert_eq!(shared.model(), Model::Drs4dNxt);
+    }
+
     #[test]
     fn a_named_interface_limits_where_the_address_is_looked_for() {
         assert_eq!(local_addr(Some("no such interface")), None);

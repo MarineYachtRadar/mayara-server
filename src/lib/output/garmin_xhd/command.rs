@@ -166,6 +166,8 @@ fn handle(
                 shared.controls.clone(),
                 second.controls.clone(),
                 Power::Transmit,
+                // A plotter that goes back to one range has it forgotten.
+                || true,
                 reply_tx.clone(),
             ),
             _ => {}
@@ -301,6 +303,7 @@ fn handle(
                 shared.controls.clone(),
                 second.controls.clone(),
                 power,
+                || true,
                 reply_tx.clone(),
             );
         };

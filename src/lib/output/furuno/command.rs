@@ -293,9 +293,8 @@ struct Connection {
     echoed: Vec<Echoed>,
     reply_tx: tokio::sync::mpsc::Sender<ControlValue>,
     reply_rx: tokio::sync::mpsc::Receiver<ControlValue>,
-    range_reply: Option<Replies>,
-    /// The range [`Self::range_reply`] is awaited for.
-    range_reply_of: u8,
+    /// The answer awaited to the last range asked for, of each range.
+    range_replies: [Option<Replies>; 2],
 }
 
 impl Connection {
@@ -307,8 +306,7 @@ impl Connection {
             echoed: Vec::new(),
             reply_tx,
             reply_rx,
-            range_reply: None,
-            range_reply_of: FIRST_RANGE,
+            range_replies: Default::default(),
         }
     }
 
@@ -324,6 +322,7 @@ impl Connection {
         // A radar speaks first, and a display waits for it.
         let mut out = vec![self.shared.model().modules().to_string()];
         loop {
+            let [first_reply, second_reply] = &mut self.range_replies;
             for line in out.drain(..) {
                 log::trace!("DRS: > {line}");
                 if let Err(e) = write.write_all(format!("{line}\r\n").as_bytes()).await {
@@ -332,17 +331,8 @@ impl Connection {
             }
             tokio::select! {
                 Some(reply) = self.reply_rx.recv() => self.answered(&reply),
-                reply = next_reply(&mut self.range_reply) => match reply {
-                    Some(reply) => {
-                        self.answered(&reply);
-                        if reply.error.is_some()
-                            && let Some(range) = self.shared.range(self.range_reply_of)
-                        {
-                            range.pending_range.clear();
-                        }
-                    }
-                    None => self.range_reply = None,
-                },
+                reply = next_reply(first_reply) => self.range_answered(FIRST_RANGE, reply),
+                reply = next_reply(second_reply) => self.range_answered(SECOND_RANGE, reply),
                 _ = state.tick() => {
                     // A display stays silent for longer than a plotter is
                     // taken to be gone after; its connection says it is
@@ -444,6 +434,21 @@ impl Connection {
         }
     }
 
+    /// The radar answered the range asked for on range `id`, or is done with
+    /// the request.
+    fn range_answered(&mut self, id: u8, reply: Option<ControlValue>) {
+        let Some(reply) = reply else {
+            self.range_replies[id as usize] = None;
+            return;
+        };
+        self.answered(&reply);
+        if reply.error.is_some()
+            && let Some(range) = self.shared.range(id)
+        {
+            range.pending_range.clear();
+        }
+    }
+
     /// The report of a time the source radar counts in seconds.
     fn seconds(&self, what: &str, id: ControlId) -> String {
         let seconds = self.shared.first.control(id).unwrap_or_default().max(0.) as u64;
@@ -473,8 +478,7 @@ impl Connection {
         let reply_tx = match range_m {
             Some(_) => {
                 let (tx, rx) = tokio::sync::mpsc::channel(1);
-                supersede(&mut self.range_reply, rx, log_rejection);
-                self.range_reply_of = id;
+                supersede(&mut self.range_replies[id as usize], rx, log_rejection);
                 tx
             }
             None => self.reply_tx.clone(),
@@ -491,7 +495,7 @@ impl Connection {
         if let Some(meters) = range_m {
             range.pending_range.set(meters as u32);
         }
-        self.follow_on_second(&shared, id, &control);
+        self.follow_on_second(id, &control);
         self.echoed
             .retain(|echoed| (echoed.range, echoed.what.as_str()) != (id, what));
         self.echoed.push(Echoed {
@@ -503,7 +507,8 @@ impl Connection {
     }
 
     /// What a set means for the second range, beyond what was passed on.
-    fn follow_on_second(&self, shared: &Shared, id: u8, control: &ControlValue) {
+    fn follow_on_second(&self, id: u8, control: &ControlValue) {
+        let shared = &self.shared;
         let transmit = ControlValue::new(ControlId::Power, json!(Power::Transmit as u32));
         let transmits = is_transmit(control);
         // A radar has no switch for its second range: it sends it from the
@@ -513,22 +518,25 @@ impl Connection {
         }
         match control.id {
             // The two ranges share a transmitter: the second transmits when
-            // the first does, once it is shown.
+            // the first does, once it is shown. While the first is still on
+            // its way there, what follows it sees that the second is shown.
             ControlId::Range if id == SECOND_RANGE && shared.first.transmits() => {
                 self.pass_to_second(shared, transmit);
             }
             // And to standby with it, shown or not.
-            ControlId::Power if !transmits || shared.second_shown().is_some() => {
+            ControlId::Power => {
                 if let Some(second) = shared.range(SECOND_RANGE) {
                     let power = if transmits {
                         Power::Transmit
                     } else {
                         Power::Standby
                     };
+                    let displays = shared.clone();
                     shared.second_follows.follow(
                         shared.first.controls.clone(),
                         second.controls.clone(),
                         power,
+                        move || displays.second_shown().is_some(),
                         self.reply_tx.clone(),
                     );
                 }
@@ -971,6 +979,111 @@ mod tests {
         set(Power::Transmit).unwrap();
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(asked(&mut second_updates), [transmit]);
+    }
+
+    fn set_power(controls: &SharedControls, power: Power) {
+        controls
+            .set(&ControlId::Power, power as u32 as f64, None)
+            .unwrap();
+    }
+
+    fn powers_asked(updates: &mut Updates) -> Vec<Option<f64>> {
+        std::iter::from_fn(|| updates.try_recv().ok())
+            .map(|update| update.control_value)
+            .filter(|control| control.id == ControlId::Power)
+            .map(|control| control.as_f64().ok())
+            .collect()
+    }
+
+    /// The display switches its second picture on while the radar still
+    /// starts up for the first.
+    #[tokio::test(start_paused = true)]
+    async fn a_second_range_shown_during_start_up_transmits_with_the_first() {
+        let (mut connection, second) = nxt_connection();
+        let _first_updates = connection.shared.first.controls.control_update_subscribe();
+        let mut second_updates = second.control_update_subscribe();
+        let first = connection.shared.first.controls.clone();
+        set_power(&first, Power::Standby);
+        set_power(&second, Power::Standby);
+
+        connection.handle("$S69,2,0,0,60,300,0\r\n");
+        connection.handle("$S62,3,0,1\r\n");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(powers_asked(&mut second_updates).is_empty(), "too early");
+
+        set_power(&first, Power::Transmit);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            powers_asked(&mut second_updates),
+            [Some(Power::Transmit as u32 as f64)]
+        );
+    }
+
+    /// Standby and transmit right after each other, on a radar whose first
+    /// range takes the second to standby with it. What it reported last says
+    /// that both transmit until it has caught up.
+    #[tokio::test(start_paused = true)]
+    async fn a_second_range_taken_down_by_a_short_standby_transmits_again() {
+        let (mut connection, second) = nxt_connection();
+        let _first_updates = connection.shared.first.controls.control_update_subscribe();
+        let mut second_updates = second.control_update_subscribe();
+        let first = connection.shared.first.controls.clone();
+        connection
+            .shared
+            .second_shown
+            .store(true, Ordering::Relaxed);
+        set_power(&first, Power::Transmit);
+        set_power(&second, Power::Transmit);
+
+        connection.handle("$S69,1,0,0,60,300,0\r\n");
+        connection.handle("$S69,2,0,0,60,300,0\r\n");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(powers_asked(&mut second_updates).is_empty());
+
+        // The second range is reported first: asked now, the radar ignores
+        // it, so it is asked again once the first is back.
+        set_power(&second, Power::Standby);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        powers_asked(&mut second_updates);
+        set_power(&first, Power::Standby);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(powers_asked(&mut second_updates).is_empty());
+
+        set_power(&first, Power::Transmit);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            powers_asked(&mut second_updates),
+            [Some(Power::Transmit as u32 as f64)]
+        );
+    }
+
+    /// Each range has a request of its own waiting: one for the second must
+    /// not end what a refusal of the first does.
+    #[tokio::test]
+    async fn a_refused_range_is_the_one_no_longer_reported() {
+        let (mut connection, second) = nxt_connection();
+        let mut first_updates = connection.shared.first.controls.control_update_subscribe();
+        let _second_updates = second.control_update_subscribe();
+
+        connection.handle("$S62,12,0,0\r\n");
+        connection.handle("$S62,3,0,1\r\n");
+        let request = first_updates.try_recv().unwrap();
+        let mut refused = request.control_value;
+        refused.error = Some("no such range".to_string());
+        request.reply_tx.send(refused).await.unwrap();
+
+        let reply = next_reply(&mut connection.range_replies[FIRST_RANGE as usize]).await;
+        connection.range_answered(FIRST_RANGE, reply);
+
+        assert_eq!(connection.shared.first.range(), None);
+        assert!(
+            connection
+                .shared
+                .range(SECOND_RANGE)
+                .unwrap()
+                .range()
+                .is_some()
+        );
     }
 
     #[tokio::test(start_paused = true)]
