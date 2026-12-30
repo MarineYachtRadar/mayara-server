@@ -1,5 +1,7 @@
 export { SpokeProcessorFactory, SpokeProcessingMode };
 
+import { shadeStrength } from "./local-view.js";
+
 // Largest fraction of a revolution treated as a real sweep gap to fill. A
 // larger jump is a duplicate angle, a backward step, or a discontinuity (mode
 // switch, heading-source change), not a gap — filling it would repaint most of
@@ -540,7 +542,7 @@ class SmoothingSpokeProcessor extends ReduceSpokeProcessor {
       if (value < specialStart) return value;
       const shade = value - fixed?.first;
       if (shade >= 0 && shade < fixed.count) {
-        return Math.ceil(((shade + 1) * maxNormal) / fixed.count);
+        return shadeStrength(shade, fixed.count, maxNormal);
       }
       return historyStart > 0 && value >= historyStart ? 0 : strongReturn;
     };

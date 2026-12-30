@@ -55,6 +55,19 @@ function staticBackground(legend) {
   return { first, count };
 }
 
+/**
+ * The strongest echo that shade number `shade` of `count` stands for, as the
+ * server has it (Legend::static_background_strength).
+ */
+function shadeStrength(shade, count, strongest) {
+  return Math.ceil(((shade + 1) * strongest) / count);
+}
+
+/** The shade for an echo (Legend::as_static_background). */
+function strengthShade(strength, count, strongest) {
+  return Math.floor(((strength - 1) * count) / strongest);
+}
+
 class LocalView {
   constructor() {
     this.active = false;
@@ -134,7 +147,7 @@ class LocalView {
     for (let i = 0; i < data.length; i++) {
       const isFixed = data[i] >= fixed.first && data[i] < fixed.first + fixed.count;
       const v = isFixed
-        ? ((data[i] - fixed.first + 1) * strongest) / fixed.count
+        ? shadeStrength(data[i] - fixed.first, fixed.count, strongest)
         : data[i];
       if (v === 0 || v > strongest) continue;
       const cut = Math.floor(seaCut * Math.exp((-i * metersPerPixel) / SEA_CUT_RANGE));
@@ -142,11 +155,9 @@ class LocalView {
       if (shown < 1) {
         data[i] = 0;
       } else if (isFixed) {
-        const level = Math.max(
-          1,
-          Math.round((Math.min(shown, strongest) * fixed.count) / strongest)
-        );
-        data[i] = fixed.first + level - 1;
+        data[i] =
+          fixed.first +
+          strengthShade(Math.min(shown, strongest), fixed.count, strongest);
       } else {
         data[i] = Math.min(shown, strongest);
       }
@@ -166,4 +177,4 @@ class LocalView {
 /** The one view of this page */
 const localView = new LocalView();
 
-export { LocalView, localView, refusesChanges, staticBackground, zoomSteps };
+export { LocalView, localView, refusesChanges, shadeStrength, staticBackground, zoomSteps };

@@ -170,3 +170,22 @@ test("A radar without fixed echoes has no legend entries for them", () => {
   assert.ok(data[0] < 9);
   assert.equal(data[1], DOPPLER);
 });
+
+test("A fixed echo out of reach of the sea control keeps its shade", () => {
+  // 8 is a Koden's, with fewer strengths than there are shades
+  for (const pixelColors of [8, 16, 128]) {
+    const legend = {
+      pixelColors,
+      staticBackground: pixelColors,
+      pixels: Array(LAND_SHADES).fill({ type: "staticBackground" }),
+    };
+    for (let strength = 1; strength < pixelColors; strength++) {
+      // As the server shades it
+      const shade =
+        pixelColors + Math.floor(((strength - 1) * LAND_SHADES) / (pixelColors - 1));
+      const data = spoke(shade);
+      viewing({ sea: 100 }).adjust(data, 3 * NM, legend);
+      assert.equal(data.at(-1), shade, `${strength} of ${pixelColors}`);
+    }
+  }
+});
