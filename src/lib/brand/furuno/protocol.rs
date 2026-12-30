@@ -949,6 +949,14 @@ pub(crate) const GUARD_MODE_FAN: i32 = 1;
 /// 0..3599 and refuses a negative number.
 pub(crate) const HEADING_ADJUST_FULL_TURN: i32 = 3600;
 
+/// Turn mayara's bearing alignment into the radar's, or back, in tenths of a
+/// degree within one turn. A Furuno turns its picture anticlockwise for a
+/// positive alignment, where a Garmin does for a negative one, as mayara's
+/// control has it.
+pub(crate) fn opposite_heading_adjust(tenths: i32) -> i32 {
+    (-tenths).rem_euclid(HEADING_ADJUST_FULL_TURN)
+}
+
 /// The `$SEC` channel that leaves the choice to the radar.
 pub(crate) const TX_CHANNEL_AUTO: i32 = 0;
 

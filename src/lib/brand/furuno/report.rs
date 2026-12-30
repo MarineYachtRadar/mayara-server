@@ -16,7 +16,8 @@ use super::protocol::{
     HEADING_ADJUST_FULL_TURN, HEADING_STATE_VALID, KEEP_ALIVE, LOW_POWER_CONTRAST,
     LOW_POWER_CONTRAST_TOP, LOW_POWER_LEVEL_STEP, PIXEL_VALUES, RadarModel, SPOKE_ALIGNMENT_MASK,
     SPOKE_ANGLE_HIGH_MASK, SPOKE_LEN, TILE_MAGIC, TILE_REPEAT_DEFAULT, TILE_SCALE, TX_CHANNEL_AUTO,
-    WIRE_UNIT_KM, WIRE_UNIT_KYD, WIRE_UNIT_SM, wire_index_to_meters_for_unit,
+    WIRE_UNIT_KM, WIRE_UNIT_KYD, WIRE_UNIT_SM, opposite_heading_adjust,
+    wire_index_to_meters_for_unit,
 };
 use super::settings;
 use crate::Cli;
@@ -1141,6 +1142,7 @@ impl FurunoReportReceiver {
                 if !(0.0..HEADING_ADJUST_FULL_TURN as f64).contains(&tenths) {
                     bail!("HeadingAdjust report {} is not within one turn", tenths);
                 }
+                let tenths = opposite_heading_adjust(tenths.round() as i32) as f64;
                 for common in self.both_ranges() {
                     common.set_value(&ControlId::BearingAlignment, tenths);
                 }
@@ -2752,14 +2754,15 @@ mod tests {
         assert_eq!(receiver.model, RadarModel::DRS4DNXT);
     }
 
-    /// The alignment comes back in tenths of a degree, 0 to 3599, and one past
-    /// half a turn is the bearing left of the bow. A DRS4D-NXT reported
-    /// `$N81,70,0` and `$N81,3550,0` for 7.0 and -5.0 degrees.
+    /// The alignment comes back in tenths of a degree, 0 to 3599, counted the
+    /// other way round from mayara's: a DRS2D-NXT turned its picture
+    /// anticlockwise when it went up, a Fantom when it went down.
     #[tokio::test]
     async fn a_reported_alignment_reads_in_degrees_either_side_of_the_bow() {
         for (report, expected) in [
-            ("$N81,70,0", 7.0),
-            ("$N81,3550,0", -5.0),
+            ("$N81,0,0", 0.0),
+            ("$N81,70,0", -7.0),
+            ("$N81,3550,0", 5.0),
             ("$N81,1800,0", 180.0),
         ] {
             let mut receiver = nxt_receiver();
@@ -2781,7 +2784,7 @@ mod tests {
         receiver.process_report("$N81,70,0").unwrap();
         assert!(receiver.process_report("$N81,65486,0").is_err());
 
-        assert_alignment(&receiver.common, 7.0, "after the echo");
+        assert_alignment(&receiver.common, -7.0, "after the echo");
     }
 
     /// The alignment is the antenna's, so a dual-range radar shows it on both
@@ -2792,8 +2795,8 @@ mod tests {
 
         receiver.process_report("$N81,3550,0").unwrap();
 
-        assert_alignment(&receiver.common, -5.0, "Range A");
-        assert_alignment(receiver.common_b.as_ref().unwrap(), -5.0, "Range B");
+        assert_alignment(&receiver.common, 5.0, "Range A");
+        assert_alignment(receiver.common_b.as_ref().unwrap(), 5.0, "Range B");
     }
 
     /// A report whose alignment is missing, not a number or outside the
@@ -2808,8 +2811,8 @@ mod tests {
             assert!(receiver.process_report(report).is_err(), "{report}");
         }
 
-        assert_alignment(&receiver.common, 7.0, "Range A");
-        assert_alignment(receiver.common_b.as_ref().unwrap(), 7.0, "Range B");
+        assert_alignment(&receiver.common, -7.0, "Range A");
+        assert_alignment(receiver.common_b.as_ref().unwrap(), -7.0, "Range B");
     }
 
     /// The antenna height is the second field, in meters, and the antenna's,

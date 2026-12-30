@@ -5,9 +5,9 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use std::f64::consts::TAU;
 
 use super::protocol::{
-    CommandId, CommandMode, GUARD_MODE_FAN, GUARD_MODE_OFF, HEADING_ADJUST_FULL_TURN, SPOKES,
-    TX_CHANNEL_AUTO, TX_CHANNEL_MAX, WIRE_UNIT_KM, WIRE_UNIT_KYD, WIRE_UNIT_NM, WIRE_UNIT_SM,
-    meters_to_wire_index_for_unit, wire_unit_for_meters,
+    CommandId, CommandMode, GUARD_MODE_FAN, GUARD_MODE_OFF, SPOKES, TX_CHANNEL_AUTO,
+    TX_CHANNEL_MAX, WIRE_UNIT_KM, WIRE_UNIT_KYD, WIRE_UNIT_NM, WIRE_UNIT_SM,
+    meters_to_wire_index_for_unit, opposite_heading_adjust, wire_unit_for_meters,
 };
 use crate::brand::CommandSender;
 use crate::radar::range::Ranges;
@@ -598,10 +598,8 @@ impl CommandSender for Command {
             }
             ControlId::BearingAlignment => {
                 // Format: $S81,{tenths of a degree},0
-                // The radar takes 0..3599, so a negative alignment goes out
-                // as the same bearing counted the other way round.
                 let tenths = (cv.as_f64()? * 10.).round() as i32;
-                cmd.push(tenths.rem_euclid(HEADING_ADJUST_FULL_TURN));
+                cmd.push(opposite_heading_adjust(tenths));
                 cmd.push(0);
                 CommandId::HeadingAdjust
             }
@@ -1367,17 +1365,17 @@ mod tests {
 
     // ----- Installation -----
 
-    /// The alignment goes out in tenths of a degree, and the radar takes only
-    /// 0..3599: a negative alignment is the same bearing counted the other
-    /// way round.
+    /// The alignment goes out in tenths of a degree, counted the other way
+    /// round, and the radar takes only 0..3599.
     #[tokio::test]
     async fn bearing_alignment_goes_out_as_tenths_of_a_degree_within_one_turn() {
         let cases = [
-            (json!(7), "$S81,70,0"),
-            (json!(12.3), "$S81,123,0"),
+            (json!(7), "$S81,3530,0"),
+            (json!(12.3), "$S81,3477,0"),
             (json!(0), "$S81,0,0"),
-            (json!(-5), "$S81,3550,0"),
-            (json!(-0.1), "$S81,3599,0"),
+            (json!(-5), "$S81,50,0"),
+            (json!(-0.1), "$S81,1,0"),
+            (json!(0.1), "$S81,3599,0"),
             (json!(180), "$S81,1800,0"),
             (json!(-180), "$S81,1800,0"),
         ];
