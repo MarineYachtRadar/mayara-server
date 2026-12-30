@@ -459,11 +459,9 @@ impl Connection {
             log::debug!("DRS command: {line} is of a range the radar does not have");
             return Vec::new();
         };
-        // The two ranges share a transmitter, and Target Analyzer is one
-        // setting for both: either is passed to the first range, and from
-        // there to the second.
-        let of_antenna = [POWER, TARGET_ANALYZER].contains(&what);
-        let range = if of_antenna { &shared.first } else { asked };
+        // The two ranges share a transmitter: power is passed to the first
+        // range, and from there to the second.
+        let range = if what == POWER { &shared.first } else { asked };
         let Some(control) = decode(what, fields, range) else {
             log::debug!("DRS command: {line} is not passed on");
             return Vec::new();
@@ -535,7 +533,6 @@ impl Connection {
                     );
                 }
             }
-            ControlId::Doppler => self.pass_to_second(shared, control.clone()),
             _ => {}
         }
     }
@@ -1081,49 +1078,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn target_analyzer_switches_doppler_on_both_ranges() {
+    async fn target_analyzer_switches_doppler_on_the_range_it_names() {
         let (mut connection, second) = nxt_connection();
         let mut first_updates = connection.shared.first.controls.control_update_subscribe();
         let mut second_updates = second.control_update_subscribe();
+        let doppler = |updates: &mut Updates| {
+            let control = updates.try_recv().ok()?.control_value;
+            assert_eq!(control.id, ControlId::Doppler);
+            control.as_f64().ok()
+        };
+
+        assert_eq!(connection.handle("$SEF,1,0,1,1\r\n"), ["$NEF,1,0,1,1"]);
+        assert_eq!(doppler(&mut second_updates), Some(1.));
+        assert_eq!(doppler(&mut first_updates), None);
 
         assert_eq!(connection.handle("$SEF,1,0,0,1\r\n"), ["$NEF,1,0,0,1"]);
-        for updates in [&mut first_updates, &mut second_updates] {
-            let control = updates.try_recv().unwrap().control_value;
-            assert_eq!(
-                (control.id, control.as_f64().ok()),
-                (ControlId::Doppler, Some(1.))
-            );
-        }
+        assert_eq!(doppler(&mut first_updates), Some(1.));
+        assert_eq!(doppler(&mut second_updates), None);
 
         // Switched on again while on, the mode the radar is in is kept.
-        connection
-            .shared
-            .first
-            .controls
-            .set(&ControlId::Doppler, 2., None)
-            .unwrap();
+        let first = connection.shared.first.controls.clone();
+        first.set(&ControlId::Doppler, 2., None).unwrap();
         connection.handle("$SEF,1,0,0,1\r\n");
-        let control = first_updates.try_recv().unwrap().control_value;
-        assert_eq!(control.as_f64().ok(), Some(2.));
+        assert_eq!(doppler(&mut first_updates), Some(2.));
 
-        assert_eq!(
-            connection
-                .changes()
-                .iter()
-                .filter(|l| l.starts_with("$NEF"))
-                .count(),
-            2
-        );
+        let lines = connection.changes();
+        assert!(lines.contains(&"$NEF,1,0,0".to_string()), "{lines:?}");
+        assert!(lines.contains(&"$NEF,0,0,1".to_string()), "{lines:?}");
+
         connection.handle("$SEF,0,0,0,1\r\n");
-        assert_eq!(
-            first_updates
-                .try_recv()
-                .unwrap()
-                .control_value
-                .as_f64()
-                .ok(),
-            Some(0.)
-        );
+        assert_eq!(doppler(&mut first_updates), Some(0.));
     }
 
     #[test]

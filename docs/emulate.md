@@ -607,8 +607,8 @@ own colour. A Furuno has no colour for targets that go away: those are drawn
 as strong echoes, as they are with Target Analyzer off. The display's choice
 between the Target and Rain modes is not passed on.
 
-Target Analyzer is one setting for both ranges, as on a real NXT: switching
-it switches Doppler on both ranges of the radar.
+Each range has its own Target Analyzer, as on a real NXT: switching it
+switches Doppler on that range of the radar only.
 
 The heading goes with the picture when Mayara has one, from the radar or
 from the boat's navigation data. Without it TimeZero shows "No Heading
