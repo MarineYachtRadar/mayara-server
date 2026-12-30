@@ -186,6 +186,15 @@ impl Range<'_> {
             .unwrap_or(DEFAULT_RANGE_M)
     }
 
+    /// Take from the legend of this range's picture whether it marks moving
+    /// targets. Each range has a legend of its own, and one may know before
+    /// the other.
+    fn settle_doppler(&self, legend: &Legend) {
+        let marks_moving_targets = legend.doppler_approaching.is_some();
+        self.doppler_picture
+            .store(marks_moving_targets, Ordering::Relaxed);
+    }
+
     fn set_pending_range(&self, range_m: u32) {
         self.pending_range.set(range_m);
     }
@@ -200,8 +209,10 @@ pub(super) struct Shared {
     /// The first range of the source radar, or its only one.
     controls: SharedControls,
     pending_range: PendingRange,
-    /// The second range of a radar that has two, once it is found.
-    second: OnceLock<(SharedControls, PendingRange)>,
+    /// The second range of a radar that has two, once it is found, with
+    /// what [`Shared::pending_range`] and [`Shared::doppler_picture`] are
+    /// for the first.
+    second: OnceLock<(SharedControls, PendingRange, AtomicBool)>,
     /// Whether the plotter asked for both ranges. It asks for the second one
     /// only on a page that shows it.
     both_ranges: AtomicBool,
@@ -210,9 +221,9 @@ pub(super) struct Shared {
     /// Command acknowledgements waiting to go out on the report stream, which
     /// owns the socket they have to be sent from.
     echo_tx: mpsc::Sender<Vec<u8>>,
-    /// Whether the radar's picture has colours for moving targets. A radar
-    /// may have the Doppler control without (a HALO 20), and says what it
-    /// is only some time after it is found.
+    /// Whether the picture of the first range has colours for moving
+    /// targets. A radar may have the Doppler control without (a HALO 20),
+    /// and says what it is only some time after it is found.
     doppler_picture: AtomicBool,
 }
 
@@ -251,23 +262,30 @@ impl Shared {
 
     /// The second range, for a radar that has one.
     fn second(&self) -> Option<Range<'_>> {
-        self.second.get().map(|(controls, pending_range)| Range {
-            ids: &RANGE_B,
-            controls,
-            pending_range,
-            doppler_picture: &self.doppler_picture,
-        })
+        self.second
+            .get()
+            .map(|(controls, pending_range, doppler_picture)| Range {
+                ids: &RANGE_B,
+                controls,
+                pending_range,
+                doppler_picture,
+            })
+    }
+
+    /// The range with these ids, if the radar has it.
+    fn range(&self, ids: &'static RangeIds) -> Option<Range<'_>> {
+        if std::ptr::eq(ids, &RANGE_B) {
+            self.second()
+        } else {
+            Some(self.first())
+        }
     }
 
     /// The second range of the source radar was found.
     fn add_second(&self, controls: SharedControls) {
-        let _ = self.second.set((controls, PendingRange::default()));
-    }
-
-    fn settle_doppler(&self, legend: &Legend) {
-        let marks_moving_targets = legend.doppler_approaching.is_some();
-        self.doppler_picture
-            .store(marks_moving_targets, Ordering::Relaxed);
+        let _ = self
+            .second
+            .set((controls, PendingRange::default(), AtomicBool::new(false)));
     }
 
     /// Whether both ranges are sent: the radar has two and the plotter asked
@@ -515,14 +533,36 @@ pub(super) mod tests {
         )
     }
 
-    /// A radar that marks moving targets, in its controls and its picture.
-    pub(super) fn shared_with_doppler() -> (Shared, mpsc::Receiver<Vec<u8>>) {
+    /// The legend of a picture that marks moving targets.
+    pub(super) fn doppler_legend() -> Legend {
         use crate::TargetMode;
         use crate::radar::default_legend;
 
+        default_legend(&TargetMode::None, 1, false, 16)
+    }
+
+    /// A radar that marks moving targets, in its controls and its picture.
+    pub(super) fn shared_with_doppler() -> (Shared, mpsc::Receiver<Vec<u8>>) {
         let (shared, echo_rx) = Shared::new(controls_with_doppler());
-        shared.settle_doppler(&default_legend(&TargetMode::None, 1, false, 16));
+        shared.first().settle_doppler(&doppler_legend());
         (shared, echo_rx)
+    }
+
+    /// The two ranges learn what their pictures show one after the other,
+    /// each from its own legend. What the one has not learnt yet must not
+    /// take MotionScope from the other.
+    #[test]
+    fn each_range_knows_of_its_own_picture_whether_it_marks_moving_targets() {
+        use crate::TargetMode;
+        use crate::radar::default_legend;
+
+        let (shared, _second, _echo_rx) = shared_with_two_ranges();
+        let plain = default_legend(&TargetMode::None, 0, false, 16);
+
+        shared.second().unwrap().settle_doppler(&plain);
+
+        assert!(shared.first().has_doppler());
+        assert!(!shared.second().unwrap().has_doppler());
     }
 
     /// The state of a radar with two ranges, both found, and the controls of
@@ -531,6 +571,7 @@ pub(super) mod tests {
         let (shared, echo_rx) = shared_with_doppler();
         let second = controls_with_doppler();
         shared.add_second(second.clone());
+        shared.second().unwrap().settle_doppler(&doppler_legend());
         (shared, second, echo_rx)
     }
 

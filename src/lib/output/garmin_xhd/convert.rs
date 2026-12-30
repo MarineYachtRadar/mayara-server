@@ -146,7 +146,9 @@ impl XhdEncoder {
         self.intensity = intensity_table(legend);
         self.below_motionscope = below_motionscope_table(legend);
         self.motionscope = motionscope_table(legend);
-        self.shared.settle_doppler(legend);
+        if let Some(range) = self.shared.range(self.ids) {
+            range.settle_doppler(legend);
+        }
     }
 }
 
@@ -158,16 +160,11 @@ impl SpokeEncoder for XhdEncoder {
     fn encode(&mut self, spoke: &Spoke, out: &mut VecDeque<Vec<u8>>) {
         let both_ranges = self.shared.both_ranges();
         let second = std::ptr::eq(self.ids, &RANGE_B);
-        let range = if second {
-            // The plotter draws the second range only while it asked for it.
-            if !both_ranges {
-                return;
-            }
-            self.shared.second()
-        } else {
-            Some(self.shared.first())
-        };
-        let Some(range) = range else {
+        // The plotter draws the second range only while it asked for it.
+        if second && !both_ranges {
+            return;
+        }
+        let Some(range) = self.shared.range(self.ids) else {
             return;
         };
 

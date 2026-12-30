@@ -172,7 +172,8 @@ const SECOND_RANGE_FOLLOWS: Duration = Duration::from_secs(2);
 /// transmits. On one the first range takes the second to standby with it,
 /// and a standby of the second alone switches the first back on; on another
 /// each range has its own. So the second is stood down only if it is found
-/// still transmitting a moment after the first stopped.
+/// still transmitting a moment after the first stopped, and the first was
+/// not asked to transmit again meanwhile.
 fn second_range_follows(
     first: SharedControls,
     second: SharedControls,
@@ -191,7 +192,8 @@ fn second_range_follows(
             second.get_status() != Some(Power::Transmit)
         } else {
             tokio::time::sleep(SECOND_RANGE_FOLLOWS).await;
-            second.get_status() == Some(Power::Transmit)
+            first.get_status() == Some(Power::Standby)
+                && second.get_status() == Some(Power::Transmit)
         };
         if !follows {
             return;

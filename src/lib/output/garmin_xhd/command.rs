@@ -21,7 +21,7 @@ use crate::radar::{Power, RadarError};
 
 use super::convert::nearest_xhd_range;
 use super::{
-    GAIN_MODE_AUTO, Range, RangeIds, SEA_MODE_AUTO, SEA_MODE_MANUAL, SEA_MODE_OFF, Shared,
+    GAIN_MODE_AUTO, RANGE_B, Range, RangeIds, SEA_MODE_AUTO, SEA_MODE_MANUAL, SEA_MODE_OFF, Shared,
     packet_u8, parse,
 };
 
@@ -45,10 +45,12 @@ pub(super) async fn run(
     subsys: &mut SubsystemHandle,
 ) -> Result<(), RadarError> {
     let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<ControlValue>(REPLY_CHANNEL_DEPTH);
-    // The answer to the latest range request, which has a channel of its
-    // own: a reply does not say which request it answers, so this is how a
-    // refusal is known to be of the range the plotter is being told about.
-    let mut range_reply: Option<Replies> = None;
+    // The answer to the latest range request of each range, which has a
+    // channel of its own: a reply does not say which request it answers, so
+    // this is how a refusal is known to be of the range the plotter is being
+    // told about.
+    let mut first_reply: Option<Replies> = None;
+    let mut second_reply: Option<Replies> = None;
     let mut buffer = [0u8; RECEIVE_BUFFER];
 
     loop {
@@ -56,9 +58,13 @@ pub(super) async fn run(
             biased;
             _ = subsys.on_shutdown_requested() => return Ok(()),
             Some(reply) = reply_rx.recv() => log_rejection(&reply),
-            reply = next_reply(&mut range_reply) => match reply {
-                Some(reply) => range_answered(&shared, &reply),
-                None => range_reply = None,
+            reply = next_reply(&mut first_reply) => match reply {
+                Some(reply) => range_answered(shared.first(), &reply),
+                None => first_reply = None,
+            },
+            reply = next_reply(&mut second_reply) => match (reply, shared.second()) {
+                (Some(reply), Some(second)) => range_answered(second, &reply),
+                _ => second_reply = None,
             },
             received = socket.recv_from(&mut buffer) => {
                 let length = match received {
@@ -68,8 +74,13 @@ pub(super) async fn run(
                         continue;
                     }
                 };
-                if let Some(replies) = handle(&buffer[..length], &shared, &reply_tx) {
-                    supersede(&mut range_reply, replies, log_rejection);
+                if let Some((ids, replies)) = handle(&buffer[..length], &shared, &reply_tx) {
+                    let range_reply = if std::ptr::eq(ids, &RANGE_B) {
+                        &mut second_reply
+                    } else {
+                        &mut first_reply
+                    };
+                    supersede(range_reply, replies, log_rejection);
                 }
             }
         }
@@ -82,17 +93,12 @@ fn log_rejection(reply: &ControlValue) {
     }
 }
 
-/// The radar answered the latest range request. A range it refused is no
-/// longer reported to the plotter as the one in use.
-fn range_answered(shared: &Shared, reply: &ControlValue) {
+/// The radar answered the latest request for the range of `range`. A range
+/// it refused is no longer reported to the plotter as the one in use.
+fn range_answered(range: Range, reply: &ControlValue) {
     log_rejection(reply);
-    // A request for the second range is answered here too; clearing the
-    // range held for the other one only makes the radar's own show sooner.
     if reply.error.is_some() {
-        shared.first().clear_pending_range();
-        if let Some(second) = shared.second() {
-            second.clear_pending_range();
-        }
+        range.clear_pending_range();
     }
 }
 
@@ -113,12 +119,12 @@ const DOPPLER_OFF: f64 = 0.0;
 const DOPPLER_FIRST_MODE: f64 = 1.0;
 
 /// Decode one command packet and act on it. A range request returns the
-/// channel its answer comes on.
+/// range it is for and the channel its answer comes on.
 fn handle(
     datagram: &[u8],
     shared: &Shared,
     reply_tx: &tokio::sync::mpsc::Sender<ControlValue>,
-) -> Option<Replies> {
+) -> Option<(&'static RangeIds, Replies)> {
     let Some((message_id, payload)) = parse(datagram) else {
         log::debug!(
             "Garmin xHD command: ignoring {} bytes of something else",
@@ -147,14 +153,17 @@ fn handle(
         shared.both_ranges.store(both, Ordering::Relaxed);
         shared.plotter.heard();
         log::debug!("Garmin xHD command: 0x{message_id:04x} -> both ranges {both}");
-        let transmitting = shared.control(ControlId::Power) == Some(Power::Transmit as u32 as f64);
-        if transmitting {
-            let power = if both {
-                Power::Transmit
-            } else {
-                Power::Standby
-            };
-            set_power(second, power, reply_tx);
+        match (shared.controls.get_status(), both) {
+            (Some(Power::Transmit), true) => set_power(second, Power::Transmit, reply_tx),
+            (Some(Power::Transmit), false) => set_power(second, Power::Standby, reply_tx),
+            // Still starting up after a Transmit that was for one range.
+            (Some(Power::Preparing), true) => crate::output::second_range_follows(
+                shared.controls.clone(),
+                second.controls.clone(),
+                Power::Transmit,
+                reply_tx.clone(),
+            ),
+            _ => {}
         }
         shared.echo(datagram.to_vec());
         return None;
@@ -309,7 +318,7 @@ fn handle(
         };
         shared.echo(packet_u8(MSG_SCANNER_STATE, state as u8));
     }
-    replies
+    replies.map(|replies| (ids, replies))
 }
 
 /// Put one range of the source radar in transmit or standby.
@@ -532,7 +541,7 @@ mod tests {
         assert_eq!(shared.first().range_m(), 11112);
 
         let accepted = ControlValue::new(ControlId::Range, json!(11112));
-        range_answered(&shared, &accepted);
+        range_answered(shared.first(), &accepted);
         assert_eq!(
             shared.first().range_m(),
             11112,
@@ -543,7 +552,7 @@ mod tests {
             error: Some("cannot reach the radar".to_string()),
             ..accepted
         };
-        range_answered(&shared, &refused);
+        range_answered(shared.first(), &refused);
         assert_eq!(shared.first().range_m(), 3704);
     }
 
@@ -698,6 +707,90 @@ mod tests {
         // Back to one range while transmitting.
         command(&shared, &packet_u8(MSG_RANGE_MODE, 0));
         assert_eq!(asked_of_second(), Some(Some(standby)));
+    }
+
+    /// Each range has a request of its own waiting: a refusal of the one
+    /// must not end what the plotter is told of the other.
+    #[test]
+    fn a_refused_range_leaves_the_other_range_waiting() {
+        use crate::output::garmin_xhd::tests::shared_with_two_ranges;
+
+        let (shared, second, _echo_rx) = shared_with_two_ranges();
+        let _first_updates = shared.controls.control_update_subscribe();
+        let _second_updates = second.control_update_subscribe();
+        let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(1);
+
+        let (ids, _replies) = handle(&packet_u32(MSG_RANGE_A, 11112), &shared, &reply_tx).unwrap();
+        assert!(std::ptr::eq(ids, &crate::output::garmin_xhd::RANGE_A));
+        let (ids, _replies) = handle(&packet_u32(MSG_RANGE_B, 926), &shared, &reply_tx).unwrap();
+        assert!(std::ptr::eq(ids, &RANGE_B));
+
+        let refused = ControlValue {
+            error: Some("no such range".to_string()),
+            ..ControlValue::new(ControlId::Range, json!(926))
+        };
+        range_answered(shared.second().unwrap(), &refused);
+
+        assert_ne!(shared.second().unwrap().range_m(), 926);
+        assert_eq!(shared.first().range_m(), 11112);
+    }
+
+    /// Transmit pressed with one range shown asks nothing of the second.
+    /// Both ranges asked for while the radar still starts up must not leave
+    /// the second behind once it transmits.
+    #[tokio::test(start_paused = true)]
+    async fn both_ranges_asked_for_during_start_up_have_the_second_follow() {
+        use crate::output::garmin_xhd::tests::shared_with_two_ranges;
+
+        let (shared, second, _echo_rx) = shared_with_two_ranges();
+        let mut second_updates = second.control_update_subscribe();
+        let set = |power: Power| {
+            shared
+                .controls
+                .set(&ControlId::Power, power as u32 as f64, None)
+                .unwrap();
+        };
+
+        set(Power::Preparing);
+        command(&shared, &packet_u8(MSG_RANGE_MODE, 1));
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(second_updates.try_recv().is_err(), "not while starting up");
+
+        set(Power::Transmit);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let asked = second_updates.try_recv().expect("asked of the second");
+        assert_eq!(
+            asked.control_value.value,
+            Some(json!(Power::Transmit as u32 as f64))
+        );
+    }
+
+    /// Standby and then Transmit again, before the second range was looked
+    /// at: it transmits as asked and must not be stood down for the standby
+    /// that no longer holds.
+    #[tokio::test(start_paused = true)]
+    async fn a_standby_taken_back_does_not_stand_the_second_range_down() {
+        use crate::output::garmin_xhd::tests::shared_with_two_ranges;
+
+        let (shared, second, _echo_rx) = shared_with_two_ranges();
+        let mut second_updates = second.control_update_subscribe();
+        let set = |controls: &crate::radar::settings::SharedControls, power: Power| {
+            controls
+                .set(&ControlId::Power, power as u32 as f64, None)
+                .unwrap();
+        };
+        shared.both_ranges.store(true, Ordering::Relaxed);
+        set(&shared.controls, Power::Transmit);
+        set(&second, Power::Transmit);
+
+        command(&shared, &packet_u8(MSG_TRANSMIT_MODE, 0));
+        set(&shared.controls, Power::Standby);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        command(&shared, &packet_u8(MSG_TRANSMIT_MODE, 1));
+        set(&shared.controls, Power::Transmit);
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+
+        assert!(second_updates.try_recv().is_err(), "left transmitting");
     }
 
     #[test]
