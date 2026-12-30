@@ -1268,6 +1268,9 @@ impl FurunoReportReceiver {
                     2.0 // Rain
                 };
                 let drid = self.extract_drid(&command_id, &numbers);
+                if i32::from(drid) > DUAL_RANGE_B {
+                    bail!("TargetAnalyzer for unknown range {}", drid);
+                }
                 self.set_target_analyzer(drid, value);
             }
 
@@ -2249,12 +2252,17 @@ impl FurunoReportReceiver {
             }
             _ => {
                 let e = RadarError::CannotSetControlId(cv.id);
-                let controls = &self.common.info.controls;
-                if let Err(e) = controls
+                let common = match self.common_b {
+                    Some(ref common_b) if range_idx == 1 => common_b,
+                    _ => &self.common,
+                };
+                if let Err(e) = common
+                    .info
+                    .controls
                     .send_error_to_client(update.reply_tx.clone(), cv, &e)
                     .await
                 {
-                    log::warn!("{}: {}", self.common.key, e);
+                    log::warn!("{}: {}", common.key, e);
                 }
             }
         }
@@ -2976,6 +2984,9 @@ mod tests {
         receiver.process_report("$NEF,0,0,0,1").unwrap();
         receiver.process_report("$NEF,1,0,1,1").unwrap();
         assert!(receiver.wire_to_legend == [plain, doppler]);
+
+        assert!(receiver.process_report("$NEF,0,0,2,1").is_err());
+        assert!(receiver.wire_to_legend == [plain, doppler], "no such range");
     }
 
     /// A replayed Target Analyzer setting that is not a number is refused
@@ -3017,6 +3028,29 @@ mod tests {
             assert!(reply.error.is_some(), "{value}: {reply:?}");
             assert_eq!(replay.wire_to_legend, before, "{value}");
             assert!(!replay.target_analyzer_known[0], "{value}");
+        }
+    }
+
+    /// The reply to a refused setting carries the value of the range it was
+    /// for.
+    #[tokio::test]
+    async fn a_replay_refuses_a_setting_with_the_value_of_its_own_range() {
+        let mut replay = dual_range_receiver();
+        replay.common.replay = true;
+        for (range_idx, value) in [(0, 1.), (1, 2.)] {
+            replay.set_target_analyzer(range_idx, value);
+        }
+        for (range_idx, value) in [(0, 1.), (1, 2.)] {
+            let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel(1);
+            let update = ControlUpdate {
+                reply_tx,
+                control_value: ControlValue::new(ControlId::Doppler, Value::from(7)),
+            };
+            replay
+                .take_replayed_target_analyzer(range_idx, &update)
+                .await;
+            let reply = reply_rx.try_recv().expect("a reply");
+            assert_eq!(reply.value.and_then(|v| v.as_f64()), Some(value));
         }
     }
 
