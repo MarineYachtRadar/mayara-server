@@ -148,8 +148,9 @@ fn handle(
     // by itself (Furuno) has it follow the first.
     if message_id == MSG_RANGE_MODE
         && let Some(second) = shared.second()
+        && let Some(mode) = byte
     {
-        let both = byte.is_some_and(|mode| mode != 0);
+        let both = mode != 0;
         shared.both_ranges.store(both, Ordering::Relaxed);
         shared.plotter.heard();
         log::debug!("Garmin xHD command: 0x{message_id:04x} -> both ranges {both}");
@@ -163,6 +164,8 @@ fn handle(
                 Power::Transmit,
                 reply_tx.clone(),
             ),
+            // The second range was to transmit once the first does.
+            (Some(Power::Preparing), false) => shared.second_follows.forget(),
             _ => {}
         }
         shared.echo(datagram.to_vec());
@@ -763,6 +766,53 @@ mod tests {
             asked.control_value.value,
             Some(json!(Power::Transmit as u32 as f64))
         );
+    }
+
+    /// Both ranges asked for and given up again before the radar transmits:
+    /// the second range has nothing to follow any more.
+    #[tokio::test(start_paused = true)]
+    async fn one_range_asked_for_during_start_up_leaves_the_second_in_standby() {
+        use crate::output::garmin_xhd::tests::shared_with_two_ranges;
+
+        let (shared, second, _echo_rx) = shared_with_two_ranges();
+        let mut second_updates = second.control_update_subscribe();
+        let set = |power: Power| {
+            shared
+                .controls
+                .set(&ControlId::Power, power as u32 as f64, None)
+                .unwrap();
+        };
+
+        set(Power::Preparing);
+        command(&shared, &packet_u8(MSG_RANGE_MODE, 1));
+        command(&shared, &packet_u8(MSG_RANGE_MODE, 0));
+        set(Power::Transmit);
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+        assert!(second_updates.try_recv().is_err(), "left in standby");
+    }
+
+    /// Which ranges are shown is in the one byte the command carries.
+    /// Without it nothing is known, and nothing changes.
+    #[test]
+    fn a_range_mode_that_says_nothing_changes_nothing() {
+        use crate::output::garmin_xhd::packet;
+        use crate::output::garmin_xhd::tests::shared_with_two_ranges;
+
+        let (shared, second, mut echo_rx) = shared_with_two_ranges();
+        let mut second_updates = second.control_update_subscribe();
+        shared.both_ranges.store(true, Ordering::Relaxed);
+        shared
+            .controls
+            .set(&ControlId::Power, Power::Transmit as u32 as f64, None)
+            .unwrap();
+
+        command(&shared, &packet(MSG_RANGE_MODE, &[]));
+
+        assert!(shared.both_ranges());
+        assert!(second_updates.try_recv().is_err(), "left transmitting");
+        assert!(echo_rx.try_recv().is_err(), "nothing to acknowledge");
+        assert!(!shared.plotter.is_listening());
     }
 
     /// Standby and then Transmit again, before the second range was looked

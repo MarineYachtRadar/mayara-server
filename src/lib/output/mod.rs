@@ -185,6 +185,11 @@ pub(crate) struct SecondRangeFollows {
 }
 
 impl SecondRangeFollows {
+    /// The second range is not to follow what was last asked after all.
+    fn forget(&self) {
+        self.latest.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn follow(
         &self,
         first: SharedControls,
