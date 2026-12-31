@@ -32,6 +32,7 @@ use crate::{Brand, Cli};
 pub(crate) enum LocatorId {
     GenBR24,
     Gen3Plus,
+    NavicoReports,
     Furuno,
     Garmin,
     GarminCdm,

@@ -1,6 +1,6 @@
 # Navico Radar Setup
 
-Simrad, Lowrance and B&G radars: BR24, Broadband 3G and 4G, and all HALO models.
+Simrad, Lowrance, B&G and Northstar radars: the RDR1021MD 2 kW pulse radar, BR24, Broadband 3G and 4G, and all HALO models.
 
 ## Network Requirements
 

@@ -1,11 +1,12 @@
 use deku::DekuRead;
 use num_derive::{FromPrimitive, ToPrimitive};
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::{fmt, io};
 use strum::VariantNames;
 use tokio_graceful_shutdown::{SubsystemBuilder, SubsystemHandle};
 
 use crate::locator::LocatorAddress;
+use crate::network::create_connected_send_from_any_port;
 use crate::radar::range::Ranges;
 use crate::radar::settings::ControlId;
 use crate::radar::{RadarInfo, SharedRadars};
@@ -28,8 +29,10 @@ pub(crate) use report::power_of_status;
 pub(crate) use settings::controls_for_every_model;
 
 use protocol::{
-    BR24_DISCOVERY_ADDRESS, COMMAND_SUBTYPE, DISCOVERY_QUERY_PACKET, GEN3PLUS_DISCOVERY_ADDRESS,
-    RADAR_SERVICE_TYPE, REPORT_SUBTYPE, SPOKE_DATA_SUBTYPE,
+    BR24_DISCOVERY_ADDRESS, CATEGORY_STATE, COMMAND_SUBTYPE, DISCOVERY_QUERY_PACKET,
+    FIXED_COMMAND_ADDRESS, FIXED_REPORT_ADDRESS, FIXED_SPOKE_DATA_ADDRESS,
+    GEN3PLUS_DISCOVERY_ADDRESS, RADAR_SERVICE_TYPE, REPORT_SUBTYPE, REQUEST_STATE_PROPERTIES,
+    SPOKE_DATA_SUBTYPE, STATE_MODE,
 };
 pub(super) use protocol::{
     HALO_HEADING_INFO_ADDRESS, HALO_SPEED_ADDRESS_A, HALO_SPEED_ADDRESS_B, SPOKE_DATA_LENGTH,
@@ -39,6 +42,7 @@ pub(super) use protocol::{
 #[derive(Copy, Clone, PartialEq, Debug, strum::EnumIter)]
 #[repr(u32)]
 pub(crate) enum Model {
+    Pulse2kW = 0, // Pulse radar with a 2 kW magnetron, before the BR24 (RDR1021MD)
     Unknown = 9,
     BR24 = 10,       // Broadband Radar 24 (FMCW dome)
     Gen3 = 12,       // Broadband 3G (FMCW dome)
@@ -58,6 +62,7 @@ impl fmt::Display for Model {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let s = match self {
             Model::Unknown => "Unknown",
+            Model::Pulse2kW => "2kW Pulse",
             Model::BR24 => "BR24",
             Model::Gen3 => "3G",
             Model::Gen4 => "4G",
@@ -80,6 +85,7 @@ impl Model {
     #[allow(dead_code)]
     pub(crate) fn new(s: &str) -> Self {
         match s {
+            "2kW Pulse" => Model::Pulse2kW,
             "BR24" => Model::BR24,
             "3G" => Model::Gen3,
             "4G" => Model::Gen4,
@@ -99,6 +105,7 @@ impl Model {
     /// Map from the eScannerType u32 in the 0xC403 StateProperties packet.
     pub(crate) fn from_scanner_type(scanner_type: u32) -> Self {
         match scanner_type {
+            0 => Model::Pulse2kW,
             10 => Model::BR24,
             12 => Model::Gen3,
             13 => Model::Gen4,
@@ -293,6 +300,10 @@ fn parse_gen3plus_beacon(data: &[u8]) -> Option<Gen3PlusBeacon> {
     })
 }
 
+/// Stands in for the serial number a 2 kW pulse radar does not tell. Its fixed
+/// addresses allow only one on a network, and its IP address may change.
+const PULSE_2KW_IDENTITY: &str = "2kw";
+
 #[derive(Clone)]
 struct NavicoLocator {
     args: Cli,
@@ -327,6 +338,58 @@ impl NavicoLocator {
             // Common Navico message
 
             return self.process_beacon_report(report, from, via, radars, subsys);
+        }
+        if report[1] == CATEGORY_STATE {
+            return self.process_state_report(report, from, via, radars, subsys);
+        }
+        Ok(())
+    }
+
+    /// Find a radar without the discovery service by its reports. It sends its
+    /// state every two seconds by itself, but its model only when asked. Any
+    /// other model has the service, and is left to its beacon.
+    fn process_state_report(
+        &self,
+        report: &[u8],
+        from: &SocketAddrV4,
+        via: &Ipv4Addr,
+        radars: &SharedRadars,
+        subsys: &SubsystemHandle,
+    ) -> io::Result<()> {
+        if radars.is_radar_active_by_ip(&Brand::Navico, from.ip()) {
+            return Ok(());
+        }
+        if report[0] == STATE_MODE && !self.args.is_replay() {
+            log::debug!(
+                "{} via {}: asking an unannounced radar for its model",
+                from,
+                via
+            );
+            let socket = create_connected_send_from_any_port(&FIXED_COMMAND_ADDRESS, via)?;
+            socket.into_std()?.send(&REQUEST_STATE_PROPERTIES)?;
+            return Ok(());
+        }
+        if report::reported_model(report) == Some(Model::Pulse2kW) {
+            let info = RadarInfo::new(
+                radars,
+                &self.args,
+                Brand::Navico,
+                None,
+                Some(PULSE_2KW_IDENTITY),
+                None,
+                16,
+                SPOKES_PER_REVOLUTION,
+                SPOKE_PIXEL_LEN,
+                *from,
+                *via,
+                FIXED_SPOKE_DATA_ADDRESS,
+                FIXED_REPORT_ADDRESS,
+                FIXED_COMMAND_ADDRESS,
+                |id, tx| settings::new(id, tx, &self.args, None),
+                false,
+                false,
+            );
+            self.found(info, radars, subsys);
         }
         Ok(())
     }
@@ -509,6 +572,16 @@ pub(super) fn new(args: &Cli, addresses: &mut Vec<LocatorAddress>) {
             .with_beacon_broadcast(),
         );
     }
+
+    if !addresses.iter().any(|i| i.id == LocatorId::NavicoReports) {
+        addresses.push(LocatorAddress::new(
+            LocatorId::NavicoReports,
+            &SocketAddr::V4(FIXED_REPORT_ADDRESS),
+            Brand::Navico,
+            Vec::new(),
+            Box::new(NavicoLocator { args: args.clone() }),
+        ));
+    }
 }
 
 const BLANKING_SECTORS: [(usize, ControlId); 4] = [
@@ -522,6 +595,17 @@ const BLANKING_SECTORS: [(usize, ControlId); 4] = [
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, SocketAddrV4};
+
+    /// The name is what is kept between runs.
+    #[test]
+    fn a_model_is_known_by_its_name_and_its_scanner_type() {
+        use strum::IntoEnumIterator;
+
+        for model in Model::iter() {
+            assert_eq!(Model::new(&model.to_string()), model);
+            assert_eq!(Model::from_scanner_type(model as u32), model);
+        }
+    }
 
     #[test]
     fn every_halo_but_the_halo20_has_doppler() {

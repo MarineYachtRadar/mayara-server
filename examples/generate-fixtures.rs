@@ -188,6 +188,16 @@ fn main() {
         500,
     );
 
+    // Navico RDR1021MD, a 2 kW pulse radar (scanner type 0). It has no
+    // discovery service, so the capture has no beacon. From
+    // MarineYachtRadar/mayara-server#1141.
+    generate_fixture(
+        &base.join("navico/pulse/rdr1021md.pcap.gz"),
+        &fixture_dir.join("navico-rdr1021md.pcap.gz"),
+        &navico_filter,
+        500,
+    );
+
     // Navico Broadband 3G (scanner type 12). Only the radar_pi capture carries
     // the Gen3+ discovery beacon; 3g-with-mayara.pcap.gz in the same directory
     // starts after discovery has already happened.

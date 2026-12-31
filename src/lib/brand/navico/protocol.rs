@@ -72,6 +72,15 @@ pub(crate) const GEN3PLUS_DISCOVERY_ADDRESS: SocketAddr =
 pub(crate) const BR24_DISCOVERY_ADDRESS: SocketAddr =
     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(236, 6, 7, 4)), 6768);
 
+/// The fixed addresses of a radar without the discovery service. A BR24, 3G and
+/// 4G use the same ones, but announce them.
+pub(crate) const FIXED_SPOKE_DATA_ADDRESS: SocketAddrV4 =
+    SocketAddrV4::new(Ipv4Addr::new(236, 6, 7, 8), 6678);
+pub(crate) const FIXED_REPORT_ADDRESS: SocketAddrV4 =
+    SocketAddrV4::new(Ipv4Addr::new(236, 6, 7, 9), 6679);
+pub(crate) const FIXED_COMMAND_ADDRESS: SocketAddrV4 =
+    SocketAddrV4::new(Ipv4Addr::new(236, 6, 7, 10), 6680);
+
 /// Discovery query packet sent by the MFD (multi-device service, opcode
 /// `0xB101`, little-endian on the wire).
 pub(crate) const DISCOVERY_QUERY_PACKET: [u8; 2] = [0x01, 0xB1];
@@ -368,6 +377,15 @@ pub(crate) const REQUEST_STATE_PROPERTIES: [u8; 2] = [QUERY_STATE_PROPERTIES, CA
 
 /// Request a batch of state reports (`0xC201`).
 pub(crate) const REQUEST_STATE_BATCH: [u8; 2] = [QUERY_REPORTS_BATCH, CATEGORY_QUERY];
+
+/// Queries a pulse radar answers with StateSetup, StateProperties and
+/// StateConfig (seen on an RDR1021MD, #1141). Whether it knows
+/// [`REQUEST_STATE_BATCH`] has not been seen.
+pub(crate) const PULSE_STATE_REQUESTS: [[u8; 2]; 3] = [
+    [QUERY_SETUP_AND_INSTALLATION, CATEGORY_QUERY],
+    REQUEST_STATE_PROPERTIES,
+    [0x05, CATEGORY_QUERY],
+];
 
 /// Restore the radar's factory defaults (`0xC304`).
 pub(crate) const COMMAND_FACTORY_DEFAULTS: [u8; 2] = [FACTORY_DEFAULTS, CATEGORY_FACTORY];

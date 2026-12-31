@@ -1944,6 +1944,16 @@ impl SharedRadars {
         false
     }
 
+    /// Whether a radar of this brand is known at this address, whichever port
+    /// it was found on.
+    pub(crate) fn is_radar_active_by_ip(&self, brand: &Brand, ip: &Ipv4Addr) -> bool {
+        let radars = self.radars.read().unwrap();
+        radars
+            .info
+            .values()
+            .any(|info| info.brand == *brand && info.addr.ip() == ip)
+    }
+
     pub fn new_sk_client_subscription(&self) -> tokio::sync::broadcast::Receiver<SignalKDelta> {
         self.radars.read().unwrap().sk_client_tx.subscribe()
     }

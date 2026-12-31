@@ -395,7 +395,7 @@ Your `LocatorAddress` registration specifies:
 
 | Brand | Prefix | Locators | Discovery | Models |
 |-------|--------|----------|-----------|--------|
-| Navico | `nav` | GenBR24, Gen3Plus | Multicast query+response | BR24, 3G, 4G, HALO |
+| Navico | `nav` | GenBR24, Gen3Plus, NavicoReports | Multicast query+response, or its reports (2 kW pulse) | 2 kW pulse, BR24, 3G, 4G, HALO |
 | Furuno | `fur` | Furuno | Subnet broadcast | DRS4D-NXT |
 | Garmin | `gar` | Garmin, GarminCdm | CDM heartbeat | HD, xHD |
 | Koden | `kod` | Koden | Subnet broadcast | RADARpc |

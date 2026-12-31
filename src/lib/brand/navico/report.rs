@@ -291,6 +291,24 @@ struct StateProperties {
     _flag: u8,                    // 128 (zeroed when scanner_type ≤ 9)
 }
 
+impl StateProperties {
+    /// A 2 kW pulse radar is scanner type 0, which is also what a field left
+    /// empty reads as, so it has to report its longest range too.
+    fn model(&self) -> Model {
+        match Model::from_scanner_type(self.scanner_type) {
+            Model::Pulse2kW if self.max_range == 0 => Model::Unknown,
+            model => model,
+        }
+    }
+}
+
+/// The model a radar gives in `report`, if that is its 0xC403.
+pub(super) fn reported_model(report: &[u8]) -> Option<Model> {
+    decode_exact::<StateProperties>(report)
+        .ok()
+        .map(|properties| properties.model())
+}
+
 /// 0xC404 StateConfig — fixed 66 bytes.
 #[derive(DekuRead, Debug)]
 #[deku(endian = "little", magic = b"\x04\xc4")]
@@ -1014,7 +1032,7 @@ impl NavicoReportReceiver {
         let build_time = c_wide_string(&report.build_time);
         let protocol_version = report.radar_protocol_version;
         let scanner_detail_supported = report.scanner_detail_supported;
-        let model = Model::from_scanner_type(scanner_type);
+        let model = report.model();
 
         if model == Model::Unknown {
             if !self.reported_unknown[scanner_type as usize & 0xFF] {
@@ -1380,7 +1398,7 @@ impl NavicoReportReceiver {
     ) -> Option<(u32, SpokeBearing, Option<u16>)> {
         match model {
             Model::Unknown => None,
-            Model::BR24 => match decode_exact::<GenBr24Header>(header_slice) {
+            Model::BR24 | Model::Pulse2kW => match decode_exact::<GenBr24Header>(header_slice) {
                 Ok(header) => {
                     log::trace!("Received {:04} header {:?}", scanline, header);
 
@@ -1565,7 +1583,8 @@ mod tests {
     use super::{
         LookupDoppler, Model, NavicoReportReceiver, STATUS_DETECTING_SCANNER, STATUS_WARMING_UP,
         StateConfig, StateMode, StateProperties, StateSetup, error_name, parse_radar_errors,
-        power_of_status, reported_alignment, sea_state_of, set_reported_sectors, wire_to_legend,
+        power_of_status, reported_alignment, reported_model, sea_state_of, set_reported_sectors,
+        wire_to_legend,
     };
     use crate::radar::Legend;
     use crate::radar::Power;
@@ -1680,6 +1699,52 @@ mod tests {
         assert_eq!(report.build_date[0], b'J');
         assert_eq!(report.radar_protocol_version, 7);
         assert_eq!(report.scanner_detail_supported, 1);
+    }
+
+    /// 0xC403 of an RDR1021MD with a 2 kW radome (#1141).
+    const PULSE_2KW_PROPERTIES: [u8; 129] = [
+        0x03, 0xc4, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x13, 0x14, 0x04, 0x00, 0x00, 0x18,
+        0x02, 0x00, 0x00, 0x0b, 0x00, 0x00, 0x00, 0x02, 0x00, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x29, 0x00, 0x00, 0x00, 0x90, 0x5f, 0x01, 0x00, 0x00, 0x0b, 0x09,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x41, 0x00,
+        0x70, 0x00, 0x72, 0x00, 0x20, 0x00, 0x20, 0x00, 0x38, 0x00, 0x20, 0x00, 0x32, 0x00, 0x30,
+        0x00, 0x30, 0x00, 0x38, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x31, 0x00, 0x37, 0x00, 0x3a, 0x00, 0x34, 0x00, 0x30, 0x00, 0x3a, 0x00, 0x30, 0x00, 0x33,
+        0x00, 0x20, 0x00, 0x31, 0x00, 0x39, 0x00, 0x34, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+
+    #[test]
+    fn a_2kw_pulse_radar_is_known_by_its_properties() {
+        assert_eq!(reported_model(&PULSE_2KW_PROPERTIES), Some(Model::Pulse2kW));
+        let report: StateProperties = decode_exact(&PULSE_2KW_PROPERTIES).unwrap();
+        assert_eq!(report.max_range, 592_640, "32 nautical miles");
+        assert_eq!((report.sw_version_major, report.sw_version_minor), (1, 7));
+    }
+
+    #[test]
+    fn properties_left_empty_are_no_2kw_pulse_radar() {
+        assert_eq!(
+            reported_model(&state_report(0x03, 129)),
+            Some(Model::Unknown)
+        );
+        assert_eq!(reported_model(&state_report(0x01, 18)), None);
+    }
+
+    /// The first spoke of the capture in #1141, with the radar on 1389 m. A
+    /// spoke of a BR24 covers as much more than the range set.
+    #[test]
+    fn a_2kw_pulse_spoke_reads_as_a_br24_one() {
+        let header = [
+            0x18, 0x02, 0x20, 0x0e, 0x00, 0x44, 0x0d, 0x0e, 0x38, 0x05, 0x34, 0x92, 0x5b, 0x01,
+            0x00, 0x01, 0xb4, 0x02, 0xe0, 0x56, 0x00, 0x80, 0x2b, 0xf3,
+        ];
+        let spoke = NavicoReportReceiver::validate_header(Model::Pulse2kW, &header, 0);
+        assert_eq!(spoke, Some((2454, 668, None)));
+        assert_eq!(
+            spoke,
+            NavicoReportReceiver::validate_header(Model::BR24, &header, 0)
+        );
     }
 
     #[test]
