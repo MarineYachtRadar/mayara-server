@@ -15,6 +15,7 @@ use super::command::Command;
 use super::protocol::{
     SEA_AUTO_HARBOR, STATE_CONFIG, STATE_FEATURES, STATE_INSTALLATION, STATE_MODE,
     STATE_PROPERTIES, STATE_SETUP, STATE_SETUP_EXTENDED, VALID_SPOKE_STATUSES,
+    opposite_bearing_alignment,
 };
 use super::{
     DYNAMIC_ALLOWED_CONTROLS, SPOKE_DATA_LENGTH, SPOKE_PIXEL_LEN, SPOKES_PER_FRAME, SPOKES_RAW,
@@ -322,6 +323,11 @@ fn sea_state_of(sea_auto: u8) -> Option<f64> {
     sea_auto
         .checked_sub(SEA_AUTO_HARBOR)
         .map(|sea_state| sea_state as f64)
+}
+
+/// The reported alignment as mayara's control has it, in tenths of a degree.
+fn reported_alignment(report: &StateConfig) -> f64 {
+    opposite_bearing_alignment(report.bearing_alignment as i32) as f64
 }
 
 /// Take the no-transmit sectors a radar reports. A radar without them, such
@@ -1136,10 +1142,8 @@ impl NavicoReportReceiver {
 
         log::trace!("{}: report {:?}", self.common.key, report);
 
-        self.common.set_value(
-            &ControlId::BearingAlignment,
-            report.bearing_alignment as f64,
-        );
+        self.common
+            .set_value(&ControlId::BearingAlignment, reported_alignment(&report));
         self.common
             .set_value(&ControlId::AntennaHeight, report.antenna_height as f64);
         if self.model.is_halo() {
@@ -1561,7 +1565,7 @@ mod tests {
     use super::{
         LookupDoppler, Model, NavicoReportReceiver, STATUS_DETECTING_SCANNER, STATUS_WARMING_UP,
         StateConfig, StateMode, StateProperties, StateSetup, error_name, parse_radar_errors,
-        power_of_status, sea_state_of, set_reported_sectors, wire_to_legend,
+        power_of_status, reported_alignment, sea_state_of, set_reported_sectors, wire_to_legend,
     };
     use crate::radar::Legend;
     use crate::radar::Power;
@@ -1819,6 +1823,31 @@ mod tests {
         set_reported_sectors(&controls, &report.blanking).unwrap();
         let sector = controls.get(&ControlId::NoTransmitSector1).unwrap();
         assert_eq!(sector.enabled, Some(true));
+    }
+
+    /// The radar counts the alignment the other way round from mayara: a 4G
+    /// turned its picture anticlockwise when it went up, a Fantom when it went
+    /// down.
+    #[test]
+    fn a_reported_alignment_reads_the_other_way_round() {
+        let args = clap::Parser::parse_from(["mayara-server"]);
+        let tx = tokio::sync::broadcast::Sender::new(1);
+        let controls = super::super::settings::new("nav1234".to_string(), tx, &args, None);
+        let mut report: StateConfig = decode_exact(&HALO24_STATE_CONFIG).unwrap();
+
+        for (reported, expected) in [(0, 0.0), (3550, 5.0), (107, -10.7), (-15, 1.5)] {
+            report.bearing_alignment = reported;
+            controls
+                .set_value(
+                    &ControlId::BearingAlignment,
+                    reported_alignment(&report).into(),
+                )
+                .unwrap();
+
+            let shown = controls.get(&ControlId::BearingAlignment).unwrap();
+            let degrees = shown.value.unwrap().to_degrees();
+            assert!((degrees - expected).abs() < 1e-6, "{reported}: {degrees}");
+        }
     }
 
     #[test]
