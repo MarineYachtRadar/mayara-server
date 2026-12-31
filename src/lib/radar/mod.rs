@@ -2197,7 +2197,7 @@ fn requested_power(cv: &ControlValue) -> Option<Power> {
     cv.as_value().ok().and_then(|v| Power::from_value(&v).ok())
 }
 
-fn asks_to_transmit(cv: &ControlValue) -> bool {
+pub(crate) fn asks_to_transmit(cv: &ControlValue) -> bool {
     requested_power(cv) == Some(Power::Transmit)
 }
 
