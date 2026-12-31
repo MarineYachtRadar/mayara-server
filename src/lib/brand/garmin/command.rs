@@ -23,6 +23,9 @@ pub(crate) struct Command {
     /// Whether Range A needs the transmitter, which the ranges share, so that
     /// a Standby on Range B must leave it running.
     pub(super) range_a_transmits: bool,
+    /// Range B's sender asked for dual range since the receiver last looked,
+    /// whether or not the transmit request that follows got through.
+    pub(super) asked_for_dual_range: bool,
 }
 
 impl Command {
@@ -33,6 +36,7 @@ impl Command {
             socket: None,
             range_b: false,
             range_a_transmits: false,
+            asked_for_dual_range: false,
         }
     }
 
@@ -43,6 +47,7 @@ impl Command {
             socket: None,
             range_b: true,
             range_a_transmits: false,
+            asked_for_dual_range: false,
         }
     }
 
@@ -124,6 +129,7 @@ impl Command {
     async fn set_transmit_range_b(&mut self, on: bool) -> io::Result<()> {
         if on {
             self.set_dual_range(true).await?;
+            self.asked_for_dual_range = true;
             self.set_transmit(true).await
         } else {
             if !self.range_a_transmits {

@@ -279,6 +279,16 @@ impl RangeState {
     }
 }
 
+/// A transmit command of ours that the radar's reports may not reflect yet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Unconfirmed {
+    /// We stopped the radar and it has not reported that it did. A transmit
+    /// it reported before is not a plotter's.
+    Standby,
+    /// We started the radar again before that report, so it may still come.
+    Restart,
+}
+
 pub(crate) struct GarminReportReceiver {
     common: CommonRadar,
     common_b: Option<CommonRadar>,
@@ -306,6 +316,7 @@ pub(crate) struct GarminReportReceiver {
     /// Whether the radar has transmit switched on (`MSG_TRANSMIT_MODE`). This
     /// follows a command at once; the scanner state takes a moment.
     transmit_is_on: bool,
+    unconfirmed: Option<Unconfirmed>,
     dual_range: bool,
     /// Whether mayara switched the radar to dual range, and so has to switch
     /// it back. A plotter's dual range is left alone, unless a client stops
@@ -424,6 +435,7 @@ impl GarminReportReceiver {
             transmit_is_ours: None,
             reported_power: None,
             transmit_is_on: false,
+            unconfirmed: None,
             dual_range: false,
             dual_range_is_ours: false,
             range_a: RangeState {
@@ -713,6 +725,9 @@ impl GarminReportReceiver {
         if !matches!(outcome, Ok(CommandOutcome::Done)) {
             return;
         }
+        if let Some(power) = power {
+            self.note_requested_transmit(power == Power::Transmit);
+        }
         self.transmit_is_ours = claim;
         if power.is_some_and(|p| p != Power::Transmit) {
             self.end_our_dual_range().await;
@@ -726,11 +741,12 @@ impl GarminReportReceiver {
         };
         let power = requested_power(&request.control_value);
         // The radar reports one transmit for both ranges. It is Range A's
-        // unless it was started for Range B.
-        let range_a_transmits = match self.transmit_is_ours {
-            Some(range) => range == DUAL_RANGE_A,
-            None => self.reported_power == Some(Power::Transmit),
-        };
+        // unless it was started for Range B, or is one we just stopped.
+        let range_a_transmits = self.unconfirmed != Some(Unconfirmed::Standby)
+            && match self.transmit_is_ours {
+                Some(range) => range == DUAL_RANGE_A,
+                None => self.transmit_is_on,
+            };
         let claim = if range_a_transmits {
             self.transmit_is_ours
         } else {
@@ -744,15 +760,44 @@ impl GarminReportReceiver {
         let outcome = common_b
             .process_control_update(request, &mut self.command_sender_b)
             .await;
+        if let Some(sender) = &mut self.command_sender_b
+            && std::mem::take(&mut sender.asked_for_dual_range)
+        {
+            self.dual_range_is_ours |= !self.dual_range;
+        }
         if !matches!(outcome, Ok(CommandOutcome::Done)) {
             return;
         }
-        self.transmit_is_ours = claim;
         match power {
-            Some(Power::Transmit) => self.dual_range_is_ours |= !self.dual_range,
-            Some(_) => self.dual_range_is_ours = false,
+            Some(Power::Transmit) => self.note_requested_transmit(true),
+            Some(_) => {
+                if !range_a_transmits {
+                    self.note_requested_transmit(false);
+                }
+                self.note_requested_single_range();
+            }
             None => {}
         }
+        self.transmit_is_ours = claim;
+    }
+
+    /// We sent the radar a transmit command. One already in standby does not
+    /// confirm that it stopped, so there is nothing to wait for then.
+    fn note_requested_transmit(&mut self, on: bool) {
+        let may_transmit = self.transmit_is_on || self.transmit_is_ours.is_some();
+        self.unconfirmed = match (on, self.unconfirmed) {
+            (false, None) if !may_transmit => None,
+            (false, _) => Some(Unconfirmed::Standby),
+            (true, Some(_)) => Some(Unconfirmed::Restart),
+            (true, None) => None,
+        };
+    }
+
+    /// We sent the radar to single range. Its report of that may come after
+    /// a client has started Range B again, and must not end that dual range.
+    fn note_requested_single_range(&mut self) {
+        self.dual_range_is_ours = false;
+        self.dual_range = false;
     }
 
     /// Put the radar back in single range if mayara took it out.
@@ -764,7 +809,7 @@ impl GarminReportReceiver {
             return;
         };
         match sender.set_dual_range(false).await {
-            Ok(()) => self.dual_range_is_ours = false,
+            Ok(()) => self.note_requested_single_range(),
             Err(e) => log::warn!("{}: single range request failed: {}", self.common.key, e),
         }
     }
@@ -1272,6 +1317,9 @@ impl GarminReportReceiver {
         let value = self.extract_xhd_value(data)?;
         log::debug!("{}: transmit state: {}", self.common.key, value);
         self.transmit_is_on = value == 1;
+        if self.transmit_is_on && self.unconfirmed == Some(Unconfirmed::Restart) {
+            self.unconfirmed = None;
+        }
         let power = if self.transmit_is_on {
             Power::Transmit
         } else {
@@ -1627,9 +1675,15 @@ impl GarminReportReceiver {
     /// claim on the transmit, whoever is behind it.
     fn note_reported_power(&mut self, power: Power) {
         // A scanner that still has to start, or one that rests between timed
-        // transmits, reports Standby while transmit is on.
-        if !(power == Power::Standby && self.transmit_is_on) {
+        // transmits, reports Standby while transmit is on. After a restart,
+        // Standby is the answer to the stop before it.
+        let is_restarting = self.unconfirmed == Some(Unconfirmed::Restart);
+        if !(power == Power::Standby && (self.transmit_is_on || is_restarting)) {
             self.transmit_is_ours = transmit_claim_after_report(self.transmit_is_ours, power);
+        }
+        let has_stopped = matches!(power, Power::Standby | Power::Off) && !self.transmit_is_on;
+        if has_stopped && self.unconfirmed == Some(Unconfirmed::Standby) {
+            self.unconfirmed = None;
         }
         self.common
             .set_value(&ControlId::Power, power as i32 as f64);
@@ -1671,6 +1725,7 @@ impl GarminReportReceiver {
                 log::warn!("{}: standby request failed: {}", self.common.key, e);
                 return;
             }
+            self.note_requested_transmit(false);
         }
         self.end_our_dual_range().await;
     }
@@ -2440,6 +2495,87 @@ mod tests {
         plotters.asks(DUAL_RANGE_B, Power::Transmit).await;
         let sent = plotters.asks(DUAL_RANGE_A, Power::Standby).await;
         assert_eq!(sent, [STANDBY]);
+    }
+
+    /// A plotter's transmit is Range A's as soon as it is switched on, also
+    /// while the scanner spins up or rests between timed transmits.
+    #[tokio::test]
+    async fn a_plotters_transmit_is_not_ours_before_the_scanner_runs() {
+        for state in [STATE_SPINNING_UP, STATE_STANDBY] {
+            let mut fantom = DualRangeRadar::new();
+            fantom.reports_starting(true, state, false);
+            fantom.asks(DUAL_RANGE_B, Power::Transmit).await;
+            let sent = fantom.asks(DUAL_RANGE_B, Power::Standby).await;
+            assert_eq!(sent, [SINGLE], "scanner state {state}");
+        }
+    }
+
+    /// A range stopped and Range B started before the radar has reported the
+    /// stop: the transmit is ours, whatever the late reports say.
+    #[tokio::test]
+    async fn range_b_started_right_after_a_stop_is_ours() {
+        for first in [DUAL_RANGE_A, DUAL_RANGE_B] {
+            for late_reports in [false, true] {
+                for stands_down in [false, true] {
+                    let mut fantom = DualRangeRadar::new();
+                    fantom.asks(first, Power::Transmit).await;
+                    fantom.reports(STATE_TRANSMIT, first == DUAL_RANGE_B);
+                    fantom.asks(first, Power::Standby).await;
+                    fantom.asks(DUAL_RANGE_B, Power::Transmit).await;
+                    if late_reports {
+                        fantom.reports(STATE_STANDBY, false);
+                        fantom.reports(STATE_TRANSMIT, true);
+                    }
+                    let sent = if stands_down {
+                        fantom.receiver.stand_down_our_transmit().await;
+                        fantom.sent()
+                    } else {
+                        fantom.asks(DUAL_RANGE_B, Power::Standby).await
+                    };
+                    let case = format!("{first} {late_reports} {stands_down}");
+                    assert_eq!(sent, [STANDBY, SINGLE], "{case}");
+                }
+            }
+        }
+    }
+
+    /// Once the radar has confirmed our stop, or was in standby already and
+    /// has nothing to confirm, a transmit is a plotter's again.
+    #[tokio::test]
+    async fn a_plotter_may_transmit_after_our_stop() {
+        let mut confirmed = DualRangeRadar::new();
+        confirmed.asks(DUAL_RANGE_A, Power::Transmit).await;
+        confirmed.reports(STATE_TRANSMIT, false);
+        confirmed.asks(DUAL_RANGE_A, Power::Standby).await;
+        confirmed.reports(STATE_STANDBY, false);
+
+        let mut was_in_standby = DualRangeRadar::new();
+        for range in [DUAL_RANGE_A, DUAL_RANGE_B] {
+            was_in_standby.asks(range, Power::Standby).await;
+        }
+
+        for mut fantom in [confirmed, was_in_standby] {
+            fantom.reports(STATE_TRANSMIT, false);
+            fantom.asks(DUAL_RANGE_B, Power::Transmit).await;
+            let sent = fantom.asks(DUAL_RANGE_B, Power::Standby).await;
+            assert_eq!(sent, [SINGLE]);
+        }
+    }
+
+    /// The radar went to dual range for us, but the transmit request that
+    /// follows was lost: standing down still ends dual range.
+    #[tokio::test]
+    async fn dual_range_is_ours_even_if_transmit_fails() {
+        let mut fantom = DualRangeRadar::new();
+        let nowhere = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0);
+        let mut sender = Command::new_range_b(GarminRadarType::XHD, nowhere);
+        sender.asked_for_dual_range = true;
+        fantom.receiver.command_sender_b = Some(sender);
+
+        assert_eq!(fantom.asks(DUAL_RANGE_B, Power::Transmit).await, []);
+        assert_eq!(fantom.receiver.transmit_is_ours, None);
+        fantom.receiver.stand_down_our_transmit().await;
+        assert_eq!(fantom.sent(), [SINGLE]);
     }
 
     /// With nobody watching, mayara undoes what it did and no more.
