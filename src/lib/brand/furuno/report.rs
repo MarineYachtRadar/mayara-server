@@ -3349,8 +3349,9 @@ mod tests {
     const BOTH_TRANSMIT: [&str; 2] = ["2,1", "2,0"];
 
     /// Switching Range B on takes A along. Standing B down must then leave
-    /// the radar silent, whoever switched B on and whichever range reports
-    /// first.
+    /// the radar silent: in either report order when B was switched on
+    /// through mayara, and for a plotter's B when the radar reports B first,
+    /// as a DRS2D-NXT does.
     #[tokio::test]
     async fn range_a_stays_off_when_only_range_b_was_asked_for() {
         for reports in [["2,1", "2,0"], ["2,0", "2,1"]] {
