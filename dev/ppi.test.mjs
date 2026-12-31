@@ -205,3 +205,37 @@ test("The arrow keys turn the sides of a no-transmit sector", () => {
   near(sector.startAngle, (-0.5 * Math.PI) / 180, 1e-6);
   assert.equal(ended, 2);
 });
+
+test("Panning keeps the cursor on its spot and the boat on the canvas", () => {
+  const ppi = pictureOf900m();
+  ppi.moveCursor(0, 0, { x: 500, y: 400 });
+  ppi.panView(100, 0);
+  assert.equal(ppi.center_x, 400);
+  near(ppi.cursorPlace().distance, 200);
+  ppi.panView(5000, -5000);
+  assert.deepEqual([ppi.center_x, ppi.center_y], [0, 1000]);
+  assert.deepEqual(ppi.pan, { x: -500, y: 500 });
+});
+
+test("Panning goes on from where a smaller window put the boat", (t) => {
+  const size = { width: "1000px", height: "1000px" };
+  globalThis.getComputedStyle = () => ({ getPropertyValue: (name) => size[name] });
+  t.after(() => delete globalThis.getComputedStyle);
+  const ppi = pictureOf900m();
+  ppi.overlay_dom = { parentNode: {} };
+  ppi.redrawCanvas();
+  ppi.panView(500, 0);
+  assert.equal(ppi.center_x, 0);
+
+  size.width = "200px";
+  ppi.redrawCanvas();
+  assert.equal(ppi.center_x, 0);
+  size.width = "1000px";
+  ppi.redrawCanvas();
+  assert.equal(ppi.center_x, 0, "a window made larger again shows the same as before");
+
+  size.width = "200px";
+  ppi.redrawCanvas();
+  ppi.panView(-3, 0);
+  assert.equal(ppi.center_x, 3);
+});

@@ -15,6 +15,7 @@ const ACTIONS = [
   "enlarge",
   "shrink",
   "help",
+  "recentre",
 ];
 
 // PictureKeys with every action logged and frames run by hand
@@ -24,6 +25,7 @@ function picture({ blocked = false } = {}) {
   const frames = [];
   const actions = Object.fromEntries(ACTIONS.map((name) => [name, () => log.push(name)]));
   actions.move = (x, y) => log.push([Math.sign(x), Math.sign(y)]);
+  actions.pan = (x, y) => log.push(["pan", Math.sign(x), Math.sign(y)]);
   actions.blocked = () => blocked;
   const keys = new PictureKeys(actions, (callback) => frames.push(callback));
   return { keys, log, block, frame: (now) => frames.shift()?.(now) };
@@ -84,6 +86,7 @@ test("Each key does what the list says", () => {
     i: "enlarge",
     o: "shrink",
     "?": "help",
+    Home: "recentre",
   };
   for (const [name, action] of Object.entries(expected)) {
     const { keys, log } = picture();
@@ -116,13 +119,12 @@ test("Movement ends with the key, and when the window loses the keyboard", () =>
   }
 });
 
-test("Browser combinations and Shift with an arrow are left alone", () => {
+test("Browser combinations are left alone", () => {
   const { keys, log } = picture();
   const events = [
     key("ArrowLeft", { altKey: true }),
     key("+", { ctrlKey: true }),
     key("m", { metaKey: true }),
-    key("ArrowLeft", { shiftKey: true }),
     key("a"),
   ];
   for (const event of events) keys.keyDown(event, null, 0);
@@ -234,4 +236,17 @@ test("Escape does not send a manual value to a slider switched to automatic", ()
   element.value = "1";
   press("Escape");
   assert.deepEqual(log, [["change", "0"], "close"]);
+});
+
+test("Shift with an arrow pans, and letting go of Shift ends it", () => {
+  const { keys, log, frame } = picture();
+  keys.keyDown(key("ArrowLeft", { shiftKey: true }), null, 0);
+  frame(1000);
+  keys.keyUp(key("Shift"));
+  keys.keyDown(key("ArrowLeft", { repeat: true }), null, 1050);
+  frame(2000);
+  assert.deepEqual(log, [
+    ["pan", -1, 0],
+    ["pan", -1, 0],
+  ]);
 });
