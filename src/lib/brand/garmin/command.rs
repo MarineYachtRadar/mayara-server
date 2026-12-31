@@ -20,6 +20,9 @@ pub(crate) struct Command {
     send_addr: SocketAddrV4,
     socket: Option<UdpSocket>,
     range_b: bool,
+    /// Whether Range A needs the transmitter, which the ranges share, so that
+    /// a Standby on Range B must leave it running.
+    pub(super) range_a_transmits: bool,
 }
 
 impl Command {
@@ -29,6 +32,7 @@ impl Command {
             send_addr,
             socket: None,
             range_b: false,
+            range_a_transmits: false,
         }
     }
 
@@ -38,6 +42,7 @@ impl Command {
             send_addr,
             socket: None,
             range_b: true,
+            range_a_transmits: false,
         }
     }
 
@@ -107,6 +112,25 @@ impl Command {
 
     async fn set_transmit(&mut self, on: bool) -> io::Result<()> {
         self.send_9(MSG_TRANSMIT_MODE, if on { 1 } else { 0 }).await
+    }
+
+    /// Switch the radar between single and dual range.
+    pub(super) async fn set_dual_range(&mut self, on: bool) -> io::Result<()> {
+        self.send_9(MSG_RANGE_MODE, on as u8).await
+    }
+
+    /// Range B runs only in dual range, so its power is that mode, along with
+    /// the transmitter it shares with Range A.
+    async fn set_transmit_range_b(&mut self, on: bool) -> io::Result<()> {
+        if on {
+            self.set_dual_range(true).await?;
+            self.set_transmit(true).await
+        } else {
+            if !self.range_a_transmits {
+                self.set_transmit(false).await?;
+            }
+            self.set_dual_range(false).await
+        }
     }
 
     /// Ask an HD radar for its settings report.
@@ -392,7 +416,11 @@ impl CommandSender for Command {
                     Power::from_value(&cv.as_value()?).unwrap_or(Power::Standby),
                     Power::Transmit
                 );
-                self.set_transmit(on).await
+                if self.range_b {
+                    self.set_transmit_range_b(on).await
+                } else {
+                    self.set_transmit(on).await
+                }
             }
             (ControlId::Range, GarminRadarType::HD) => self.set_range_hd(value as u32).await,
             (ControlId::Range, GarminRadarType::XHD) => self.set_range(value as u32).await,
