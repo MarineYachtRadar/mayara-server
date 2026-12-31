@@ -376,12 +376,12 @@ class PPI {
    * the right. The boat stays on the canvas.
    */
   panView(x, y) {
-    const centerX = Math.min(Math.max(this.center_x - x, 0), this.width);
-    const centerY = Math.min(Math.max(this.center_y - y, 0), this.height);
-    this.pan.x += centerX - this.center_x;
-    this.pan.y += centerY - this.center_y;
-    this.center_x = centerX;
-    this.center_y = centerY;
+    // From where the boat is drawn: a smaller window can hold it back from
+    // the stored offset, which the first keys would then only use up.
+    const placement = this.#ppiPlacement(this.width, this.height);
+    this.center_x = Math.min(Math.max(this.center_x - x, 0), this.width);
+    this.center_y = Math.min(Math.max(this.center_y - y, 0), this.height);
+    this.pan = { x: this.center_x - placement.centerX, y: this.center_y - this.height / 2 };
     this.redrawCanvas();
   }
 

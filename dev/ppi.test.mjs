@@ -216,3 +216,26 @@ test("Panning keeps the cursor on its spot and the boat on the canvas", () => {
   assert.deepEqual([ppi.center_x, ppi.center_y], [0, 1000]);
   assert.deepEqual(ppi.pan, { x: -500, y: 500 });
 });
+
+test("Panning goes on from where a smaller window put the boat", (t) => {
+  const size = { width: "1000px", height: "1000px" };
+  globalThis.getComputedStyle = () => ({ getPropertyValue: (name) => size[name] });
+  t.after(() => delete globalThis.getComputedStyle);
+  const ppi = pictureOf900m();
+  ppi.overlay_dom = { parentNode: {} };
+  ppi.redrawCanvas();
+  ppi.panView(500, 0);
+  assert.equal(ppi.center_x, 0);
+
+  size.width = "200px";
+  ppi.redrawCanvas();
+  assert.equal(ppi.center_x, 0);
+  size.width = "1000px";
+  ppi.redrawCanvas();
+  assert.equal(ppi.center_x, 0, "a window made larger again shows the same as before");
+
+  size.width = "200px";
+  ppi.redrawCanvas();
+  ppi.panView(-3, 0);
+  assert.equal(ppi.center_x, 3);
+});
