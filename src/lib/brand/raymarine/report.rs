@@ -951,6 +951,38 @@ mod tests {
         )
     }
 
+    /// An HD radar advertises no limits for its levels and takes the gain in a
+    /// message of its own; both follow from the report that identifies it.
+    #[tokio::test]
+    async fn an_hd_radar_is_commanded_as_one_once_identified() {
+        use crate::brand::raymarine::BaseModel;
+        use crate::brand::raymarine::command::Command;
+
+        // The identity block of an E92142 RD418HD, in 16-byte slots
+        let mut report = 0x0001_8701u32.to_le_bytes().to_vec();
+        for slot in [&b"\xff\x01PPPA"[..], b"\x079137606", b"\x0dE921421220193"] {
+            let end = report.len() + 16;
+            report.extend_from_slice(slot);
+            report.resize(end, 0xff);
+        }
+        let mut receiver = test_receiver_of(BaseModel::RD, false);
+        let info = receiver.common.info.clone();
+        receiver.command_sender = Some(Command::new(info, BaseModel::RD, false));
+
+        receiver.process_report(&report).await.unwrap();
+
+        assert!(receiver.command_sender.as_ref().unwrap().hd);
+        for level in [
+            ControlId::Gain,
+            ControlId::Sea,
+            ControlId::Rain,
+            ControlId::Ftc,
+        ] {
+            let sent = receiver.common.info.controls.wire_value(&level, 65.);
+            assert_eq!(sent, Some(65.), "{level}");
+        }
+    }
+
     /// A sleeping Quantum sends no status report, only its mode, so that
     /// report must show it as Off. It used to count as a sign of life and
     /// kept the radar at Standby.

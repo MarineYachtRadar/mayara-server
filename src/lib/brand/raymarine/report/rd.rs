@@ -400,9 +400,9 @@ struct HdStatus {
     interference_rejection: u32, // 176
     _u03: [u32; 29],             // 180, among it the second range's block
     range_id: u32,               // 296
-    auto_gain: u32,              // 300
-    gain: u32,                   // 304
-    _u04: [u32; 2],              // 308, colour gain
+    _u04: [u32; 2],              // 300, a gain that is not the one the user sets
+    auto_gain: u32,              // 308
+    gain: u32,                   // 312
     auto_sea: u32,               // 316
     sea: u32,                    // 320
     rain_enabled: u32,           // 324
@@ -845,6 +845,17 @@ fn apply_model(
     receiver.model = Some(model);
 }
 
+/// The controls whose limits the other RD radars send in their fixed report.
+/// An HD radar sends none; its plotter takes 0..100 for each.
+const HD_LEVELS: [ControlId; 4] = [
+    ControlId::Gain,
+    ControlId::Sea,
+    ControlId::Rain,
+    ControlId::Ftc,
+];
+const HD_LEVEL_MIN: u8 = 0;
+const HD_LEVEL_MAX: u8 = 100;
+
 /// Marker introducing an identity block in the HD 0x018701 report.
 const HD_INFO_BLOCK_MARKER: [u8; 6] = [0xff, 0x01, 0x50, 0x50, 0x50, 0x41];
 
@@ -918,6 +929,14 @@ pub(super) fn process_hd_info_report(receiver: &mut RaymarineReportReceiver, dat
     };
 
     apply_model(receiver, model, serial_nr);
+    for level in HD_LEVELS {
+        receiver
+            .common
+            .map_wire_range(&level, HD_LEVEL_MIN, HD_LEVEL_MAX);
+    }
+    if let Some(command_sender) = &mut receiver.command_sender {
+        command_sender.set_hd();
+    }
     // No fixed report will ever come; this report covers both.
     receiver.state = ReceiverState::FixedRequestReceived;
 }
@@ -934,7 +953,8 @@ mod tests {
     use crate::util::{decode_exact, decode_head};
 
     /// The first status report in testdata/pcap/raymarine-rd418hd.pcap.gz,
-    /// from an RD418HD in standby: manual gain at 24, automatic sea clutter.
+    /// from an RD418HD in standby: automatic gain at 65, automatic sea
+    /// clutter, and the gain no plotter offers in manual at 24.
     const HD_STATUS_REPORT: [u8; HD_STATUS_REPORT_LENGTH] = [
         0x01, 0x88, 0x01, 0x00, 0x7d, 0x00, 0x00, 0x00, 0xfa, 0x00, 0x00, 0x00, 0xf4, 0x01, 0x00,
         0x00, 0xee, 0x02, 0x00, 0x00, 0xdc, 0x05, 0x00, 0x00, 0xb8, 0x0b, 0x00, 0x00, 0x70, 0x17,
@@ -976,8 +996,8 @@ mod tests {
             Settings {
                 status: 0,
                 range_id: 7,
-                auto_gain: 0,
-                gain: 24,
+                auto_gain: 1,
+                gain: 65,
                 auto_sea: 3,
                 sea: 13,
                 rain_enabled: 0,

@@ -23,6 +23,9 @@ pub(crate) struct Command {
     /// socket and steal the radar's replies. False is the normal multicast
     /// topology, where this sender owns its command socket.
     unicast_mode: bool,
+    /// Whether this is an HD radar, which keeps the gain a user sets in
+    /// another message than the other RD radars.
+    pub(super) hd: bool,
 }
 
 impl Command {
@@ -33,6 +36,7 @@ impl Command {
             model,
             sock: None,
             unicast_mode: unicast,
+            hd: false,
         }
     }
 
@@ -46,6 +50,10 @@ impl Command {
 
     pub(crate) fn set_ranges(&mut self, ranges: Ranges) {
         self.info.ranges = ranges;
+    }
+
+    pub(crate) fn set_hd(&mut self) {
+        self.hd = true;
     }
 
     async fn start_socket(&mut self) -> Result<(), RadarError> {
