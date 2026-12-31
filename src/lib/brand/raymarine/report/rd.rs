@@ -400,9 +400,9 @@ struct HdStatus {
     interference_rejection: u32, // 176
     _u03: [u32; 29],             // 180, among it the second range's block
     range_id: u32,               // 296
-    auto_gain: u32,              // 300
-    gain: u32,                   // 304
-    _u04: [u32; 2],              // 308, colour gain
+    _u04: [u32; 2],              // 300, a gain that is not the one the user sets
+    auto_gain: u32,              // 308
+    gain: u32,                   // 312
     auto_sea: u32,               // 316
     sea: u32,                    // 320
     rain_enabled: u32,           // 324
@@ -976,8 +976,8 @@ mod tests {
             Settings {
                 status: 0,
                 range_id: 7,
-                auto_gain: 0,
-                gain: 24,
+                auto_gain: 1,
+                gain: 65,
                 auto_sea: 3,
                 sea: 13,
                 rain_enabled: 0,

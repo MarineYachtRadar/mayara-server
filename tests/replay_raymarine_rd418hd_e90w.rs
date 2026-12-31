@@ -109,7 +109,7 @@ async fn replay_raymarine_rd418hd_e90w() {
                             // The radar's own settings, from the block of the
                             // range in use in the HD status report.
                             let gain = info.controls.get(&ControlId::Gain).expect("gain");
-                            assert_eq!((gain.value, gain.auto), (Some(28.), Some(true)));
+                            assert_eq!((gain.value, gain.auto), (Some(65.), Some(false)));
                             let sea = info.controls.get(&ControlId::Sea).expect("sea");
                             assert_eq!((sea.value, sea.auto), (Some(10.), Some(false)));
                             assert_eq!(info.serial_no.as_deref(), Some("7164511"));
