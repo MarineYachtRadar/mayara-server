@@ -970,6 +970,17 @@ impl FurunoReportReceiver {
                 {
                     self.transmit_is_ours = None;
                 }
+                // Range B came on without being the last thing asked of us. Range
+                // A is in use if we were asked for it, and may be if it is not
+                // known to be in standby.
+                if drid as i32 == DUAL_RANGE_B
+                    && generic_state == Power::Transmit
+                    && self.transmit_is_ours != Some(DUAL_RANGE_B)
+                    && !self.common_b.as_ref().is_some_and(transmits)
+                {
+                    self.range_a_is_wanted =
+                        self.transmit_is_ours == Some(DUAL_RANGE_A) || !in_standby(&self.common);
+                }
                 // Someone else switched Range B on next to our Range A, and
                 // standing A down would take B down with it.
                 if drid as i32 == DUAL_RANGE_B
@@ -977,15 +988,6 @@ impl FurunoReportReceiver {
                     && self.transmit_is_ours == Some(DUAL_RANGE_A)
                 {
                     self.transmit_is_ours = None;
-                }
-                // Someone else switched Range B on; a Range A not known to be
-                // in standby may be in use.
-                if drid as i32 == DUAL_RANGE_B
-                    && generic_state == Power::Transmit
-                    && self.transmit_is_ours != Some(DUAL_RANGE_B)
-                    && !self.common_b.as_ref().is_some_and(transmits)
-                {
-                    self.range_a_is_wanted = !in_standby(&self.common);
                 }
                 // Range B transmits only alongside Range A, and the radar
                 // reports every range a power change moves, so each range
@@ -3380,6 +3382,14 @@ mod tests {
         ask_power(&mut receiver, DUAL_RANGE_A, Power::Transmit).await;
         let sent = ask_power(&mut receiver, DUAL_RANGE_B, Power::Standby).await;
         assert_eq!(sent, "1,1 2,0", "Range A asked for next to B");
+
+        let mut receiver = dual_range_receiver();
+        report_power(&mut receiver, &BOTH_STANDBY);
+        ask_power(&mut receiver, DUAL_RANGE_B, Power::Transmit).await;
+        ask_power(&mut receiver, DUAL_RANGE_A, Power::Transmit).await;
+        report_power(&mut receiver, &BOTH_TRANSMIT);
+        let sent = ask_power(&mut receiver, DUAL_RANGE_B, Power::Standby).await;
+        assert_eq!(sent, "1,1 2,0", "both asked for before either reports");
 
         let mut receiver = dual_range_receiver();
         report_power(&mut receiver, &BOTH_TRANSMIT);
