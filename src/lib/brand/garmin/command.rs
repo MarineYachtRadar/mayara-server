@@ -12,6 +12,13 @@ use crate::radar::settings::{ControlId, ControlValue, SharedControls};
 use crate::radar::{Power, RadarError};
 use crate::util::encode;
 
+/// The commands behind a Range B power request that were sent.
+#[derive(Debug, Default)]
+pub(super) struct RangeBCommands {
+    pub(super) transmit: Option<bool>,
+    pub(super) dual_range: Option<bool>,
+}
+
 /// Garmin command sender. In dual-range mode each range gets its own
 /// `Command` instance — Range B's instance has `range_b = true` and
 /// sends Range B opcodes instead of Range A ones.
@@ -23,9 +30,11 @@ pub(crate) struct Command {
     /// Whether Range A needs the transmitter, which the ranges share, so that
     /// a Standby on Range B must leave it running.
     pub(super) range_a_transmits: bool,
-    /// Range B's sender asked for dual range since the receiver last looked,
-    /// whether or not the transmit request that follows got through.
-    pub(super) asked_for_dual_range: bool,
+    /// What Range B's sender has sent since the receiver last looked. Its
+    /// requests take two commands, and the second may fail.
+    pub(super) sent: RangeBCommands,
+    #[cfg(test)]
+    pub(super) fails_to_send: Option<(u32, u8)>,
 }
 
 impl Command {
@@ -36,7 +45,9 @@ impl Command {
             socket: None,
             range_b: false,
             range_a_transmits: false,
-            asked_for_dual_range: false,
+            sent: RangeBCommands::default(),
+            #[cfg(test)]
+            fails_to_send: None,
         }
     }
 
@@ -47,7 +58,9 @@ impl Command {
             socket: None,
             range_b: true,
             range_a_transmits: false,
-            asked_for_dual_range: false,
+            sent: RangeBCommands::default(),
+            #[cfg(test)]
+            fails_to_send: None,
         }
     }
 
@@ -62,6 +75,10 @@ impl Command {
 
     /// Send a 9-byte command (packet_type + len=1 + u8 value)
     async fn send_9(&mut self, packet_type: u32, value: u8) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fails_to_send == Some((packet_type, value)) {
+            return Err(io::ErrorKind::NetworkUnreachable.into());
+        }
         let buf = build_packet_9(packet_type, value);
         let socket = self.ensure_socket().await?;
         socket.send(&buf).await?;
@@ -129,14 +146,18 @@ impl Command {
     async fn set_transmit_range_b(&mut self, on: bool) -> io::Result<()> {
         if on {
             self.set_dual_range(true).await?;
-            self.asked_for_dual_range = true;
-            self.set_transmit(true).await
+            self.sent.dual_range = Some(true);
+            self.set_transmit(true).await?;
+            self.sent.transmit = Some(true);
         } else {
             if !self.range_a_transmits {
                 self.set_transmit(false).await?;
+                self.sent.transmit = Some(false);
             }
-            self.set_dual_range(false).await
+            self.set_dual_range(false).await?;
+            self.sent.dual_range = Some(false);
         }
+        Ok(())
     }
 
     /// Ask an HD radar for its settings report.

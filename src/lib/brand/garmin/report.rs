@@ -739,7 +739,6 @@ impl GarminReportReceiver {
         else {
             return;
         };
-        let power = requested_power(&request.control_value);
         // The radar reports one transmit for both ranges. It is Range A's
         // unless it was started for Range B, or is one we just stopped.
         let range_a_transmits = self.unconfirmed != Some(Unconfirmed::Standby)
@@ -760,23 +759,22 @@ impl GarminReportReceiver {
         let outcome = common_b
             .process_control_update(request, &mut self.command_sender_b)
             .await;
-        if let Some(sender) = &mut self.command_sender_b
-            && std::mem::take(&mut sender.asked_for_dual_range)
-        {
-            self.dual_range_is_ours |= !self.dual_range;
+        // Even of a request that failed, a command may have been sent.
+        let sent = self
+            .command_sender_b
+            .as_mut()
+            .map(|sender| std::mem::take(&mut sender.sent))
+            .unwrap_or_default();
+        if let Some(on) = sent.transmit {
+            self.note_requested_transmit(on);
+        }
+        match sent.dual_range {
+            Some(true) => self.dual_range_is_ours |= !self.dual_range,
+            Some(false) => self.note_requested_single_range(),
+            None => {}
         }
         if !matches!(outcome, Ok(CommandOutcome::Done)) {
             return;
-        }
-        match power {
-            Some(Power::Transmit) => self.note_requested_transmit(true),
-            Some(_) => {
-                if !range_a_transmits {
-                    self.note_requested_transmit(false);
-                }
-                self.note_requested_single_range();
-            }
-            None => {}
         }
         self.transmit_is_ours = claim;
     }
@@ -791,6 +789,13 @@ impl GarminReportReceiver {
             (true, Some(_)) => Some(Unconfirmed::Restart),
             (true, None) => None,
         };
+    }
+
+    /// The radar reports that it transmits, which ends the wait for a restart.
+    fn note_restarted(&mut self) {
+        if self.unconfirmed == Some(Unconfirmed::Restart) {
+            self.unconfirmed = None;
+        }
     }
 
     /// We sent the radar to single range. Its report of that may come after
@@ -1232,6 +1237,10 @@ impl GarminReportReceiver {
             HD_STATE_FAULT => Power::Fault,
             _ => Power::Off,
         };
+        // An HD radar has no transmit report of its own.
+        if power == Power::Transmit {
+            self.note_restarted();
+        }
         self.note_reported_power(power);
 
         self.common
@@ -1317,8 +1326,8 @@ impl GarminReportReceiver {
         let value = self.extract_xhd_value(data)?;
         log::debug!("{}: transmit state: {}", self.common.key, value);
         self.transmit_is_on = value == 1;
-        if self.transmit_is_on && self.unconfirmed == Some(Unconfirmed::Restart) {
-            self.unconfirmed = None;
+        if self.transmit_is_on {
+            self.note_restarted();
         }
         let power = if self.transmit_is_on {
             Power::Transmit
@@ -2426,6 +2435,14 @@ mod tests {
             }
         }
 
+        fn range_b_fails_to_send(&mut self, command: Option<(u32, u8)>) {
+            self.receiver
+                .command_sender_b
+                .as_mut()
+                .unwrap()
+                .fails_to_send = command;
+        }
+
         fn shown(&self) -> [Option<Power>; 2] {
             let b = self.receiver.common_b.as_ref().unwrap();
             [&self.receiver.common, b].map(|c| c.info.controls.get_status())
@@ -2562,20 +2579,56 @@ mod tests {
         }
     }
 
-    /// The radar went to dual range for us, but the transmit request that
-    /// follows was lost: standing down still ends dual range.
+    /// The radar went to dual range for us, but the transmit command that
+    /// follows was not sent: standing down still ends dual range.
     #[tokio::test]
     async fn dual_range_is_ours_even_if_transmit_fails() {
         let mut fantom = DualRangeRadar::new();
-        let nowhere = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0);
-        let mut sender = Command::new_range_b(GarminRadarType::XHD, nowhere);
-        sender.asked_for_dual_range = true;
-        fantom.receiver.command_sender_b = Some(sender);
+        fantom.range_b_fails_to_send(Some(TRANSMIT));
 
-        assert_eq!(fantom.asks(DUAL_RANGE_B, Power::Transmit).await, []);
+        assert_eq!(fantom.asks(DUAL_RANGE_B, Power::Transmit).await, [DUAL]);
         assert_eq!(fantom.receiver.transmit_is_ours, None);
         fantom.receiver.stand_down_our_transmit().await;
         assert_eq!(fantom.sent(), [SINGLE]);
+    }
+
+    /// The radar was stopped for us, but the single-range command that
+    /// follows was not sent: a restart is ours, also after the late report.
+    #[tokio::test]
+    async fn a_restart_is_ours_even_if_single_range_failed() {
+        let mut fantom = DualRangeRadar::new();
+        fantom.asks(DUAL_RANGE_B, Power::Transmit).await;
+        fantom.reports(STATE_TRANSMIT, true);
+        fantom.range_b_fails_to_send(Some(SINGLE));
+        assert_eq!(fantom.asks(DUAL_RANGE_B, Power::Standby).await, [STANDBY]);
+
+        fantom.range_b_fails_to_send(None);
+        fantom.asks(DUAL_RANGE_B, Power::Transmit).await;
+        fantom.reports(STATE_STANDBY, true);
+        fantom.reports(STATE_TRANSMIT, true);
+        let sent = fantom.asks(DUAL_RANGE_B, Power::Standby).await;
+        assert_eq!(sent, [STANDBY, SINGLE]);
+    }
+
+    /// An HD radar stopped and started again keeps the transmit ours through
+    /// the late report of that stop, but not through a plotter's stop.
+    #[tokio::test]
+    async fn a_restarted_hd_radar_is_ours_until_it_is_stopped() {
+        let mut receiver = hd_receiver();
+        let mut standby = HD_STATE;
+        standby[GMN_HEADER_LEN] = HD_STATE_STANDBY as u8;
+        receiver.process_report(&HD_STATE).unwrap();
+        receiver.transmit_is_ours = Some(DUAL_RANGE_A);
+        receiver.note_requested_transmit(false);
+        receiver.note_requested_transmit(true);
+
+        receiver.process_report(&standby).unwrap();
+        assert_eq!(receiver.transmit_is_ours, Some(DUAL_RANGE_A), "late");
+        receiver.process_report(&HD_STATE).unwrap();
+        receiver.process_report(&standby).unwrap();
+        assert_eq!(receiver.transmit_is_ours, None, "a plotter's stop");
+        receiver.process_report(&HD_STATE).unwrap();
+        assert_eq!(receiver.transmit_is_ours, None, "a plotter's transmit");
     }
 
     /// With nobody watching, mayara undoes what it did and no more.
