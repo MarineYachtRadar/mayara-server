@@ -28,6 +28,14 @@ struct RdOnOffCommand {
     _tail: [u8; 7],
 }
 
+/// The message that sets the gain.
+const GAIN: [u8; 2] = [0x01, 0x83];
+
+/// The message that sets the gain on an HD radar. It takes [`GAIN`] too, but
+/// that sets another gain, one its plotter never offers. The plotter calls
+/// this one the threshold.
+const HD_GAIN: [u8; 2] = [0x09, 0x83];
+
 fn standard_command(cmd: &mut Vec<u8>, lead: &[u8], value: u8) {
     cmd.extend_from_slice(&encode(&RdValueCommand {
         lead: [lead[0], lead[1]],
@@ -73,7 +81,7 @@ pub async fn set_control(
     value: f64,
     controls: &SharedControls,
 ) -> Result<(), RadarError> {
-    let frames = control_frames(&command.info.ranges, cv, value, controls)?;
+    let frames = control_frames(&command.info.ranges, command.hd, cv, value, controls)?;
     if power_request_must_wake(cv, controls.get_status()) {
         super::super::send_wake_burst(&command.info.nic_addr, &super::super::rd_wake_packets())
             .await;
@@ -89,6 +97,7 @@ pub async fn set_control(
 /// The datagrams that set `cv` on an RD radar, in the order they must be sent.
 fn control_frames(
     ranges: &Ranges,
+    hd: bool,
     cv: &ControlValue,
     value: f64,
     controls: &SharedControls,
@@ -139,10 +148,11 @@ fn control_frames(
         }
 
         ControlId::Gain => {
-            on_off_command(&mut cmd, &[0x01, 0x83], auto);
+            let lead = if hd { HD_GAIN } else { GAIN };
+            on_off_command(&mut cmd, &lead, auto);
             if auto == 0 {
                 frames.push(std::mem::take(&mut cmd));
-                standard_command(&mut cmd, &[0x01, 0x83], level_byte(controls, &cv.id, value));
+                standard_command(&mut cmd, &lead, level_byte(controls, &cv.id, value));
             }
         }
         ControlId::Sea => {
@@ -290,7 +300,7 @@ mod tests {
 
     fn frames(cv: ControlValue) -> Vec<Vec<u8>> {
         let value = cv.as_f64().unwrap_or(0.);
-        control_frames(&Ranges::empty(), &cv, value, &rd_controls())
+        control_frames(&Ranges::empty(), false, &cv, value, &rd_controls())
             .expect("the RD has a command for this control")
     }
 
@@ -320,6 +330,29 @@ mod tests {
         assert_eq!(manual.len(), 2);
         assert_eq!(manual[0][16], 0x00);
         assert_eq!(manual[1][20], 128);
+    }
+
+    /// The frames an Axiom sends an HD radar for a gain of 65: its own message,
+    /// and the level as it stands on the screen.
+    #[test]
+    fn an_hd_radar_gets_its_gain_in_its_own_message() {
+        let controls = rd_controls();
+        controls.map_wire_range(&ControlId::Gain, 0., 100.).unwrap();
+        let cv = with_auto(ControlId::Gain, false);
+
+        assert_eq!(
+            control_frames(&Ranges::empty(), true, &cv, 65., &controls).unwrap(),
+            [
+                vec![
+                    0x09, 0x83, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                ],
+                vec![
+                    0x09, 0x83, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00,
+                ],
+            ]
+        );
     }
 
     /// Rain and FTC switch on and off with `enabled`, not `auto`: a GUI
@@ -384,7 +417,7 @@ mod tests {
             .map_wire_range(&ControlId::Gain, 42., 222.)
             .unwrap();
         let frames = |cv: ControlValue, value: f64| {
-            control_frames(&ranges, &cv, value, &controls).expect("the RD has this command")
+            control_frames(&ranges, false, &cv, value, &controls).expect("the RD has this command")
         };
 
         let transmit = ControlValue::new(ControlId::Power, json!(Power::Transmit as i32));
