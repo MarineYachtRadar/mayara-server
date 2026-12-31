@@ -164,12 +164,12 @@ const TRAIL = 230;
 
 // The rows after several revolutions of Smooth, each sweep sending `values`
 // around angle 100 and nothing elsewhere.
-function smoothed(values) {
+function smoothed(values, legend = NXT_LEGEND) {
   const buffer = new Uint8Array(SPOKES);
   const smooth = SpokeProcessorFactory.create(
     SpokeProcessingMode.SMOOTH,
     SPOKES,
-    NXT_LEGEND,
+    legend,
     false
   );
   for (let sweep = 0; sweep < 8; sweep++) {
@@ -194,4 +194,14 @@ test("Smooth takes Doppler as a solid neighbor and a trail as none", () => {
   const [, besideTrail] = smoothed([TRAIL, 100, TRAIL]);
   assert.equal(besideDoppler, 120);
   assert.equal(besideTrail, 40);
+});
+
+test("Smooth takes a fixed echo as a neighbor of its own strength", () => {
+  // Eight shades from 173, for the strengths up to 172
+  const legend = { ...NXT_LEGEND, staticBackground: { first: 173, count: 8 } };
+  const beside = (value) => smoothed([value, 100, value], legend)[1];
+  assert.equal(beside(173), beside(22), "the weakest");
+  assert.equal(beside(180), beside(172), "the strongest");
+  assert.notEqual(beside(173), beside(180));
+  assert.deepEqual(smoothed([173, 100, 180], legend)[0], 173, "keeps its shade");
 });

@@ -1,6 +1,7 @@
 export { PPI };
 
 import { SpokeProcessorFactory } from "./spoke_processor.js";
+import { staticBackground } from "./local-view.js";
 import { GroundCursor } from "./ground-cursor.js";
 import { isDangerous, bearingDistance, cpaTcpa, motion } from "./target-summary.js";
 
@@ -1129,6 +1130,7 @@ class PPI {
       strongReturn: serverLegend.strongReturn,
       specialStart: serverLegend.pixelColors,
       historyStart: serverLegend.historyStart,
+      staticBackground: staticBackground(serverLegend),
     };
   }
 

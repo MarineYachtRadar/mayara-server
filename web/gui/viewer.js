@@ -2321,7 +2321,7 @@ function radarLoaded(r) {
         let lastSpoke = null;
         for (let i = 0; i < message.spokes.length; i++) {
           let spoke = message.spokes[i];
-          localView.adjust(spoke.data, spoke.range, capabilities.legend.pixelColors);
+          localView.adjust(spoke.data, spoke.range, capabilities.legend);
           ppi.drawSpoke(spoke);
           prev_angle = spoke.angle;
           lastSpoke = spoke;

@@ -47,6 +47,27 @@ function zoomSteps(validValues, radarRange) {
     .filter((r) => r <= radarRange && r * MAX_ZOOM >= radarRange);
 }
 
+/** The legend's shades for echoes that stay in place, weak to strong. */
+function staticBackground(legend) {
+  const first = legend.staticBackground;
+  if (first === undefined) return { first: Infinity, count: 0 };
+  const count = legend.pixels.filter((p) => p.type === "staticBackground").length;
+  return { first, count };
+}
+
+/**
+ * The strongest echo that shade number `shade` of `count` stands for, as the
+ * server has it (Legend::static_background_strength).
+ */
+function shadeStrength(shade, count, strongest) {
+  return Math.ceil(((shade + 1) * strongest) / count);
+}
+
+/** The shade for an echo (Legend::as_static_background). */
+function strengthShade(strength, count, strongest) {
+  return Math.floor(((strength - 1) * count) / strongest);
+}
+
 class LocalView {
   constructor() {
     this.active = false;
@@ -109,25 +130,37 @@ class LocalView {
    *
    * @param {Uint8Array} data - the spoke's pixels
    * @param {number} spokeRange - meters to its last pixel
-   * @param {number} pixelColors - values from here up are not echoes
-   *   (Doppler, trails) and stay as they are
+   * @param {Object} legend - the server's; what is neither an echo strength
+   *   nor static background (Doppler, trails) stays as it is
    */
-  adjust(data, spokeRange, pixelColors) {
+  adjust(data, spokeRange, legend) {
     if (!this.active) return;
-    const strongest = pixelColors - 1;
+    const strongest = legend.pixelColors - 1;
     const gain = this.#delta("gain", (cv) => gainShift(level(cv)));
     const sea = Math.max(0, this.#delta("sea", (cv) => level(cv) / FULL_SCALE));
     if (gain === 0 && sea === 0) return;
 
     const lift = gain * strongest;
     const seaCut = sea * SEA_CUT_AT_BOAT * strongest;
+    const fixed = staticBackground(legend);
     const metersPerPixel = spokeRange / data.length;
     for (let i = 0; i < data.length; i++) {
-      const v = data[i];
-      if (v === 0 || v >= pixelColors) continue;
+      const isFixed = data[i] >= fixed.first && data[i] < fixed.first + fixed.count;
+      const v = isFixed
+        ? shadeStrength(data[i] - fixed.first, fixed.count, strongest)
+        : data[i];
+      if (v === 0 || v > strongest) continue;
       const cut = Math.floor(seaCut * Math.exp((-i * metersPerPixel) / SEA_CUT_RANGE));
       const shown = Math.round(v + lift) - cut;
-      data[i] = shown < 1 ? 0 : Math.min(shown, strongest);
+      if (shown < 1) {
+        data[i] = 0;
+      } else if (isFixed) {
+        data[i] =
+          fixed.first +
+          strengthShade(Math.min(shown, strongest), fixed.count, strongest);
+      } else {
+        data[i] = Math.min(shown, strongest);
+      }
     }
   }
 
@@ -144,4 +177,4 @@ class LocalView {
 /** The one view of this page */
 const localView = new LocalView();
 
-export { LocalView, localView, refusesChanges, zoomSteps };
+export { LocalView, localView, refusesChanges, shadeStrength, staticBackground, zoomSteps };

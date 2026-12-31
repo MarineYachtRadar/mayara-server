@@ -61,6 +61,11 @@
       "description": "Clear target trails"
     },
     {
+      "id": "colorFixedEchoes",
+      "name": "Color fixed echoes",
+      "description": "Show land, buoys and moored vessels in a color of their own (stationary only)"
+    },
+    {
       "id": "colorGain",
       "name": "Color gain",
       "description": "Adjust the color curve relative to gain"
@@ -495,6 +500,13 @@
         "Low",
         "Medium",
         "Off"
+      ]
+    },
+    {
+      "control": "colorFixedEchoes",
+      "labels": [
+        "Off",
+        "On"
       ]
     },
     {
