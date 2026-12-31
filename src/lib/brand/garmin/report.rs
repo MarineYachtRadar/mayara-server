@@ -303,6 +303,9 @@ pub(crate) struct GarminReportReceiver {
     /// ranges (`MSG_RANGE_MODE`). The radar reports transmit once for the
     /// whole scanner, so Range B's power is derived from the two.
     reported_power: Option<Power>,
+    /// Whether the radar has transmit switched on (`MSG_TRANSMIT_MODE`). This
+    /// follows a command at once; the scanner state takes a moment.
+    transmit_is_on: bool,
     dual_range: bool,
 
     range_a: RangeState,
@@ -416,6 +419,7 @@ impl GarminReportReceiver {
             reported_unknown: HashMap::new(),
             transmit_is_ours: None,
             reported_power: None,
+            transmit_is_on: false,
             dual_range: false,
             range_a: RangeState {
                 range_meters: 0,
@@ -1202,7 +1206,8 @@ impl GarminReportReceiver {
     fn process_transmit_state(&mut self, data: &[u8]) -> Result<(), Error> {
         let value = self.extract_xhd_value(data)?;
         log::debug!("{}: transmit state: {}", self.common.key, value);
-        let power = if value == 1 {
+        self.transmit_is_on = value == 1;
+        let power = if self.transmit_is_on {
             Power::Transmit
         } else {
             Power::Standby
@@ -1553,10 +1558,14 @@ impl GarminReportReceiver {
         Ok(())
     }
 
-    /// Publish the power the radar reported and let a Standby or Off end our
-    /// claim on the transmit, whoever put it there.
+    /// Publish the power the radar reported and let a stop or Off end our
+    /// claim on the transmit, whoever is behind it.
     fn note_reported_power(&mut self, power: Power) {
-        self.transmit_is_ours = transmit_claim_after_report(self.transmit_is_ours, power);
+        // A scanner that still has to start, or one that rests between timed
+        // transmits, reports Standby while transmit is on.
+        if !(power == Power::Standby && self.transmit_is_on) {
+            self.transmit_is_ours = transmit_claim_after_report(self.transmit_is_ours, power);
+        }
         self.common
             .set_value(&ControlId::Power, power as i32 as f64);
         self.reported_power = Some(power);
@@ -2313,6 +2322,27 @@ mod tests {
 
         assert!(!receiver.hd_settings_wanted);
         assert!(!receiver.hd_settings_seen);
+    }
+
+    /// A Fantom that accepts transmit reports its scanner in standby once more
+    /// before that starts. The transmit is still ours to stand down then, and
+    /// until the radar has transmit switched off.
+    #[tokio::test]
+    async fn a_scanner_yet_to_start_keeps_the_transmit_ours() {
+        let mut receiver = hd_receiver();
+        receiver.radar_type = GarminRadarType::XHD;
+        receiver.transmit_is_ours = Some(DUAL_RANGE_A);
+        let mut claim_after = |message: u32, value: u32| {
+            let report = cdm_packet(message, &[value as u8]);
+            receiver.process_report(&report).unwrap();
+            receiver.transmit_is_ours
+        };
+
+        assert_eq!(claim_after(MSG_TRANSMIT_MODE, 1), Some(DUAL_RANGE_A));
+        for state in [STATE_STANDBY, STATE_SPINNING_UP, STATE_TRANSMIT] {
+            assert_eq!(claim_after(MSG_SCANNER_STATE, state), Some(DUAL_RANGE_A));
+        }
+        assert_eq!(claim_after(MSG_TRANSMIT_MODE, 0), None);
     }
 
     #[test]
