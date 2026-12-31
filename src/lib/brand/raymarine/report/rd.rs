@@ -953,7 +953,8 @@ mod tests {
     use crate::util::{decode_exact, decode_head};
 
     /// The first status report in testdata/pcap/raymarine-rd418hd.pcap.gz,
-    /// from an RD418HD in standby: manual gain at 24, automatic sea clutter.
+    /// from an RD418HD in standby: automatic gain at 65, automatic sea
+    /// clutter, and the gain no plotter offers in manual at 24.
     const HD_STATUS_REPORT: [u8; HD_STATUS_REPORT_LENGTH] = [
         0x01, 0x88, 0x01, 0x00, 0x7d, 0x00, 0x00, 0x00, 0xfa, 0x00, 0x00, 0x00, 0xf4, 0x01, 0x00,
         0x00, 0xee, 0x02, 0x00, 0x00, 0xdc, 0x05, 0x00, 0x00, 0xb8, 0x0b, 0x00, 0x00, 0x70, 0x17,

@@ -28,12 +28,14 @@ struct RdOnOffCommand {
     _tail: [u8; 7],
 }
 
-/// The message that sets the gain.
+/// The message that sets the gain on an RD radar that is not HD.
 const GAIN: [u8; 2] = [0x01, 0x83];
 
 /// The message that sets the gain on an HD radar. It takes [`GAIN`] too, but
 /// that sets another gain, one its plotter never offers. The plotter calls
-/// this one the threshold.
+/// this one the threshold: Axiom v4.09.167 libSystemFunctions
+/// `CDigitalRadarMsgSetThreshold`@0x1cc56a8 fills in id 0x18309, and
+/// `CDigitalRadarMsgSetGain`@0x1cc5678 0x18301.
 const HD_GAIN: [u8; 2] = [0x09, 0x83];
 
 fn standard_command(cmd: &mut Vec<u8>, lead: &[u8], value: u8) {
