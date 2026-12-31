@@ -304,7 +304,7 @@ impl AisVesselStore {
     }
 
     /// Extract MMSI from context like "vessels.urn:mrn:imo:mmsi:227334400"
-    fn extract_mmsi(context: &str) -> Option<String> {
+    pub(crate) fn extract_mmsi(context: &str) -> Option<String> {
         // Look for pattern "mmsi:" followed by digits
         if let Some(idx) = context.find("mmsi:") {
             let start = idx + 5;
