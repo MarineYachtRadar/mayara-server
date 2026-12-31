@@ -85,9 +85,9 @@ pub async fn collect_spokes(info: &RadarInfo, wanted: usize, timeout: Duration) 
 }
 
 /// Assert that `spokes` describe a real radar picture rather than bytes that
-/// merely arrived: every angle inside one revolution, the whole revolution
-/// covered, every range one the radar advertises, and echo that is not all
-/// zero.
+/// merely arrived: every angle inside one revolution, no spoke longer than the
+/// radar advertises, the whole revolution covered, every range one the radar
+/// advertises, and echo that is not all zero.
 ///
 /// The angle bar is a count of distinct angles rather than a share of the
 /// circle, because a share is a property of the machine as much as of the
@@ -115,6 +115,15 @@ pub fn assert_spokes(info: &RadarInfo, spokes: &[Spoke]) {
             info.key(),
             spoke.angle,
             per_revolution
+        );
+        // Clients size their picture by the advertised length, and lose what
+        // lies beyond it.
+        assert!(
+            spoke.data.len() <= info.picture_spoke_len() as usize,
+            "{}: a spoke of {} samples is longer than the advertised {}",
+            info.key(),
+            spoke.data.len(),
+            info.picture_spoke_len()
         );
     }
 

@@ -121,9 +121,10 @@ pub(crate) const HD_PIXEL_VALUES: u8 = 2;
 /// enhanced-protocol radars use 1440 spokes per revolution (0.25° resolution).
 pub(crate) const SPOKES_PER_REVOLUTION: usize = 1440;
 
-/// enhanced-protocol radars use 8-bit grayscale samples, up to ~705 samples per spoke
-/// (from `radar_pi`'s `GARMIN_MAX_SPOKE_LEN`).
-pub(crate) const MAX_SPOKE_LEN: usize = 705;
+/// enhanced-protocol radars use 8-bit grayscale samples, and how many a spoke
+/// holds depends on the radar and its range: an xHD sends 695, a Fantom 618
+/// or 927. No radar tells its maximum, so this leaves some room.
+pub(crate) const MAX_SPOKE_LEN: usize = 1024;
 
 /// Enhanced spoke packet header is 36 bytes; samples follow at offset +36.
 /// See `enhanced-radar-protocol.md` for the per-field layout.
