@@ -1,0 +1,5 @@
+# 32-bit MIPS, which each release is built for, has no 64-bit atomics in std.
+disallowed-types = [
+    { path = "std::sync::atomic::AtomicU64", replacement = "portable_atomic::AtomicU64" },
+    { path = "std::sync::atomic::AtomicI64", replacement = "portable_atomic::AtomicI64" },
+]
