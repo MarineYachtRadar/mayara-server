@@ -14,7 +14,7 @@ use crate::radar::range::Ranges;
 use crate::radar::settings::{ControlId, ControlUpdate, ControlValue};
 use crate::radar::{
     BYTE_LOOKUP_LENGTH, CommandOutcome, CommonRadar, Legend, Power, RadarError, RadarInfo,
-    SharedRadars,
+    SharedRadars, requested_power,
 };
 use crate::replay::RadarSocket;
 
@@ -236,8 +236,32 @@ impl FeatureFlags {
     }
 }
 
+/// The second range of an HD radar in dual range: the short range, which
+/// the radar numbers 0. It shares the radar's one stream of reports and
+/// spokes with the first, which is why it lives in the first one's receiver.
+///
+/// Built from what the plotters' software does (research/raymarine/
+/// dual-range.md). No capture shows a radar in dual range and none has been
+/// run in it by mayara.
+struct RangeB {
+    common: CommonRadar,
+    command_sender: Option<Command>,
+    range_meters: u32,
+}
+
 pub(crate) struct RaymarineReportReceiver {
     common: CommonRadar,
+    args: Cli,
+    radars: SharedRadars,
+    range_b: Option<RangeB>,
+    /// Range B could not be registered, and is not asked for again.
+    range_b_refused: bool,
+    /// Whether the radar reports that it runs two ranges.
+    dual_range: bool,
+    /// Whether mayara switched the radar to dual range, and so has to switch
+    /// it back when range A stops. A plotter's dual range is left alone,
+    /// unless a client stops range B itself.
+    dual_range_is_ours: bool,
     unicast_mode: bool,
     report_socket: Option<RadarSocket>,
     // When the radar streams unicast back to the command source port (MFD
@@ -350,8 +374,15 @@ impl RaymarineReportReceiver {
 
         let wire_to_legend = wire_to_legend(&info.get_legend());
 
-        let mut common =
-            CommonRadar::new(args, key, info, radars, control_update_rx, replay, arpa_tx);
+        let mut common = CommonRadar::new(
+            args,
+            key,
+            info,
+            radars.clone(),
+            control_update_rx,
+            replay,
+            arpa_tx,
+        );
 
         // Coalesce roughly 1/32 of a revolution of spokes into each
         // broadcast — Quantum (250 spokes/rev) → batches of 8, RD/HD
@@ -366,6 +397,12 @@ impl RaymarineReportReceiver {
         let now = Instant::now();
         RaymarineReportReceiver {
             common,
+            args: args.clone(),
+            radars,
+            range_b: None,
+            range_b_refused: false,
+            dual_range: false,
+            dual_range_is_ours: false,
             unicast_mode,
             report_socket: None,
             unicast_socket: None,
@@ -415,6 +452,13 @@ impl RaymarineReportReceiver {
                         }
                         let sock = Arc::new(sock);
                         if let Some(cs) = &mut self.command_sender {
+                            cs.set_shared_socket(sock.clone());
+                        }
+                        if let Some(cs) = self
+                            .range_b
+                            .as_mut()
+                            .and_then(|range_b| range_b.command_sender.as_mut())
+                        {
                             cs.set_shared_socket(sock.clone());
                         }
                         self.unicast_socket = Some(sock);
@@ -509,6 +553,9 @@ impl RaymarineReportReceiver {
                     match r {
                         Ok((_len, _addr)) => {
                             self.common.info.mark_input();
+                            if let Some(range_b) = &self.range_b {
+                                range_b.common.info.mark_input();
+                            }
                             if buf.len() == buf.capacity() {
                                 let old = buf.capacity();
                                 buf.reserve(1024);
@@ -518,6 +565,11 @@ impl RaymarineReportReceiver {
                                 log::error!("{}: {}", self.common.key, e);
                             }
                             buf.clear();
+                            if rd::add_range_b(self)
+                                && let Some(range_b) = &self.range_b
+                            {
+                                range_b.common.info.start_outputs(&self.radars, subsys);
+                            }
                         }
                         Err(e) => {
                             log::error!("{}: receive error: {}", self.common.key, e);
@@ -528,13 +580,65 @@ impl RaymarineReportReceiver {
                 r = self.common.control_update_rx.recv() => {
                     match r {
                         Err(_) => {},
-                        Ok(cv) => {
-                            self.handle_control_update(cv).await;
-                        },
+                        Ok(cv) => self.process_range_a_request(cv).await,
+                    }
+                },
+                Some(r) = range_b_request(&mut self.range_b) => {
+                    match r {
+                        Err(_) => {},
+                        Ok(cv) => self.process_range_b_request(cv).await,
                     }
                 }
             }
         }
+    }
+
+    async fn process_range_a_request(&mut self, request: ControlUpdate) {
+        let power = requested_power(&request.control_value);
+        let outcome = self.handle_control_update(request).await;
+        if matches!(outcome, Ok(CommandOutcome::Done))
+            && power.is_some_and(|p| p != Power::Transmit)
+        {
+            self.end_our_dual_range().await;
+        }
+    }
+
+    async fn process_range_b_request(&mut self, request: ControlUpdate) {
+        let Some(range_b) = &mut self.range_b else {
+            return;
+        };
+        let power = requested_power(&request.control_value);
+        let outcome = range_b
+            .common
+            .process_control_update(request, &mut range_b.command_sender)
+            .await;
+        if matches!(outcome, Ok(CommandOutcome::Done)) {
+            self.dual_range_is_ours =
+                dual_range_is_ours_after_request(self.dual_range_is_ours, self.dual_range, power);
+        }
+    }
+
+    /// Put the radar back in single range if mayara took it out.
+    async fn end_our_dual_range(&mut self) {
+        if !self.dual_range_is_ours {
+            return;
+        }
+        let Some(sender) = &mut self.command_sender else {
+            return;
+        };
+        match sender.set_dual_range(false).await {
+            Ok(()) => self.dual_range_is_ours = false,
+            Err(e) => log::warn!("{}: single range request failed: {}", self.common.key, e),
+        }
+    }
+
+    /// The radar reported whether it runs two ranges. A dual range that
+    /// ended is nobody's any more.
+    fn note_dual_range(&mut self, dual_range: bool) {
+        if self.dual_range && !dual_range {
+            self.dual_range_is_ours = false;
+        }
+        self.dual_range = dual_range;
     }
 
     /// Observe a Power control request so a Transmit asked for while the radar
@@ -574,7 +678,10 @@ impl RaymarineReportReceiver {
         }
     }
 
-    async fn handle_control_update(&mut self, cv: ControlUpdate) {
+    async fn handle_control_update(
+        &mut self,
+        cv: ControlUpdate,
+    ) -> Result<CommandOutcome, RadarError> {
         let id = cv.control_value.id;
         self.note_power_request(&cv.control_value);
         self.note_sea_clutter_curve_request(&cv.control_value);
@@ -586,6 +693,7 @@ impl RaymarineReportReceiver {
         if id == ControlId::SeaClutterCurve && !matches!(outcome, Ok(CommandOutcome::Done)) {
             self.pending_sea_clutter_curve = None;
         }
+        outcome
     }
 
     /// Observe a request for the sea clutter curve that the radar will ignore
@@ -911,7 +1019,7 @@ impl RaymarineReportReceiver {
     /// those repeat about once a second and carry the ranges every time.
     ///
     /// Two radars never wait. An RD is one: its features report, 0x010007,
-    /// only adds a control. Nor does a Quantum that simply stays quiet: no radar may
+    /// only adds to it, a control or a second range. Nor does a Quantum that simply stays quiet: no radar may
     /// become undiscoverable over a report we only assume it sends, which is
     /// the failure both #701 and #713 were about.
     fn hold_for_features(&mut self) -> bool {
@@ -946,6 +1054,27 @@ impl RaymarineReportReceiver {
             command_sender.set_ranges(ranges.clone());
         }
         self.common.set_ranges(ranges);
+    }
+}
+
+/// A control request for range B, once there is one.
+async fn range_b_request(
+    range_b: &mut Option<RangeB>,
+) -> Option<Result<ControlUpdate, tokio::sync::broadcast::error::RecvError>> {
+    match range_b {
+        Some(range_b) => Some(range_b.common.control_update_rx.recv().await),
+        None => std::future::pending().await,
+    }
+}
+
+/// Whether the radar's dual range is mayara's to end, after a power request
+/// for range B reached the radar. Starting range B makes it ours unless the
+/// radar ran two ranges already, for a plotter; stopping range B ended it.
+fn dual_range_is_ours_after_request(ours: bool, dual_range: bool, power: Option<Power>) -> bool {
+    match power {
+        Some(Power::Transmit) => ours || !dual_range,
+        Some(_) => false,
+        None => ours,
     }
 }
 
@@ -1049,7 +1178,7 @@ mod tests {
         }
     }
 
-    fn rd_features_report(features: u32) -> Vec<u8> {
+    pub(super) fn rd_features_report(features: u32) -> Vec<u8> {
         [0x0001_0007u32.to_le_bytes(), features.to_le_bytes()].concat()
     }
 
@@ -1083,7 +1212,7 @@ mod tests {
         test_receiver_of(crate::brand::raymarine::BaseModel::Quantum, doppler)
     }
 
-    fn test_receiver_of(
+    pub(super) fn test_receiver_of(
         base_model: crate::brand::raymarine::BaseModel,
         doppler: bool,
     ) -> super::RaymarineReportReceiver {
@@ -1108,6 +1237,32 @@ mod tests {
         )
     }
 
+    /// The 0x018701 report of an E92142 RD418HD: its identity block, in
+    /// 16-byte slots.
+    pub(super) fn rd418hd_identity_report() -> Vec<u8> {
+        let mut report = 0x0001_8701u32.to_le_bytes().to_vec();
+        for slot in [&b"\xff\x01PPPA"[..], b"\x079137606", b"\x0dE921421220193"] {
+            let end = report.len() + 16;
+            report.extend_from_slice(slot);
+            report.resize(end, 0xff);
+        }
+        report
+    }
+
+    /// Whose dual range it is decides who ends it: mayara ends the one it
+    /// started for range B, and leaves a plotter's alone.
+    #[test]
+    fn a_dual_range_started_for_range_b_is_ours_to_end() {
+        use super::dual_range_is_ours_after_request as after;
+
+        assert!(after(false, false, Some(Power::Transmit)));
+        assert!(!after(false, true, Some(Power::Transmit)), "a plotter's");
+        assert!(after(true, true, Some(Power::Transmit)), "still ours");
+        assert!(!after(true, true, Some(Power::Standby)), "ended by us");
+        assert!(after(true, true, None), "not a power request");
+        assert!(!after(false, true, None));
+    }
+
     /// An HD radar advertises no limits for its levels and takes the gain in a
     /// message of its own; both follow from the report that identifies it.
     #[tokio::test]
@@ -1115,13 +1270,7 @@ mod tests {
         use crate::brand::raymarine::BaseModel;
         use crate::brand::raymarine::command::Command;
 
-        // The identity block of an E92142 RD418HD, in 16-byte slots
-        let mut report = 0x0001_8701u32.to_le_bytes().to_vec();
-        for slot in [&b"\xff\x01PPPA"[..], b"\x079137606", b"\x0dE921421220193"] {
-            let end = report.len() + 16;
-            report.extend_from_slice(slot);
-            report.resize(end, 0xff);
-        }
+        let report = rd418hd_identity_report();
         let mut receiver = test_receiver_of(BaseModel::RD, false);
         let info = receiver.common.info.clone();
         receiver.command_sender = Some(Command::new(info, BaseModel::RD, false));
@@ -1400,7 +1549,7 @@ mod tests {
     async fn a_sea_clutter_curve_asked_for_in_standby_is_sent_on_transmit() {
         let (mut receiver, radar) = commanded_quantum().await;
         let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(1);
-        receiver
+        let _ = receiver
             .handle_control_update(super::ControlUpdate {
                 reply_tx,
                 control_value: super::ControlValue::new(ControlId::SeaClutterCurve, 1.into()),
@@ -1445,7 +1594,7 @@ mod tests {
         let (mut receiver, radar) = commanded_quantum().await;
         let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel(1);
         let sender = receiver.command_sender.take();
-        receiver
+        let _ = receiver
             .handle_control_update(super::ControlUpdate {
                 reply_tx,
                 control_value: super::ControlValue::new(ControlId::SeaClutterCurve, 1.into()),

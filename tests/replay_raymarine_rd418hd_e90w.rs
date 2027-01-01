@@ -136,6 +136,30 @@ async fn replay_raymarine_rd418hd_e90w() {
                             .await;
                             common::assert_spokes(&info, &spokes);
 
+                            // The features report has the dual range bit too,
+                            // so the radar has a second range beside the one
+                            // it had. It is off in this capture: range B has
+                            // its own settings from the status report, all
+                            // the spokes are range A's, and range B stands by
+                            // while the radar transmits.
+                            assert!(info.dual.is_none());
+                            let b = radars.get_by_key("ray2e20B").expect("range B");
+                            assert_eq!(b.dual.as_deref(), Some("B"));
+                            assert_eq!(b.controls.model_name().as_deref(), Some("RD418HD"));
+                            assert_eq!(b.ranges.all.len(), info.ranges.all.len());
+                            let standby = Some(Power::Standby as i32 as f64);
+                            while b.controls.get(&ControlId::Power).and_then(|c| c.value) != standby
+                            {
+                                assert!(
+                                    tokio::time::Instant::now() < deadline,
+                                    "range B should stand by while dual range is off"
+                                );
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                            }
+                            let gain = b.controls.get(&ControlId::Gain).expect("gain");
+                            assert!(gain.value.is_some(), "range B reads its own block");
+                            assert!(b.controls.get(&ControlId::ScanSpeed).is_none());
+
                             break;
                         }
                     }

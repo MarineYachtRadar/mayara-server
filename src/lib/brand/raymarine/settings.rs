@@ -21,6 +21,27 @@ pub(crate) fn new(
     args: &Cli,
     model: BaseModel,
 ) -> SharedControls {
+    build(radar_id, sk_client_tx, args, model, false)
+}
+
+/// The controls of the second range of a dual range HD radar: only what a
+/// range has of its own. What the radar has once, such as its bearing
+/// alignment and interference rejection, is set on the first range.
+pub(crate) fn new_range_b(
+    radar_id: String,
+    sk_client_tx: tokio::sync::broadcast::Sender<SignalKDelta>,
+    args: &Cli,
+) -> SharedControls {
+    build(radar_id, sk_client_tx, args, BaseModel::RD, true)
+}
+
+fn build(
+    radar_id: String,
+    sk_client_tx: tokio::sync::broadcast::Sender<SignalKDelta>,
+    args: &Cli,
+    model: BaseModel,
+    is_range_b: bool,
+) -> SharedControls {
     let mut controls = HashMap::new();
 
     new_string(ControlId::UserName).build(&mut controls);
@@ -35,17 +56,19 @@ pub(crate) fn new(
         .unwrap()
         .set_string(model.to_string());
 
-    new_numeric(ControlId::BearingAlignment, -180., 180.)
-        .wire_scale_factor(10., true)
-        .wire_offset(-1.)
-        .wire_units(Units::Degrees)
-        .build(&mut controls);
     new_auto(ControlId::Gain, 0., 100., HAS_AUTO_NOT_ADJUSTABLE).build(&mut controls);
-    new_list(
-        ControlId::InterferenceRejection,
-        interference_rejection_levels(model),
-    )
-    .build(&mut controls);
+    if !is_range_b {
+        new_numeric(ControlId::BearingAlignment, -180., 180.)
+            .wire_scale_factor(10., true)
+            .wire_offset(-1.)
+            .wire_units(Units::Degrees)
+            .build(&mut controls);
+        new_list(
+            ControlId::InterferenceRejection,
+            interference_rejection_levels(model),
+        )
+        .build(&mut controls);
+    }
 
     new_numeric(ControlId::Rain, 0., 100.)
         .has_enabled()
@@ -80,32 +103,34 @@ pub(crate) fn new(
             new_button(ControlId::RestoreDefaults).build(&mut controls);
         }
         BaseModel::RD => {
-            // The scanner's "Heater hour count": lifetime magnetron heater time,
-            // standby and transmit summed, as a u16 in tenths of an hour.
-            // Confirmed against an E120 self-test screen showing 2792.3 h for a
-            // wire value of 27923.
-            new_numeric(ControlId::OperatingTime, 0., 6553.5)
-                .read_only(true)
-                .wire_scale_step(0.1)
-                .wire_units(Units::Hours)
-                .build(&mut controls);
-            new_numeric(ControlId::MagnetronCurrent, 0., 65535.)
-                .read_only(true)
-                .build(&mut controls);
-            new_numeric(ControlId::DisplayTiming, 0., 255.)
-                .read_only(true)
-                .build(&mut controls);
-            new_numeric(ControlId::SignalStrength, 0., 255.)
-                .read_only(true)
-                .build(&mut controls);
-            new_numeric(ControlId::WarmupTime, 0., 255.)
-                .has_enabled()
-                .read_only(true)
-                .build(&mut controls);
-            new_auto(ControlId::Tune, 0., 255., HAS_AUTO_NOT_ADJUSTABLE)
-                .wire_scale_factor(255., false)
-                .read_only(true)
-                .build(&mut controls);
+            if !is_range_b {
+                // The scanner's "Heater hour count": lifetime magnetron heater time,
+                // standby and transmit summed, as a u16 in tenths of an hour.
+                // Confirmed against an E120 self-test screen showing 2792.3 h for a
+                // wire value of 27923.
+                new_numeric(ControlId::OperatingTime, 0., 6553.5)
+                    .read_only(true)
+                    .wire_scale_step(0.1)
+                    .wire_units(Units::Hours)
+                    .build(&mut controls);
+                new_numeric(ControlId::MagnetronCurrent, 0., 65535.)
+                    .read_only(true)
+                    .build(&mut controls);
+                new_numeric(ControlId::DisplayTiming, 0., 255.)
+                    .read_only(true)
+                    .build(&mut controls);
+                new_numeric(ControlId::SignalStrength, 0., 255.)
+                    .read_only(true)
+                    .build(&mut controls);
+                new_numeric(ControlId::WarmupTime, 0., 255.)
+                    .has_enabled()
+                    .read_only(true)
+                    .build(&mut controls);
+                new_auto(ControlId::Tune, 0., 255., HAS_AUTO_NOT_ADJUSTABLE)
+                    .wire_scale_factor(255., false)
+                    .read_only(true)
+                    .build(&mut controls);
+            }
 
             let mut builder = new_numeric(ControlId::Ftc, 0., 100.).wire_scale_factor(100., false);
             if model == BaseModel::RD {

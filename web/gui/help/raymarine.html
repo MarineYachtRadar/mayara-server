@@ -335,6 +335,22 @@ mayara-server --nmea0183 -n udp:0.0.0.0:10110</code></pre>
       </div>
       <p>RD-series radars are wired Ethernet only.</p>
 
+      <h2 id="dual-range">Dual range</h2>
+      <p>
+        An HD radar that can run two ranges at once, such as an RD418HD, is
+        listed as two radars: the radar itself, which is its long range, and
+        a second one with a <strong>B</strong> to its name for the short
+        range. Transmit on the second switches dual range on, standby
+        switches it off again. Each has its own range, gain, sea and rain
+        clutter; what the radar has once, such as its bearing alignment, is set on the first.
+      </p>
+      <p>
+        This is built from how Raymarine's chartplotters drive the radar and
+        has not been tried on a radar yet. If you have one, a
+        <a href="https://github.com/MarineYachtRadar/mayara-server/blob/main/docs/capturing-traffic.md">capture</a> with dual range
+        on is welcome.
+      </p>
+
       <h2>Troubleshooting</h2>
 
       <h3 id="nocontrol">The picture works but no control does</h3>
