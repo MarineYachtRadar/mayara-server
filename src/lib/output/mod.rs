@@ -11,10 +11,11 @@
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use portable_atomic::AtomicU64;
 use tokio::net::UdpSocket;
 use tokio_graceful_shutdown::{
     NestedSubsystem, SubsystemBuilder, SubsystemFinishedFuture, SubsystemHandle,

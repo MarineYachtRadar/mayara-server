@@ -140,9 +140,10 @@ pub use capture_clock::{NavFix, capture_time_ms, release_replay, use_capture_clo
 /// any speed tracks as the original did.
 #[cfg(feature = "pcap-replay")]
 mod capture_clock {
+    use portable_atomic::AtomicU64;
     use std::cell::Cell;
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     /// One own-ship fix of the voyage a capture was recorded on.
