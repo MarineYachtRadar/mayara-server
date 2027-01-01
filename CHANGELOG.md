@@ -5,6 +5,93 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.21.0 (2027-01-01)
+
+<!-- Release notes generated using configuration in .github/release.yml at main -->
+
+## What's Changed
+### 🚀 Features
+* feat(garmin): set MotionScope sensitivity by @negrusti in https://github.com/MarineYachtRadar/mayara-server/pull/1016
+* feat(raymarine): log the Quantum's own targets by @negrusti in https://github.com/MarineYachtRadar/mayara-server/pull/1023
+* feat(emulator): set the picture's spokes and length by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1028
+* feat(emulate): show any radar on a Garmin chartplotter by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1033
+* feat(emulate): show any radar on a Navico plotter by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1038
+* feat(emulate): show any radar on a Raymarine plotter by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1051
+* feat(koden): report the warm-up time left by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1056
+* feat(emulate): show any radar in TimeZero by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1049
+* feat(emulate): show a warm-up on a chartplotter by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1055
+* feat(navico): report the warm-up time left by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1061
+* feat(raymarine): read the settings of an HD radar by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1064
+* perf(emulator): do the range maths once per picture by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1080
+* feat(garmin): send boat speed for MotionScope by @negrusti in https://github.com/MarineYachtRadar/mayara-server/pull/1082
+* feat(nmea): read extended class B AIS reports by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1092
+* feat(emulate): pose as a HALO on Navico plotters by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1108
+* feat(arpa): track more accurately, with fewer false targets by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1093
+* feat(emulate): show both ranges on Navico plotters by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1109
+* feat(emulate): show moving targets on Garmin plotters by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1110
+* feat(emulate): pose as a Quantum 2 on Raymarine plotters by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1114
+* feat(emulate): show both ranges on Garmin plotters by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1116
+* feat(gui): work the radar picture from the keyboard by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1121
+* feat(emulate): pose as a DRS4D-NXT on Furuno displays by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1117
+* feat(gui): set sliders and zones from the keyboard by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1125
+* feat(arpa): ignore fixed echoes on a shore radar by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1133
+* feat(gui): show fixed echoes in their own color by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1135
+* feat(gui): pan the radar picture with Shift and arrows by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1140
+* feat(navdata): use the chart plotter's navigation when mayara has none by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1112
+* feat(navico): support the RDR1021MD pulse radar by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1142
+* feat(garmin): switch dual range on with range B by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1148
+### 🐛 Fixes
+* fix(raymarine): draw every Quantum 2 spoke by @negrusti in https://github.com/MarineYachtRadar/mayara-server/pull/1015
+* fix(furuno): sweep smoothly, not in quarter turns by @dirkwa in https://github.com/MarineYachtRadar/mayara-server/pull/1019
+* fix(raymarine): say a Quantum works without an MFD by @dirkwa in https://github.com/MarineYachtRadar/mayara-server/pull/1020
+* fix(replay): stop drawing a circle at the edge of the range by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1032
+* fix(radar): handle spokes that do not fit the radar by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1026
+* fix(trails): keep true trails when the range changes by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1027
+* fix(radar): keep receiving when a client leaves by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1043
+* fix(navico): show echoes at their true distance by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1041
+* fix(deps): bump url and libz-sys for advisories by @myhubstat in https://github.com/MarineYachtRadar/mayara-server/pull/1052
+* fix(furuno): stop announcing mayara as a radar by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1053
+* fix(raymarine): show a sleeping Quantum as Off by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1065
+* fix(standby): do not count a failed power request by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1067
+* fix(raymarine): follow a radar to a new address by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1066
+* fix(furuno): show DRS4W echoes as Furuno's plotter does by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1072
+* fix(alarms): keep radar error alarms current by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1070
+* fix(alarms): end alarms a lagging client missed by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1073
+* fix(build): build replay without Furuno support by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1079
+* fix(emulate): give a plotter the range it asks for by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1094
+* fix(ais): keep a vessel as long as its speed allows by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1087
+* fix(nmea): refuse lines far too long for a sentence by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1088
+* fix(nmea): start each connection with a clean parser by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1089
+* fix(nmea): find a source by its sentence's checksum by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1090
+* fix(gui): drop AIS vessels that stopped reporting by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1091
+* fix(furuno): set Doppler on each range separately by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1123
+* fix(navico): align the picture the right way round by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1139
+* fix(furuno): align the picture the right way round by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1136
+* fix(onwa): draw echoes at their true distance by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1137
+* fix(garmin): let auto standby stop a Fantom by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1147
+* fix(furuno): stop range A along with range B by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1144
+* fix(garmin): show the whole picture of a Fantom by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1145
+* fix(raymarine): correct gain and levels on HD radars by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1146
+### 📦 Dependencies
+* build(deps): bump the cargo-minor-patch group with 4 updates by @dependabot[bot] in https://github.com/MarineYachtRadar/mayara-server/pull/1034
+* build(deps): use jiff for dates, not chrono by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1077
+* build(deps): read TLS files without rustls-pemfile by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1075
+* build(deps): serve the GUI without axum-embed by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1076
+### Other
+* docs(raymarine): say what each radar family needs today by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1024
+* docs(raymarine): cite the target layout's source by @negrusti in https://github.com/MarineYachtRadar/mayara-server/pull/1025
+* docs(readme): list every --emulate plotter brand by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1060
+* docs(emulate): bring the radar tables up to date by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1062
+* docs(api): say sendCachedValues keeps alarms by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1074
+* docs(emulate): add the DRS2D-NXT's tested plotters by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1097
+* docs(readme): list the Garmin Fantom as supported by @keesverruijt in https://github.com/MarineYachtRadar/mayara-server/pull/1124
+
+## New Contributors
+* @negrusti made their first contribution in https://github.com/MarineYachtRadar/mayara-server/pull/1015
+* @myhubstat made their first contribution in https://github.com/MarineYachtRadar/mayara-server/pull/1052
+
+**Full Changelog**: https://github.com/MarineYachtRadar/mayara-server/compare/v3.20.0...v3.21.0
+
 ## 3.20.0 (2026-12-21)
 
 <!-- Release notes generated using configuration in .github/release.yml at main -->
