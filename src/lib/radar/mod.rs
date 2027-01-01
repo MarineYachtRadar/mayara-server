@@ -2190,7 +2190,7 @@ pub(crate) fn transmit_claim_after_request(
 
 /// The power state a control request asks for, if it is a Power request with
 /// a value mayara knows.
-fn requested_power(cv: &ControlValue) -> Option<Power> {
+pub(crate) fn requested_power(cv: &ControlValue) -> Option<Power> {
     if cv.id != ControlId::Power {
         return None;
     }
