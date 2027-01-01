@@ -113,6 +113,10 @@ async fn replay_raymarine_rd418hd_e90w() {
                             assert_eq!((gain.value, gain.auto), (Some(65.), Some(false)));
                             let sea = info.controls.get(&ControlId::Sea).expect("sea");
                             assert_eq!((sea.value, sea.auto), (Some(10.), Some(false)));
+                            // Offered because the features report has the 48 RPM
+                            // bit, and on in this capture.
+                            let scan_speed = info.controls.get(&ControlId::ScanSpeed);
+                            assert_eq!(scan_speed.and_then(|c| c.value), Some(1.));
                             assert_eq!(info.serial_no.as_deref(), Some("7164511"));
                             assert_eq!(info.spokes_per_revolution, 2048);
                             assert_eq!(info.max_spoke_len, 1024);

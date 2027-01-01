@@ -150,6 +150,15 @@ pub(crate) fn offer_doppler_control(
     }
 }
 
+/// The faster rotation is optional hardware, which the radar tells of in its
+/// features report. Only an RD is asked; [`super::command::quantum`] has no
+/// such command.
+pub(crate) fn offer_scan_speed_control(controls: &mut SharedControls, has_48_rpm: bool) {
+    if has_48_rpm {
+        controls.add_announced(new_list(ControlId::ScanSpeed, &["Normal", "Fast"]));
+    }
+}
+
 pub(crate) fn update_when_model_known(
     controls: &mut SharedControls,
     model: &RaymarineModel,

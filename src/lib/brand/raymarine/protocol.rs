@@ -300,7 +300,7 @@ pub(crate) const HEARTBEAT_RD_5S: [u8; 36] = [
 ];
 
 // =============================================================================
-// Feature flags (from 0x280007 Features message)
+// Feature flags (from the 0x280007 or 0x010007 Features message)
 // =============================================================================
 
 // Bit numbers read out of the Axiom's own accessors — each is a
@@ -315,12 +315,11 @@ pub(crate) const FEATURE_DIGITAL: u32 = 1 << 2;
 /// `byte[0] << 0x1b >> 0x1f`). Long mistaken for an "is a Quantum" flag, which
 /// is why that read clear on every Quantum.
 ///
-/// Neither Quantum we have captured sets it. That is the radar's own word about
-/// this bit and nothing more: the Axiom's `CRadarFacade::IsDualRangeSupported`
-/// is a separate property (`_queryProperty(0x364)`), and
-/// `CLNetQuantumRadarSource::SetDualRange` has a real implementation, so the
-/// Quantum protocol does carry dual-range commands. Do not read a clear bit
-/// here as "this radar cannot do dual range".
+/// This bit is all the Axiom goes by: its `CRadarFacade::IsDualRangeSupported`
+/// is `_queryProperty(0x364)`, and that slot of the interface inside
+/// `CRadarProxy` is the thunk to `IsDualRangeScanner`. An RD418HD sets it;
+/// neither Quantum we have captured does, even though
+/// `CLNetQuantumRadarSource::SetDualRange` has a real implementation.
 pub(crate) const FEATURE_DUAL_RANGE_SCANNER: u32 = 1 << 4;
 pub(crate) const FEATURE_48_RPM_SCANNER: u32 = 1 << 5;
 pub(crate) const FEATURE_SEAHAWK_SCANNER: u32 = 1 << 6;

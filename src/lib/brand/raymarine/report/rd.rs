@@ -41,7 +41,11 @@ struct SpokeHeader1 {
     fieldx_4: u32, // 0x00000001 - 0x03 - HD
     fieldx_5: u32, // 0x00000001 - 0x00 - HD
     fieldx_6: u32, // 0x000001f4 - 0x00 - HD
-    _zero_1: u32,
+    // Which of the two ranges of a dual range radar the spoke belongs to: an
+    // Axiom keeps this header as it is and reads the flag here
+    // (`CRadarSpokes::AddSpokeHeader`@0x1e4542c). Zero in every capture, none
+    // of which has dual range on; what it holds when it is on is unknown.
+    _range_flag: u32,
     fieldx_7: u32, // 0x00000001
 }
 
@@ -398,7 +402,9 @@ struct HdStatus {
     bearing_offset: i16,         // 172
     _u02: u16,                   // 174
     interference_rejection: u32, // 176
-    _u03: [u32; 29],             // 180, among it the second range's block
+    _u03: [u32; 3],              // 180
+    scan_speed: u32,             // 192, 48 RPM in the low byte; bit 31 unexplained
+    _u031: [u32; 25],            // 196, among it the second range's block
     range_id: u32,               // 296
     _u04: [u32; 2],              // 300, a gain that is not the one the user sets
     auto_gain: u32,              // 308
@@ -437,6 +443,8 @@ struct Settings {
     mbs_enabled: u8,
     warmup_time: u8,
     signal_strength: u8,
+    /// Only the HD report tells whether the radar turns at 48 RPM.
+    scan_speed: Option<u8>,
 }
 
 impl From<&StatusReport> for Settings {
@@ -460,6 +468,7 @@ impl From<&StatusReport> for Settings {
             mbs_enabled: r.mbs_enabled,
             warmup_time: r.warmup_time,
             signal_strength: r.signal_strength,
+            scan_speed: None,
         }
     }
 }
@@ -486,6 +495,7 @@ impl From<&HdStatus> for Settings {
             mbs_enabled: r.mbs_enabled as u8,
             warmup_time: r.warmup_time as u8,
             signal_strength: r.signal_strength as u8,
+            scan_speed: Some(r.scan_speed as u8),
         }
     }
 }
@@ -636,6 +646,12 @@ pub(super) fn process_status_report(receiver: &mut RaymarineReportReceiver, data
     receiver
         .common
         .set_value(&ControlId::SignalStrength, settings.signal_strength);
+    // The control is there only once the features report has offered it
+    if let Some(scan_speed) = settings.scan_speed
+        && receiver.features.has_48_rpm()
+    {
+        receiver.common.set_value(&ControlId::ScanSpeed, scan_speed);
+    }
 }
 
 #[derive(DekuRead, Debug, Clone, Copy)]
@@ -1012,8 +1028,19 @@ mod tests {
                 mbs_enabled: 1,
                 warmup_time: 0,
                 signal_strength: 6,
+                scan_speed: Some(0),
             }
         );
+    }
+
+    /// The RD418HD behind an E90W reports 0x80000001 for its rotation speed;
+    /// an Axiom takes the low byte, and calls 1 the 48 RPM mode.
+    #[test]
+    fn the_scan_speed_of_an_hd_radar_is_read() {
+        let mut bytes = HD_STATUS_REPORT;
+        bytes[192..196].copy_from_slice(&0x8000_0001u32.to_le_bytes());
+        let report: HdStatus = decode_head(&bytes[HD_STATUS_OFFSET..]).unwrap();
+        assert_eq!(Settings::from(&report).scan_speed, Some(1));
     }
 
     /// A radar that warms up says so in its status, with the time left.

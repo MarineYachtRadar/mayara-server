@@ -21,7 +21,7 @@ use crate::replay::RadarSocket;
 // use super::command::Command;
 use super::command::Command;
 use super::protocol::{MSG_QUANTUM_MODE, MSG_QUANTUM_TARGET_STATUS, QUANTUM_TARGET_STATUS_LENGTH};
-use super::{BaseModel, ExternalControllerWitness};
+use super::{BaseModel, ExternalControllerWitness, settings};
 
 mod quantum;
 mod rd;
@@ -55,6 +55,9 @@ const MAX_STATUS_REPORTS_WITHOUT_FEATURES: u8 = 3;
 /// reports have arrived. Counting reports alone would wait indefinitely on a
 /// radar whose reports trickle in.
 const MAX_WAIT_FOR_FEATURES: Duration = Duration::from_secs(5);
+
+/// Length of the RD (0x010007) features report: the id and one u32.
+const RD_FEATURES_REPORT_LENGTH: usize = 8;
 
 /// Whether a radar's ranges — and so the radar itself — should be withheld for
 /// now, waiting on the features report.
@@ -164,9 +167,9 @@ enum ReceiverState {
     StatusRequestReceived,
 }
 
-/// Feature flags from the 0x280007 Features message. The radar
-/// broadcasts this once after connection; it tells us what the
-/// hardware actually supports.
+/// Feature flags from the Features message, 0x280007 on a Quantum and
+/// 0x010007 on an RD. The radar repeats it about once a second; it tells us
+/// what the hardware actually supports.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct FeatureFlags {
     pub(super) raw: u32,
@@ -182,6 +185,12 @@ impl FeatureFlags {
     }
     pub(crate) fn is_dual_range_scanner(&self) -> bool {
         self.has_flag(super::protocol::FEATURE_DUAL_RANGE_SCANNER)
+    }
+    pub(crate) fn has_48_rpm(&self) -> bool {
+        self.has_flag(super::protocol::FEATURE_48_RPM_SCANNER)
+    }
+    pub(crate) fn is_seahawk(&self) -> bool {
+        self.has_flag(super::protocol::FEATURE_SEAHAWK_SCANNER)
     }
     pub(crate) fn has_sector_blanking(&self) -> bool {
         self.has_flag(super::protocol::FEATURE_SECTOR_BLANKING)
@@ -728,6 +737,9 @@ impl RaymarineReportReceiver {
             0x010006 => {
                 rd::process_info_report(self, data);
             }
+            0x010007 => {
+                self.process_rd_features(data);
+            }
             0x018701 => {
                 rd::process_hd_info_report(self, data);
             }
@@ -859,6 +871,37 @@ impl RaymarineReportReceiver {
         }
     }
 
+    /// The feature word of an RD, HD or analogue radar. From Axiom v4.09.167
+    /// libSystemFunctions `CLNetRadarSource::ProcessFeaturesMessage`@0x1cc4d70:
+    /// eight bytes, the id and the same u32 a Quantum sends in 0x280007.
+    fn process_rd_features(&mut self, data: &[u8]) {
+        if data.len() != RD_FEATURES_REPORT_LENGTH {
+            return;
+        }
+        let flags = u32::from_le_bytes(data[4..8].try_into().unwrap());
+        let features = FeatureFlags { raw: flags };
+
+        if self.features_seen {
+            return;
+        }
+        log::info!(
+            "{}: Features: analogue={} digital={} dual_range={} rpm_48={} \
+             seahawk={} marpa={} sector_blanking={} (raw=0x{:08x})",
+            self.common.key,
+            features.is_analogue(),
+            features.is_digital(),
+            features.is_dual_range_scanner(),
+            features.has_48_rpm(),
+            features.is_seahawk(),
+            features.has_marpa(),
+            features.has_sector_blanking(),
+            flags,
+        );
+        settings::offer_scan_speed_control(&mut self.common.info.controls, features.has_48_rpm());
+        self.features = features;
+        self.features_seen = true;
+    }
+
     /// Whether to keep this radar out of sight a little longer.
     ///
     /// A radar becomes visible to clients as soon as it has ranges, so setting
@@ -867,8 +910,8 @@ impl RaymarineReportReceiver {
     /// before its features. Holding back costs at most one status report, since
     /// those repeat about once a second and carry the ranges every time.
     ///
-    /// Two radars never wait. An RD has no features report at all and would
-    /// wait for ever. Nor does a Quantum that simply stays quiet: no radar may
+    /// Two radars never wait. An RD is one: its features report, 0x010007,
+    /// only adds a control. Nor does a Quantum that simply stays quiet: no radar may
     /// become undiscoverable over a report we only assume it sends, which is
     /// the failure both #701 and #713 were about.
     fn hold_for_features(&mut self) -> bool {
@@ -977,6 +1020,59 @@ mod tests {
         // The Doppler extras are Cyclone-only and must not read as present.
         assert!(!q24d.has_doppler_auto_acquire());
         assert!(!q24d.has_doppler_bird_mode());
+    }
+
+    /// The feature words of the radars in testdata/pcap, as each sends it in
+    /// its 0x010007 report.
+    #[test]
+    fn rd_feature_words_are_read_as_an_axiom_reads_them() {
+        use super::FeatureFlags;
+
+        let rd418hd = FeatureFlags { raw: 0x0000_8d3c };
+        assert!(rd418hd.is_digital());
+        assert!(rd418hd.is_dual_range_scanner());
+        assert!(rd418hd.has_48_rpm());
+        assert!(!rd418hd.is_seahawk(), "that is the SuperHD open array");
+        assert!(!rd418hd.is_analogue());
+        assert!(!rd418hd.is_quantum());
+
+        let rd418d = FeatureFlags { raw: 0x0000_030b };
+        assert!(!rd418d.is_dual_range_scanner());
+        assert!(!rd418d.has_48_rpm());
+
+        for analogue in [0x0000_000b, 0x0000_0009] {
+            let radome = FeatureFlags { raw: analogue };
+            assert!(radome.is_analogue());
+            assert!(!radome.is_digital());
+            assert!(!radome.is_dual_range_scanner());
+            assert!(!radome.has_48_rpm());
+        }
+    }
+
+    fn rd_features_report(features: u32) -> Vec<u8> {
+        [0x0001_0007u32.to_le_bytes(), features.to_le_bytes()].concat()
+    }
+
+    /// Only a radar that says it can turn at 48 RPM is given the control.
+    #[tokio::test]
+    async fn an_rd_is_offered_the_scan_speed_its_features_report_tells_of() {
+        use crate::brand::raymarine::BaseModel;
+
+        let mut rd418hd = test_receiver_of(BaseModel::RD, false);
+        rd418hd
+            .process_report(&rd_features_report(0x0000_8d3c))
+            .await
+            .unwrap();
+        let controls = &rd418hd.common.info.controls;
+        assert!(controls.get(&ControlId::ScanSpeed).is_some());
+
+        let mut rd418d = test_receiver_of(BaseModel::RD, false);
+        rd418d
+            .process_report(&rd_features_report(0x0000_030b))
+            .await
+            .unwrap();
+        let controls = &rd418d.common.info.controls;
+        assert!(controls.get(&ControlId::ScanSpeed).is_none());
     }
 
     // ----- a features report that arrives after the radar was published -----

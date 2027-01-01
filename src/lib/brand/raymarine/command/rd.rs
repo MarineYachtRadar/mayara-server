@@ -38,6 +38,11 @@ const GAIN: [u8; 2] = [0x01, 0x83];
 /// `CDigitalRadarMsgSetGain`@0x1cc5678 0x18301.
 const HD_GAIN: [u8; 2] = [0x09, 0x83];
 
+/// The message that turns 48 RPM on or off, the id and a u32: Axiom v4.09.167
+/// libSystemFunctions `CLNetRadarSource::Set48RPM`@0x1cc3ec0 sends
+/// `CDigitalRadarMsg48RPMEnable`, id 0x18406, in eight bytes.
+const SCAN_SPEED: [u8; 4] = [0x06, 0x84, 0x01, 0x00];
+
 fn standard_command(cmd: &mut Vec<u8>, lead: &[u8], value: u8) {
     cmd.extend_from_slice(&encode(&RdValueCommand {
         lead: [lead[0], lead[1]],
@@ -203,6 +208,11 @@ fn control_frames(
                 level, // Interference rejection level at offset 4, 0 - off
                 0x00, 0x00, 0x00,
             ]);
+        }
+
+        ControlId::ScanSpeed => {
+            cmd.extend_from_slice(&SCAN_SPEED);
+            cmd.extend_from_slice(&(value as u32).to_le_bytes());
         }
 
         // Non-hardware settings
@@ -453,6 +463,17 @@ mod tests {
                     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc3, 0x00, 0x00, 0x00,
                 ],
             ]
+        );
+    }
+
+    #[test]
+    fn scan_speed_is_sent_as_the_48_rpm_switch() {
+        let fast = frames(ControlValue::new(ControlId::ScanSpeed, json!(1)));
+        assert_eq!(fast, [vec![0x06, 0x84, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00]]);
+        let normal = frames(ControlValue::new(ControlId::ScanSpeed, json!(0)));
+        assert_eq!(
+            normal,
+            [vec![0x06, 0x84, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]]
         );
     }
 
