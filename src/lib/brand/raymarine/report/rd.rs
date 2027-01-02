@@ -669,7 +669,7 @@ pub(super) fn process_status_report(receiver: &mut RaymarineReportReceiver, data
         }
         receiver.capabilities_settled = true;
         if waits && receiver.features.is_dual_range_scanner() {
-            receiver.find_anew_with_two_ranges();
+            receiver.find_anew(true, false);
             return;
         }
     }

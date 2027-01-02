@@ -22,7 +22,8 @@ use crate::replay::RadarSocket;
 // use super::command::Command;
 use super::command::Command;
 use super::protocol::{
-    MSG_CYCLONE_STATUS, MSG_QUANTUM_MODE, MSG_QUANTUM_TARGET_STATUS, QUANTUM_TARGET_STATUS_LENGTH,
+    CYCLONE_SPOKES_PER_REVOLUTION, MSG_CYCLONE_STATUS, MSG_QUANTUM_MODE, MSG_QUANTUM_TARGET_STATUS,
+    QUANTUM_TARGET_STATUS_LENGTH,
 };
 use super::{BaseModel, DualRangeRadars, ExternalControllerWitness, settings};
 
@@ -1262,7 +1263,10 @@ impl RaymarineReportReceiver {
             if features.is_cyclone() {
                 self.note_cyclone();
             }
-            if self.capabilities_settled && self.has_two_ranges() && self.common.info.dual.is_none()
+            if self.capabilities_settled
+                && !self.found_anew
+                && self.has_two_ranges()
+                && self.common.info.dual.is_none()
             {
                 log::warn!(
                     "{}: features report arrived after the radar was shown; it has a \
@@ -1294,7 +1298,33 @@ impl RaymarineReportReceiver {
         }
         if self.capabilities_settled {
             settings::offer_cyclone_controls(&mut self.common.info.controls);
+            // Too late to wait for what else it has to say
+            if self.has_the_picture_of_a_quantum() {
+                self.find_anew_if_needed();
+            }
         }
+    }
+
+    /// Whether this Cyclone was found as a Quantum, by a unit type in its
+    /// beacon that is not one of a Cyclone: it then has the picture of a
+    /// Quantum, in which no spoke of a Cyclone fits.
+    fn has_the_picture_of_a_quantum(&self) -> bool {
+        self.cyclone
+            && self.base_model == BaseModel::Quantum
+            && self.common.info.spokes_per_revolution != CYCLONE_SPOKES_PER_REVOLUTION
+    }
+
+    /// Forget this radar if its next beacon has to find it as something else
+    /// than it was found as: as range A of a radar with two ranges, as a
+    /// Cyclone, or both at once. Returns whether it was forgotten.
+    pub(super) fn find_anew_if_needed(&mut self) -> bool {
+        let two_ranges = self.common.info.dual.is_none() && self.has_two_ranges();
+        let cyclone = self.has_the_picture_of_a_quantum();
+        if !two_ranges && !cyclone {
+            return false;
+        }
+        self.find_anew(two_ranges, cyclone);
+        self.found_anew
     }
 
     /// The feature word of an RD, HD or analogue radar. From Axiom v4.09.167
@@ -1339,16 +1369,36 @@ impl RaymarineReportReceiver {
     }
 
     /// Forget this radar, so that its next beacon finds it as one with two
-    /// ranges. Only while it is held back: nobody has been shown it yet.
-    pub(super) fn find_anew_with_two_ranges(&mut self) {
+    /// ranges, as a Cyclone, or both. A radar with two ranges only while it
+    /// is held back, when nobody has been shown it yet. A Cyclone at any
+    /// time: as a Quantum it has no picture to lose, and a client that was
+    /// shown it from the ranges saved for it sees it go and come back.
+    pub(super) fn find_anew(&mut self, two_ranges: bool, cyclone: bool) {
         let Some(hardware_id) = self.common.info.hardware_id.as_deref() else {
+            if cyclone {
+                log::warn!(
+                    "{}: radar is a Cyclone that was found as a Quantum and cannot \
+                     be found anew; it will show no picture",
+                    self.common.key
+                );
+            }
             return;
         };
         log::info!(
-            "{}: radar has two ranges, locating it anew as such",
-            self.common.key
+            "{}: locating the radar anew{}{}",
+            self.common.key,
+            if two_ranges { ", with two ranges" } else { "" },
+            if cyclone { ", as a Cyclone" } else { "" },
         );
-        self.dual_range_radars.note(hardware_id);
+        if two_ranges {
+            self.dual_range_radars.note(hardware_id);
+        }
+        if cyclone {
+            self.dual_range_radars.note_cyclone(hardware_id);
+        }
+        if let Some(range_b) = &self.range_b {
+            self.radars.remove(&range_b.common.key);
+        }
         self.radars.remove(&self.common.key);
         // The locator may have stopped listening when it found this radar
         self.radars.wake_locator();

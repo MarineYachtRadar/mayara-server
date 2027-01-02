@@ -313,16 +313,37 @@ struct RaymarineLocator {
 /// notes it here and forgets the radar. The next beacon, about a second
 /// later, then registers the radar as range A, to which the receiver adds
 /// range B.
+///
+/// A Cyclone whose beacon gave the unit type of a Quantum is noted the same
+/// way, as its picture is sized where the radar is found: its next beacon
+/// then registers it with the picture of a Cyclone.
 #[derive(Default)]
-pub(crate) struct DualRangeRadars(Mutex<HashSet<String>>);
+pub(crate) struct DualRangeRadars {
+    two_ranges: Mutex<HashSet<String>>,
+    cyclones: Mutex<HashSet<String>>,
+}
 
 impl DualRangeRadars {
     pub(crate) fn note(&self, hardware_id: &str) {
-        self.0.lock().unwrap().insert(hardware_id.to_string());
+        self.two_ranges
+            .lock()
+            .unwrap()
+            .insert(hardware_id.to_string());
     }
 
     pub(crate) fn contains(&self, hardware_id: &str) -> bool {
-        self.0.lock().unwrap().contains(hardware_id)
+        self.two_ranges.lock().unwrap().contains(hardware_id)
+    }
+
+    pub(crate) fn note_cyclone(&self, hardware_id: &str) {
+        self.cyclones
+            .lock()
+            .unwrap()
+            .insert(hardware_id.to_string());
+    }
+
+    pub(crate) fn is_cyclone(&self, hardware_id: &str) -> bool {
+        self.cyclones.lock().unwrap().contains(hardware_id)
     }
 }
 
@@ -449,7 +470,19 @@ impl RaymarineLocator {
                     log::trace!("{}: data {:?}", from, data);
 
                     let model = info.model;
-                    let cyclone = info.cyclone;
+                    // The beacons' link_id is the radar's own hardware
+                    // identity: stable across reboots, unique per unit, and
+                    // independent of the address it is reachable on. Its low
+                    // half identifies the unit and its high half the role
+                    // (0xd680 radar, 0xcbc0 the W3 bridge in the same
+                    // housing), so the tail of the formatted value is what
+                    // distinguishes one radar from another.
+                    let hardware_id = format!("{:08x}", link_id);
+                    // A Cyclone by the unit type in its beacon, or one that
+                    // said so itself after it was found as a Quantum.
+                    let cyclone = info.cyclone
+                        || (model == BaseModel::Quantum
+                            && self.dual_range.is_cyclone(&hardware_id));
                     let subtype = data.subtype;
 
                     match model {
@@ -525,15 +558,6 @@ impl RaymarineLocator {
                     } else {
                         beacon_report
                     };
-
-                    // The beacons' link_id is the radar's own hardware
-                    // identity: stable across reboots, unique per unit, and
-                    // independent of the address it is reachable on. Its low
-                    // half identifies the unit and its high half the role
-                    // (0xd680 radar, 0xcbc0 the W3 bridge in the same
-                    // housing), so the tail of the formatted value is what
-                    // distinguishes one radar from another.
-                    let hardware_id = format!("{:08x}", link_id);
 
                     // Range A of a radar that has said it has two ranges.
                     // That it has is remembered for this run, and from one
@@ -758,13 +782,13 @@ impl RaymarineLocator {
     }
 
     /// Whether this is a radar that its receiver forgot in this run, for its
-    /// next beacon to find it with two ranges. Not one that is known to have
+    /// next beacon to find it with two ranges or as a Cyclone. Not one that is known to have
     /// two ranges from the settings saved for it alone: that can be another
     /// radar than the one the locator had found.
     fn forgot_to_find_anew(&self, info: &RadarInfo) -> bool {
-        info.hardware_id
-            .as_deref()
-            .is_some_and(|hardware_id| self.dual_range.contains(hardware_id))
+        info.hardware_id.as_deref().is_some_and(|hardware_id| {
+            self.dual_range.contains(hardware_id) || self.dual_range.is_cyclone(hardware_id)
+        })
     }
 
     fn found(
@@ -1804,6 +1828,38 @@ mod tests {
             // Its turn may have half the spokes, which a client fills in
             assert!(info.sparse_spokes, "{subtype:#x}");
             assert!(info.controls.get(&ControlId::SpokeProcessing).is_some());
+            assert!(info.controls.get(&ControlId::ImageResolution).is_none());
+        }
+
+        // A Cyclone that gave the unit type of a Quantum, and said what it
+        // is after it was found: its receiver noted it and forgot it, and
+        // the next beacon finds it as a Cyclone.
+        {
+            let args = Cli::parse_from(["mayara-server"]);
+            let mut locator = RaymarineLocator::new(args);
+            locator.process_beacon_56_report(&BEACON_56, &SRC).unwrap();
+            let radars = SharedRadars::new();
+            let (info, _) = locator
+                .process_beacon_36_report(&BEACON_36, &SRC, &SRC, &radars)
+                .unwrap()
+                .expect("radar should be created");
+            assert_eq!(info.spokes_per_revolution, 250);
+            assert!(!locator.forgot_to_find_anew(&info));
+
+            locator
+                .dual_range
+                .note_cyclone(info.hardware_id.as_deref().unwrap());
+            let (info, model) = locator
+                .process_beacon_36_report(&BEACON_36, &SRC, &SRC, &radars)
+                .unwrap()
+                .expect("radar should be created");
+            assert_eq!(model, BaseModel::Quantum);
+            assert!(locator.forgot_to_find_anew(&info));
+            assert_eq!(info.spokes_per_revolution, 2048);
+            assert_eq!(info.max_spoke_len, 1024);
+            assert!(!info.has_picture());
+            assert!(info.sparse_spokes);
+            assert_eq!(info.dual, None, "that it has two ranges is another matter");
             assert!(info.controls.get(&ControlId::ImageResolution).is_none());
         }
 

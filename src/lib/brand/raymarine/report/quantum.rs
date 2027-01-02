@@ -613,6 +613,9 @@ pub(super) fn process_cyclone_status_report(receiver: &mut RaymarineReportReceiv
     // Only a Cyclone sends this report, whatever its features report said
     // or has yet to say.
     receiver.note_cyclone();
+    if receiver.found_anew {
+        return;
+    }
     apply_status(receiver, &(&report).into());
 }
 
@@ -715,9 +718,9 @@ fn apply_status(receiver: &mut RaymarineReportReceiver, report: &Status) {
             settle_capabilities(receiver);
             // A Cyclone that has a second range is forgotten here and found
             // again by its next beacon, as range A: that decides the key it
-            // is known by. One already found so has nothing to do.
-            if receiver.common.info.dual.is_none() && receiver.has_two_ranges() {
-                receiver.find_anew_with_two_ranges();
+            // is known by. So is one that was found as a Quantum, for the
+            // picture of a Cyclone. One already found so has nothing to do.
+            if receiver.find_anew_if_needed() {
                 return;
             }
         }
@@ -2364,6 +2367,100 @@ mod tests {
         commands_sent(&radar);
         receiver.process_report(&standby_report()).await.unwrap();
         assert_eq!(commands_sent(&radar), [TRANSMIT.to_vec()]);
+    }
+
+    /// A radar found as a Quantum, by the unit type in its beacon, with the
+    /// 250 spokes to a turn of one.
+    fn found_as_quantum(hardware_id: Option<&str>) -> RaymarineReportReceiver {
+        let mut receiver = test_receiver_of(BaseModel::Quantum, false);
+        receiver.common.info.spokes_per_revolution = super::QUANTUM_SPOKES_PER_REVOLUTION;
+        receiver.common.info.hardware_id = hardware_id.map(String::from);
+        receiver
+    }
+
+    /// A Cyclone whose beacon gave the unit type of a Quantum has a picture
+    /// that none of its spokes fit in. Once it says what it is, it is
+    /// forgotten and left for its next beacon to find as a Cyclone; if it
+    /// has two ranges too, that is noted at the same time.
+    #[tokio::test]
+    async fn a_cyclone_found_as_a_quantum_is_found_anew_as_a_cyclone() {
+        for (features, two_ranges) in [
+            (CYCLONE_FEATURES, false),
+            (DUAL_RANGE_CYCLONE_FEATURES, true),
+        ] {
+            let mut receiver = found_as_quantum(Some("d6800002"));
+            receiver.process_features(&features_report(features));
+            process_info_report(&mut receiver, &info_report("E70620"));
+            assert!(!receiver.found_anew, "not before it is to be shown");
+            process_cyclone_status_report(&mut receiver, &cyclone_status_report(0));
+
+            assert!(receiver.found_anew);
+            assert!(receiver.common.info.ranges.is_empty(), "never shown");
+            assert!(receiver.dual_range_radars.is_cyclone("d6800002"));
+            assert_eq!(receiver.dual_range_radars.contains("d6800002"), two_ranges);
+        }
+    }
+
+    /// One that never sends its features is known by its status report, and
+    /// is found anew when the wait for the features is given up.
+    #[tokio::test]
+    async fn a_cyclone_known_by_its_status_report_alone_is_found_anew() {
+        let mut receiver = found_as_quantum(Some("d6800002"));
+        process_info_report(&mut receiver, &info_report("E70620"));
+        let mut reports = 0;
+        while !receiver.found_anew && reports < 10 {
+            process_cyclone_status_report(&mut receiver, &cyclone_status_report(0));
+            reports += 1;
+        }
+        assert!(receiver.found_anew);
+        assert!(reports > 1, "it waited for the features first");
+        assert!(receiver.dual_range_radars.is_cyclone("d6800002"));
+        assert!(!receiver.dual_range_radars.contains("d6800002"));
+    }
+
+    /// One that says so only after it was shown as a Quantum is found anew
+    /// then: as a Quantum it has no picture to lose.
+    #[tokio::test]
+    async fn a_cyclone_that_says_so_after_it_was_shown_is_found_anew() {
+        let mut receiver = found_as_quantum(Some("d6800002"));
+        receiver.capabilities_settled = true;
+        receiver.process_features(&features_report(CYCLONE_FEATURES));
+        assert!(receiver.found_anew);
+        assert!(receiver.dual_range_radars.is_cyclone("d6800002"));
+
+        let mut receiver = found_as_quantum(Some("d6800002"));
+        receiver.capabilities_settled = true;
+        process_info_report(&mut receiver, &info_report("E70620"));
+        process_cyclone_status_report(&mut receiver, &cyclone_status_report(0));
+        assert!(receiver.found_anew);
+        assert!(
+            receiver.common.info.ranges.is_empty(),
+            "the report is dropped"
+        );
+    }
+
+    /// A radar found as a Cyclone has nothing to be found anew for, nor has
+    /// a Quantum. One without a hardware id cannot be found anew and stays.
+    #[tokio::test]
+    async fn only_a_cyclone_found_as_a_quantum_is_found_anew_for_its_picture() {
+        assert!(!cyclone(0).found_anew);
+
+        let mut receiver = found_as_quantum(Some("d6800002"));
+        receiver.process_features(&features_report(FEATURE_QUANTUM));
+        process_info_report(&mut receiver, &info_report("E70498"));
+        let mut status = [0u8; 260];
+        status[..4].copy_from_slice(&0x0028_0002u32.to_le_bytes());
+        super::process_status_report(&mut receiver, &status);
+        assert!(receiver.capabilities_settled, "it was shown");
+        assert!(!receiver.found_anew);
+        assert!(!receiver.dual_range_radars.is_cyclone("d6800002"));
+
+        let mut receiver = found_as_quantum(None);
+        receiver.process_features(&features_report(CYCLONE_FEATURES));
+        process_info_report(&mut receiver, &info_report("E70620"));
+        process_cyclone_status_report(&mut receiver, &cyclone_status_report(0));
+        assert!(!receiver.found_anew);
+        assert!(!receiver.common.info.ranges.is_empty(), "shown as it is");
     }
 
     /// A factory reset drops the sea clutter curve held for range B too,
