@@ -271,7 +271,17 @@ impl CommandSender for Command {
                     degrees_to_koden_angle(cv.end_as_f64().unwrap_or(0.)),
                 );
                 let on = cv.enabled != Some(false) && configured.0 != configured.1;
-                let (start, end) = if on { configured } else { (0, 0) };
+                let (start, end) = if on {
+                    // The radar counts from its own front, which the
+                    // alignment puts that much clockwise of the bow.
+                    let alignment = wire_alignment(controls);
+                    (
+                        (configured.0 + WIRE_TURN - alignment) % WIRE_TURN,
+                        (configured.1 + WIRE_TURN - alignment) % WIRE_TURN,
+                    )
+                } else {
+                    (0, 0)
+                };
                 let packet = [
                     CONTROL_PREFIX,
                     CMD_BLANKING_SECTOR,
@@ -363,6 +373,28 @@ mod tests {
         assert_eq!(stored.enabled, Some(false));
         assert_eq!(stored.value, Some(90f64.to_radians()));
         assert_eq!(stored.end_value, Some(180f64.to_radians()));
+    }
+
+    /// A radar that stands 45 degrees clockwise of the bow is sent a sector
+    /// 45 degrees less, and the GUI keeps the angles from the bow.
+    #[tokio::test]
+    async fn a_sector_is_sent_from_the_front_of_an_aligned_radar() {
+        for (alignment, start, end) in [(45., 0x0080u16, 0x0180u16), (-45., 0x0180, 0x0280)] {
+            let (mut command, controls, radar) = command().await;
+            controls.set_mayara_bearing_alignment(alignment);
+
+            command
+                .set_control(&sector(90., 180., true), &controls)
+                .await
+                .expect("sent");
+
+            let packet = received(&radar).await;
+            assert_eq!(packet[2..4], start.to_be_bytes(), "{alignment}");
+            assert_eq!(packet[4..6], end.to_be_bytes(), "{alignment}");
+            let stored = controls.get(&ControlId::NoTransmitSector1).expect("sector");
+            assert_eq!(stored.value, Some(90f64.to_radians()));
+            assert_eq!(stored.end_value, Some(180f64.to_radians()));
+        }
     }
 
     /// A sector turned on goes out at its angles, 0-1023 a turn.
