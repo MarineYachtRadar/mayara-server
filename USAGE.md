@@ -48,6 +48,7 @@ Command Line Options
 | `--tls-key <FILE>`            | TLS private key file (PEM format). Enables HTTPS when set with `--tls-cert`.                            |
 | `-i, --interface <INTERFACE>` | Limit radar discovery to a specific network interface                                                   |
 | `--allow-wifi`                | Allow radar discovery on WiFi interfaces (not recommended for most brands due to multicast limitations) |
+| `--share`                     | With `--parent`: let other computers and tablets use this mayara too                                   |
 | `--parent <PID>`              | Run as a helper process of a chart plotter; see [Running under a chart plotter](#running-under-a-chart-plotter) |
 | `--mdns-hostname <NAME>`      | Host name to claim on mDNS, so the GUI is reachable at `http://<name>.local:<port>/` (default: `mayara`). Give each server on a network its own name; two claiming the same one contend for it, and the loser is renamed |
 | `--no-mdns`                   | Do not advertise on mDNS at all, so `<name>.local` will not resolve and clients must be given the address. Use it when the machine already runs its own mDNS responder (Avahi, Bonjour) |
@@ -282,6 +283,16 @@ In this mode mayara:
 - takes position, heading and AIS from the plotter when it has nothing of its
   own (see below).
 
+To let other computers and tablets on board use the same mayara, add `--share`:
+
+```bash
+mayara-server --parent 12345 --share
+```
+
+The web interface is then reachable from the whole network and announced on
+mDNS, as without `--parent`. mayara still exits with the plotter. Only the
+computer it runs on can stop it with `/quit` or send it navigation.
+
 Radar discovery itself is unaffected and still uses the real network interfaces.
 The parent is checked every two seconds; mayara exits straight away if the pid is
 already gone at startup.
@@ -300,7 +311,7 @@ while none has given AIS. Without `--parent` such deltas are ignored.
 
 The built-in web interface is available at `http://localhost:6502` (or your configured port).
 
-Unless `--parent` is used, mayara announces itself on the local network with mDNS (Bonjour/Avahi), so from
+Unless `--parent` is used without `--share`, mayara announces itself on the local network with mDNS (Bonjour/Avahi), so from
 another computer, tablet or phone on the same network the web interface is
 reachable at `http://mayara.local:6502` without knowing the server's IP address.
 The announcement is the DNS-SD service type `_mayara-http._tcp`, with TXT keys

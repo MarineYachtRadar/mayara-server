@@ -97,6 +97,7 @@ pub(crate) fn test_args() -> Cli {
         tls_cert: None,
         tls_key: None,
         parent: None,
+        share: false,
         interface: None,
         brand: None,
         targets: TargetMode::Arpa,
