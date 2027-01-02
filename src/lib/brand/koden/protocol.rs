@@ -23,6 +23,7 @@
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
 use crate::radar::NM_F64;
+use crate::radar::settings::SharedControls;
 
 // =============================================================================
 // Spoke geometry
@@ -383,7 +384,10 @@ pub(crate) fn actual_spoke_pixels(wire_samples: u16) -> u16 {
     }
 }
 
-pub(crate) const KODEN_ANGLE_SCALE: f64 = 1024.0 / 360.0;
+/// The steps in a turn of the angles the radar is sent and reports.
+pub(crate) const WIRE_TURN: u16 = 1024;
+
+pub(crate) const KODEN_ANGLE_SCALE: f64 = WIRE_TURN as f64 / 360.0;
 
 /// Koden wire angle (0–1023) to radians (0–2π).
 pub(crate) fn koden_angle_to_radians(angle: u16) -> f64 {
@@ -406,6 +410,19 @@ pub(crate) fn model_info(data: &[u8]) -> Option<(char, u8, u32)> {
 /// Degrees, any range, to Koden wire angle (0–1023).
 pub(crate) fn degrees_to_koden_angle(deg: f64) -> u16 {
     ((deg.rem_euclid(360.0) * KODEN_ANGLE_SCALE).round() as u16) % 1024
+}
+
+/// The bearing alignment as a wire angle (0–1023).
+pub(crate) fn wire_alignment(controls: &SharedControls) -> u16 {
+    degrees_to_koden_angle(controls.mayara_bearing_alignment().unwrap_or(0.))
+}
+
+/// The bearing alignment in spokes, within one turn.
+pub(crate) fn spoke_alignment(controls: &SharedControls) -> u16 {
+    let degrees = controls.mayara_bearing_alignment().unwrap_or(0.);
+    (degrees * SPOKES as f64 / 360.)
+        .round()
+        .rem_euclid(SPOKES as f64) as u16
 }
 
 /// Radians to Koden wire angle (0–1023, unsigned).

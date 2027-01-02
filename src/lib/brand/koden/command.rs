@@ -26,6 +26,11 @@ pub(crate) struct Command {
     /// default route's card instead, which need not be the radar's.
     dest: SocketAddrV4,
     socket: Option<Arc<UdpSocket>>,
+    /// The alignment, as a wire angle, that turns the no-transmit sector into
+    /// the radar's own angles. The report receiver sets it to the one it
+    /// shows the sector with: read from the control here, a change in between
+    /// would leave the two apart.
+    pub(super) sector_alignment: u16,
 }
 
 impl Command {
@@ -34,11 +39,20 @@ impl Command {
             key: info.key(),
             dest: info.send_command_addr,
             socket: None,
+            sector_alignment: wire_alignment(&info.controls),
         }
     }
 
     pub(crate) fn set_socket(&mut self, socket: Arc<UdpSocket>) {
         self.socket = Some(socket);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_destination(&mut self, radar: std::net::SocketAddr) {
+        let std::net::SocketAddr::V4(radar) = radar else {
+            unreachable!("bound to an IPv4 address")
+        };
+        self.dest = radar;
     }
 
     /// Send a raw byte slice to the radar.
@@ -271,7 +285,17 @@ impl CommandSender for Command {
                     degrees_to_koden_angle(cv.end_as_f64().unwrap_or(0.)),
                 );
                 let on = cv.enabled != Some(false) && configured.0 != configured.1;
-                let (start, end) = if on { configured } else { (0, 0) };
+                let (start, end) = if on {
+                    // The radar counts from its own front, which the
+                    // alignment puts that much clockwise of the bow.
+                    let alignment = self.sector_alignment;
+                    (
+                        (configured.0 + WIRE_TURN - alignment) % WIRE_TURN,
+                        (configured.1 + WIRE_TURN - alignment) % WIRE_TURN,
+                    )
+                } else {
+                    (0, 0)
+                };
                 let packet = [
                     CONTROL_PREFIX,
                     CMD_BLANKING_SECTOR,
@@ -320,11 +344,8 @@ mod tests {
             super::super::settings::new(id, tx, &args)
         });
         let radar = UdpSocket::bind("127.0.0.1:0").await.expect("radar");
-        let std::net::SocketAddr::V4(dest) = radar.local_addr().expect("radar address") else {
-            unreachable!("bound to an IPv4 address")
-        };
         let mut command = Command::new(&info);
-        command.dest = dest;
+        command.set_destination(radar.local_addr().expect("radar address"));
         command.set_socket(Arc::new(
             UdpSocket::bind("127.0.0.1:0").await.expect("mayara"),
         ));
@@ -363,6 +384,28 @@ mod tests {
         assert_eq!(stored.enabled, Some(false));
         assert_eq!(stored.value, Some(90f64.to_radians()));
         assert_eq!(stored.end_value, Some(180f64.to_radians()));
+    }
+
+    /// A radar that stands 45 degrees clockwise of the bow is sent a sector
+    /// 45 degrees less, and the GUI keeps the angles from the bow.
+    #[tokio::test]
+    async fn a_sector_is_sent_from_the_front_of_an_aligned_radar() {
+        for (alignment, start, end) in [(45., 0x0080u16, 0x0180u16), (-45., 0x0180, 0x0280)] {
+            let (mut command, controls, radar) = command().await;
+            command.sector_alignment = degrees_to_koden_angle(alignment);
+
+            command
+                .set_control(&sector(90., 180., true), &controls)
+                .await
+                .expect("sent");
+
+            let packet = received(&radar).await;
+            assert_eq!(packet[2..4], start.to_be_bytes(), "{alignment}");
+            assert_eq!(packet[4..6], end.to_be_bytes(), "{alignment}");
+            let stored = controls.get(&ControlId::NoTransmitSector1).expect("sector");
+            assert_eq!(stored.value, Some(90f64.to_radians()));
+            assert_eq!(stored.end_value, Some(180f64.to_radians()));
+        }
     }
 
     /// A sector turned on goes out at its angles, 0-1023 a turn.

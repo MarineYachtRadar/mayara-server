@@ -50,11 +50,14 @@ pub(crate) struct KodenReportReceiver {
     /// Ask the startup questions again: a radar found while transmitting
     /// answers nothing until it goes to standby.
     startup_due: bool,
+    /// The alignment the no-transmit sector is shown with, as a wire angle.
+    sector_alignment: u16,
 }
 
 impl KodenReportReceiver {
     pub(crate) fn new(args: &Cli, radars: SharedRadars, info: RadarInfo) -> Self {
         let key = info.key();
+        let sector_alignment = wire_alignment(&info.controls);
         let command_sender = if args.is_replay() {
             None
         } else {
@@ -85,6 +88,7 @@ impl KodenReportReceiver {
             stood_down: false,
             model_known: false,
             startup_due: false,
+            sector_alignment,
         }
     }
 
@@ -209,6 +213,7 @@ impl KodenReportReceiver {
                     match r {
                         Err(_) => {},
                         Ok(cv) => {
+                            self.turn_sector_with_alignment();
                             self.common.process_control_update(cv, &mut self.command_sender).await?;
                         },
                     }
@@ -235,6 +240,7 @@ impl KodenReportReceiver {
             return;
         }
         self.common.info.mark_input();
+        self.turn_sector_with_alignment();
         self.process_packet(data);
     }
 
@@ -580,7 +586,12 @@ impl KodenReportReceiver {
                     // An empty sector is one turned off: it keeps the angles
                     // it had, to turn on again.
                     let (start, end) = if enabled {
-                        (start, end)
+                        // Counted from the radar's front; shown from the bow
+                        let alignment = self.sector_alignment;
+                        (
+                            (start + alignment) % WIRE_TURN,
+                            (end + alignment) % WIRE_TURN,
+                        )
                     } else {
                         self.configured_sector().unwrap_or((start, end))
                     };
@@ -610,6 +621,33 @@ impl KodenReportReceiver {
                     data.len()
                 );
             }
+        }
+    }
+
+    /// After a change of the alignment the radar's sector is still where it
+    /// was on the antenna, so it is shown turned along with the picture. The
+    /// radar itself reports its sector only in standby.
+    fn turn_sector_with_alignment(&mut self) {
+        let alignment = wire_alignment(&self.common.info.controls);
+        let turn = (alignment + WIRE_TURN - self.sector_alignment) % WIRE_TURN;
+        if turn == 0 {
+            return;
+        }
+        self.sector_alignment = alignment;
+        if let Some(ref mut command) = self.command_sender {
+            command.sector_alignment = alignment;
+        }
+        let controls = &self.common.info.controls;
+        let enabled = controls
+            .get(&ControlId::NoTransmitSector1)
+            .and_then(|sector| sector.enabled);
+        if let Some((start, end)) = self.configured_sector().filter(|(start, end)| start != end) {
+            self.common.set_sector(
+                &ControlId::NoTransmitSector1,
+                ((start + turn) % WIRE_TURN) as f64,
+                ((end + turn) % WIRE_TURN) as f64,
+                enabled,
+            );
         }
     }
 
@@ -689,6 +727,7 @@ impl KodenReportReceiver {
         // Process each spoke in this frame
         let stride = spoke_stride(samples_per_spoke);
         let pixels = actual_pixels as usize;
+        let alignment = spoke_alignment(&self.common.info.controls);
 
         self.common.new_spoke_message();
 
@@ -712,8 +751,9 @@ impl KodenReportReceiver {
             // With fewer spokes than SPOKES, each fills the angles up to the
             // next.
             for i in 0..(SPOKES as u16 / total_spokes) {
+                let from_bow = (angle + i + alignment) % SPOKES as u16;
                 self.common
-                    .add_spoke(range_meters, angle + i, heading, scaled.clone());
+                    .add_spoke(range_meters, from_bow, heading, scaled.clone());
             }
         }
 
@@ -892,6 +932,102 @@ mod tests {
         let angles: Vec<u32> = message.spokes.iter().map(|s| s.angle).collect();
         assert_eq!(angles, vec![20, 21, 22, 23]);
         assert!(message.spokes.iter().all(|s| s.data[..2] == [1, 2]));
+    }
+
+    /// A radar that stands clockwise of the bow has its picture turned
+    /// clockwise; past a full turn the angle starts again. The test radar has
+    /// half the spokes of a real one, so the angles stay below 2048.
+    #[test]
+    fn the_alignment_turns_the_picture() {
+        for (degrees, start, first) in [(45., 520, 1552), (-45., 520, 528), (90., 2000, 928)] {
+            let mut receiver = receiver();
+            receiver.common.set_spoke_batch_threshold(0);
+            let controls = &receiver.common.info.controls;
+            controls.set_mayara_bearing_alignment(degrees);
+            let mut picture = receiver.common.info.message_tx.subscribe();
+
+            receiver.process_packet(&image_frame(512, 2048, start, 2));
+
+            let message = RadarMessage::parse_from_bytes(&picture.try_recv().unwrap()).unwrap();
+            let angles: Vec<u32> = message.spokes.iter().map(|s| s.angle).collect();
+            assert_eq!(angles, [first, first + 1, first + 2, first + 3]);
+        }
+    }
+
+    /// The radar reports no sector while it transmits, so a changed alignment
+    /// has to move the one shown: on the antenna it is still the same.
+    #[test]
+    fn the_alignment_turns_the_sector_shown() {
+        let mut receiver = receiver();
+        let radar = SocketAddr::V4(receiver.common.info.addr);
+        let controls = receiver.common.info.controls.clone();
+        let shown = || {
+            let sector = controls.get(&ControlId::NoTransmitSector1).unwrap();
+            let degrees = |radians: Option<f64>| radians.unwrap().to_degrees().round();
+            (
+                degrees(sector.value),
+                degrees(sector.end_value),
+                sector.enabled,
+            )
+        };
+        receiver.process_datagram(&blanking_report(0x100, 0x180), &radar);
+        assert_eq!(shown(), (90., 135., Some(true)));
+
+        controls.set_mayara_bearing_alignment(-45.);
+        receiver.process_datagram(&STATUS, &radar);
+        assert_eq!(shown(), (45., 90., Some(true)));
+
+        receiver.process_datagram(&blanking_report(0x100, 0x180), &radar);
+        assert_eq!(shown(), (45., 90., Some(true)));
+
+        // Turned off, it keeps its place on the antenna too
+        receiver.process_datagram(&blanking_report(0, 0), &radar);
+        controls.set_mayara_bearing_alignment(0.);
+        receiver.process_datagram(&STATUS, &radar);
+        assert_eq!(shown(), (90., 135., Some(false)));
+    }
+
+    /// The sector goes out with the alignment it is shown with, so a change
+    /// while one is being sent cannot leave the two apart.
+    #[tokio::test]
+    async fn a_sector_is_sent_with_the_alignment_it_is_shown_with() {
+        use crate::brand::CommandSender;
+        use crate::radar::settings::ControlValue;
+
+        let args = Cli::parse_from(["mayara-server"]);
+        let info = crate::radar::ui_strings::radar_info(crate::Brand::Koden, &args, |id, tx| {
+            super::super::settings::new(id, tx, &args)
+        });
+        let mut receiver = KodenReportReceiver::new(&args, SharedRadars::new(), info);
+        let controls = receiver.common.info.controls.clone();
+        let radar = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mayara = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let command = receiver.command_sender.as_mut().unwrap();
+        command.set_socket(Arc::new(mayara));
+        command.set_destination(radar.local_addr().unwrap());
+        let mut sector = ControlValue::new(ControlId::NoTransmitSector1, 90.into());
+        sector.end_value = Some(180.);
+        sector.enabled = Some(true);
+
+        controls.set_mayara_bearing_alignment(45.);
+        command.set_control(&sector, &controls).await.unwrap();
+
+        // Sent and shown for an alignment of 0, as the receiver knew it
+        let mut packet = [0; 7];
+        radar.recv(&mut packet).await.unwrap();
+        assert_eq!(
+            packet,
+            [CONTROL_PREFIX, CMD_BLANKING_SECTOR, 1, 0, 2, 0, PACKET_END]
+        );
+
+        // Then the one shown turns with the picture, and the next is sent so
+        receiver.turn_sector_with_alignment();
+        let shown = controls.get(&ControlId::NoTransmitSector1).unwrap();
+        assert_eq!(shown.value.unwrap().to_degrees().round(), 135.);
+        let command = receiver.command_sender.as_mut().unwrap();
+        command.set_control(&sector, &controls).await.unwrap();
+        radar.recv(&mut packet).await.unwrap();
+        assert_eq!(packet[2..6], [0, 0x80, 1, 0x80]);
     }
 
     /// A geometry Mayara never asks for is no image: one spoke a turn

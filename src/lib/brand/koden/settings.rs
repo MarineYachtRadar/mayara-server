@@ -56,6 +56,14 @@ pub(crate) fn new(
         .default_value(DEFAULT_RESOLUTION as f64)
         .build(&mut controls);
 
+    // Whether the radar has a setting that turns its picture is not known
+    new_numeric(ControlId::BearingAlignment, -180., 180.)
+        .default_value(0.)
+        .step(0.1)
+        .wire_units(Units::Degrees)
+        .applied_by_mayara()
+        .build(&mut controls);
+
     // Degrees, as the other brands have them; on the wire 0-1023 a turn.
     new_sector(ControlId::NoTransmitSector1, -180., 180.)
         .wire_scale_factor(KODEN_ANGLE_SCALE, true)
