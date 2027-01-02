@@ -68,6 +68,17 @@ impl RaymarineModel {
         }
     }
 
+    /// The row of a Cyclone of this name.
+    fn cyclone(name: &'static str) -> (BaseModel, bool, usize, bool, &'static str) {
+        (
+            BaseModel::Quantum,
+            true,
+            protocol::QUANTUM_MAX_SPOKE_LEN,
+            true,
+            name,
+        )
+    }
+
     fn try_into(model: &str) -> Option<Self> {
         let (model, hd, max_spoke_len, doppler, name) = match model {
             // All "E" strings derived from the raymarine.app.box.com EU declaration of conformity documents
@@ -93,22 +104,20 @@ impl RaymarineModel {
                 true,
                 "Quantum Q24D",
             ),
-            // Cyclone and Cyclone Pro models, untested, assume works as Quantum
-            // Probably supports higher resulution though...
-            "E70620" => (
-                BaseModel::Quantum,
-                true,
-                protocol::QUANTUM_MAX_SPOKE_LEN,
-                true,
-                "Cyclone",
-            ),
-            "E70621" => (
-                BaseModel::Quantum,
-                true,
-                protocol::QUANTUM_MAX_SPOKE_LEN,
-                true,
-                "Cyclone Pro",
-            ),
+            // The Cyclone pedestals, which the radar is with any of its
+            // antennas. None has been seen: the part numbers and what each is
+            // are the unit types 0x7d to 0x86 in the product table of Axiom
+            // v4.09.167 libSystemFunctions. Doppler is taken to be on all.
+            "E70620" => Self::cyclone("Cyclone"),
+            "E70621" => Self::cyclone("Cyclone Pro"),
+            "E70622" => Self::cyclone("Cyclone Ultra"),
+            "E70623" => Self::cyclone("Cyclone with camera"),
+            "E70624" => Self::cyclone("Cyclone Pro with camera"),
+            "E70625" => Self::cyclone("Cyclone Ultra with camera"),
+            "E70626" => Self::cyclone("Cyclone Ultra KH"),
+            "E70627" => Self::cyclone("Cyclone Ultra KH with camera"),
+            "E70632" => Self::cyclone("Cyclone Pro KH"),
+            "E70633" => Self::cyclone("Cyclone Pro KH with camera"),
             // Magnum, untested, assume works as RD
             "E70484" => (
                 BaseModel::RD,
@@ -1682,12 +1691,40 @@ mod tests {
             ("E70344", "Quantum Q24W", false),
             ("E70498", "Quantum Q24D", true),
             ("E70620", "Cyclone", true),
+            ("E70621", "Cyclone Pro", true),
+            ("E70622", "Cyclone Ultra", true),
+            ("E70623", "Cyclone with camera", true),
+            ("E70624", "Cyclone Pro with camera", true),
+            ("E70625", "Cyclone Ultra with camera", true),
+            ("E70626", "Cyclone Ultra KH", true),
+            ("E70627", "Cyclone Ultra KH with camera", true),
+            ("E70632", "Cyclone Pro KH", true),
+            ("E70633", "Cyclone Pro KH with camera", true),
             ("E92142", "RD418HD", false),
         ] {
             let model = RaymarineModel::try_into(part)
                 .unwrap_or_else(|| panic!("{part} must be a known part number"));
             assert_eq!(model.name, model_name, "{part} name");
             assert_eq!(model.doppler, doppler, "{part} Doppler capability");
+        }
+    }
+
+    /// Every Cyclone pedestal the plotter's product table has is known; the
+    /// part numbers between them, which that table does not have, are not
+    /// taken for radars.
+    #[test]
+    fn every_cyclone_pedestal_is_known() {
+        for part in [
+            "E70620", "E70621", "E70622", "E70623", "E70624", "E70625", "E70626", "E70627",
+            "E70632", "E70633",
+        ] {
+            let model = RaymarineModel::try_into(part)
+                .unwrap_or_else(|| panic!("{part} must be a known part number"));
+            assert_eq!(model.model, BaseModel::Quantum, "{part}");
+            assert!(model.name.starts_with("Cyclone"), "{part}");
+        }
+        for part in ["E70619", "E70628", "E70629", "E70630", "E70631", "E70634"] {
+            assert!(RaymarineModel::try_into(part).is_none(), "{part}");
         }
     }
 
