@@ -152,6 +152,17 @@ pub(crate) fn process_frame(receiver: &mut RaymarineReportReceiver, data: &[u8])
         doppler_row,
         &receiver.wire_to_legend,
     );
+    // The range above is that of a spoke of the length the frame gives. A
+    // shorter one would be drawn stretched over that range.
+    if bounded && spoke.len() != returns_per_line as usize {
+        log::warn!(
+            "{}: spoke of {} samples where its frame gives {}; dropped",
+            common.key,
+            spoke.len(),
+            returns_per_line
+        );
+        return;
+    }
 
     common.new_spoke_message();
     common.add_spoke(range, azimuth, None, spoke);
@@ -1489,6 +1500,16 @@ mod tests {
             receiver.process_features(&features_report(features));
             assert_eq!(receiver.has_two_ranges(), two_ranges, "{features:#010x}");
         }
+
+        // A Cyclone by its beacon or its status report is one whatever its
+        // features say of that
+        let mut receiver = test_receiver_of(BaseModel::Quantum, false);
+        receiver.note_cyclone();
+        assert!(!receiver.has_two_ranges(), "before it said anything");
+        receiver.process_features(&features_report(
+            FEATURE_QUANTUM | FEATURE_DUAL_RANGE_SCANNER,
+        ));
+        assert!(receiver.has_two_ranges());
     }
 
     /// A Cyclone with a second range is not shown as found: it is forgotten
@@ -2181,6 +2202,34 @@ mod tests {
         }
         assert!(!broadcast(&mut rx_a).is_empty());
         assert!(!broadcast(&mut rx_b).is_empty());
+    }
+
+    /// A spoke with fewer samples than its frame gives is dropped: its range
+    /// is that of a whole one, over which it would be drawn stretched.
+    #[tokio::test]
+    async fn a_spoke_of_a_cyclone_that_is_cut_short_is_dropped() {
+        let mut receiver = cyclone(0);
+        process_cyclone_status_report(&mut receiver, &cyclone_status_report(0));
+        assert!(receiver.range_meters > 0);
+        let spokes = receiver.common.info.spokes_per_revolution;
+        let mut rx = receiver.common.info.message_tx.subscribe();
+
+        // Twice round, for the last batch of the first turn to be sent
+        let mut sent = 0;
+        for azimuth in (0..spokes).chain(0..spokes) {
+            let mut short = frame(spokes, azimuth, 0);
+            short[18..20].copy_from_slice(&1u16.to_le_bytes());
+            short.truncate(FRAME_HEADER_LENGTH + 1);
+            process_frame(&mut receiver, &short);
+            sent += broadcast(&mut rx).len();
+        }
+        assert_eq!(sent, 0);
+
+        for azimuth in (0..spokes).chain(0..spokes) {
+            process_frame(&mut receiver, &frame(spokes, azimuth, 0));
+            sent += broadcast(&mut rx).len();
+        }
+        assert!(sent >= usize::from(spokes), "{sent}");
     }
 
     /// `--transmit` has every radar in standby asked to transmit. Range B
