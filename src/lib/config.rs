@@ -1407,7 +1407,7 @@ mod tests {
     /// remembers how the radar is mounted. Another keeps its own alignment.
     #[test]
     fn only_an_alignment_of_mayaras_own_is_saved() {
-        use crate::radar::settings::new_numeric;
+        use crate::radar::settings::{ControlValue, new_numeric};
         use crate::radar::units::Units;
 
         let dir = tempfile::tempdir().unwrap();
@@ -1428,6 +1428,16 @@ mod tests {
         let set = |info: &RadarInfo| {
             let _ = info.controls.set(&ControlId::BearingAlignment, -24.5, None);
         };
+        let request = |info: &RadarInfo| {
+            let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(1);
+            let request = ControlValue {
+                units: Some(Units::Degrees),
+                ..ControlValue::new(ControlId::BearingAlignment, (-24.5).into())
+            };
+            info.controls
+                .process_client_request(request, reply_tx)
+                .unwrap();
+        };
 
         let info = found(false);
         set(&info);
@@ -1435,7 +1445,7 @@ mod tests {
         assert_eq!(p.config.radars[&info.key()].bearing_alignment, None);
 
         let info = found(true);
-        set(&info);
+        request(&info);
         p.store(&info);
         let mut again = found(true);
         p.update_info_from_persistence(&mut again);
