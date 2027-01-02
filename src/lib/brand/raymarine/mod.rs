@@ -727,6 +727,16 @@ impl RaymarineLocator {
         Ok(())
     }
 
+    /// Whether this is a radar that its receiver forgot in this run, for its
+    /// next beacon to find it with two ranges. Not one that is known to have
+    /// two ranges from the settings saved for it alone: that can be another
+    /// radar than the one the locator had found.
+    fn forgot_to_find_anew(&self, info: &RadarInfo) -> bool {
+        info.hardware_id
+            .as_deref()
+            .is_some_and(|hardware_id| self.dual_range.contains(hardware_id))
+    }
+
     fn found(
         &self,
         info: RadarInfo,
@@ -740,13 +750,13 @@ impl RaymarineLocator {
             .unwrap();
 
         // While the locator listens only for a silent radar that may have
-        // moved, another radar it hears is not one to add.
-        // Nor is a radar that was forgotten a moment ago only to be found
-        // again as one with two ranges.
+        // moved, another radar it hears is not one to add. A radar that was
+        // forgotten a moment ago, only to be found again as one with two
+        // ranges, is no other radar.
         if !forget_if_moved(radars, &info, sender)
             && !radars.keep_looking(&self.args)
             && radars.get_by_key(&info.key()).is_none()
-            && info.dual.is_none()
+            && !self.forgot_to_find_anew(&info)
         {
             return;
         }
@@ -1551,6 +1561,15 @@ mod tests {
             .expect("radar should be created");
         assert_eq!(info.dual.as_deref(), Some("A"));
         assert_eq!(info.key(), "rayc1c2A");
+        assert!(locator.forgot_to_find_anew(&info));
+
+        // Another radar, known to have two ranges from the settings saved
+        // for it, was not forgotten: heard while the locator listens only
+        // for the radar it had found, it is not one to add.
+        let mut other = info.clone();
+        other.hardware_id = Some("b940c1c3".to_string());
+        assert_eq!(other.dual.as_deref(), Some("A"));
+        assert!(!locator.forgot_to_find_anew(&other));
     }
 
     #[test]
