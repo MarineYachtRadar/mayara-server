@@ -175,6 +175,14 @@ pub(crate) fn offer_doppler_control(
     }
 }
 
+/// A Cyclone has preset modes of its own. That a radar is one is known only
+/// once it says so, in its features report or by the status report it sends,
+/// after [`new`] gave it the modes of a Quantum.
+pub(crate) fn offer_cyclone_controls(controls: &mut SharedControls) {
+    let labels = super::protocol::CYCLONE_PRESETS.map(|(label, _)| label);
+    controls.add_announced(new_list(ControlId::Mode, &labels));
+}
+
 /// The faster rotation is optional hardware, which the radar tells of in its
 /// features report. Only an RD is asked; [`super::command::quantum`] has no
 /// such command.
@@ -263,6 +271,15 @@ pub(crate) fn controls_for_every_model(args: &Cli) -> Vec<SharedControls> {
             offer_doppler_control(&mut controls, base_model, model.doppler);
             controls
         })
+        .chain(std::iter::once_with(|| {
+            let mut controls =
+                crate::radar::ui_strings::radar_info(crate::Brand::Raymarine, args, |id, tx| {
+                    new(id, tx, args, BaseModel::Quantum)
+                })
+                .controls;
+            offer_cyclone_controls(&mut controls);
+            controls
+        }))
         .collect()
 }
 

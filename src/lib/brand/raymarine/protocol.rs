@@ -175,6 +175,36 @@ pub(crate) const MSG_QUANTUM_DOPPLER_STATUS: u32 = 0x280030;
 /// all 25 slots about once a second, empty ones too. A slot has a fixed length,
 /// and another message may follow it in the same datagram.
 pub(crate) const MSG_QUANTUM_TARGET_STATUS: u32 = 0x288942;
+
+/// The status report of a Cyclone, which it sends in place of a Quantum's
+/// 0x280002.
+pub(crate) const MSG_CYCLONE_STATUS: u32 = 0x281002;
+
+/// The preset modes of a Cyclone in the order the Mode control lists them,
+/// each with the number the radar knows it by.
+///
+/// From Axiom v4.09.167 libSystemFunctions, which has no Cyclone names of its
+/// own but converts to and from the modes of the other radars:
+/// `CRadarProxy::ConvertCycloneToRadarAutoMode`@0x1e50bec and
+/// `CLNetQuantumRadarSource::ConvertToCyclonePresetMode`@0x1cc4a10. Preset 0
+/// is the mode a Quantum numbers 2, Offshore, preset 2 the one it numbers 0,
+/// Harbor, and preset 1 is bird mode. No capture shows a Cyclone.
+pub(crate) const CYCLONE_PRESETS: [(&str, u8); 3] = [("Harbor", 2), ("Offshore", 0), ("Bird", 1)];
+
+/// The number a Cyclone knows a value of its Mode control by.
+pub(crate) fn cyclone_preset_of_mode(mode: u8) -> Option<u8> {
+    CYCLONE_PRESETS
+        .get(mode as usize)
+        .map(|(_, preset)| *preset)
+}
+
+/// The value of the Mode control for a preset mode a Cyclone reports.
+pub(crate) fn mode_of_cyclone_preset(preset: u8) -> Option<u8> {
+    CYCLONE_PRESETS
+        .iter()
+        .position(|(_, p)| *p == preset)
+        .map(|mode| mode as u8)
+}
 pub(crate) const QUANTUM_TARGET_STATUS_LENGTH: usize = 72;
 
 // =============================================================================

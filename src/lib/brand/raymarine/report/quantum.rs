@@ -1,16 +1,15 @@
-use anyhow::bail;
 use deku::DekuRead;
 
 use crate::brand::raymarine::command::Command;
 use crate::brand::raymarine::protocol::{
-    DOPPLER_MODE_APPROACHING, DOPPLER_MODE_BOTH, DOPPLER_MODE_RECEDING,
+    DOPPLER_MODE_APPROACHING, DOPPLER_MODE_BOTH, DOPPLER_MODE_RECEDING, mode_of_cyclone_preset,
 };
 use crate::brand::raymarine::report::{LookupDoppler, WireToLegendTable, wire_to_legend};
 use crate::brand::raymarine::{RaymarineModel, hd_to_pixel_values, settings};
 use crate::radar::range::{Range, Ranges};
 use crate::radar::settings::ControlId;
 use crate::radar::spoke::GenericSpoke;
-use crate::radar::{Power, SpokeBearing};
+use crate::radar::{CommonRadar, Power, SpokeBearing};
 use crate::util::{decode_exact, decode_head};
 
 use super::{RaymarineReportReceiver, ReceiverState};
@@ -192,6 +191,38 @@ struct ControlsPerMode {
     rain: u8,            // @ 7
 }
 
+/// What a status report says of one range: the only one of a Quantum, and
+/// each of the two a Cyclone reports.
+#[derive(Debug, Copy, Clone)]
+struct RangeSettings {
+    range_index: u8,
+    /// The mode as the radar numbers it.
+    wire_mode: u8,
+    /// The value of the Mode control, and the controls of that mode. `None`
+    /// for a mode the radar should not be in.
+    mode: Option<(u8, ControlsPerMode)>,
+    target_expansion: u8,
+    sea_clutter_curve: u8,
+    mbs_enabled: u8,
+    /// A Cyclone has an interference rejection for each range.
+    interference_rejection: Option<u8>,
+}
+
+/// A no-transmit sector: start, end and whether it is in use.
+type Sector = (u16, u16, u8);
+
+/// What a status report says, whichever of the two layouts it came in.
+#[derive(Debug, Clone)]
+struct Status {
+    status: u8,
+    bearing_offset: i16,
+    /// The one interference rejection of a Quantum.
+    interference_rejection: Option<u8>,
+    sectors: [Sector; 2],
+    ranges: [u32; QUANTUM_RADAR_RANGES],
+    range_a: RangeSettings,
+}
+
 #[derive(DekuRead, Debug, Copy, Clone)]
 #[deku(endian = "little")]
 struct StatusReport {
@@ -224,27 +255,185 @@ struct StatusReport {
 
 const STATUS_REPORT_LENGTH: usize = 260;
 
-impl StatusReport {
-    fn transmute(receiver: &RaymarineReportReceiver, data: &[u8]) -> Result<Self, anyhow::Error> {
-        if data.len() < STATUS_REPORT_LENGTH {
-            bail!(
-                "{}: Invalid data length for fixed report: {}",
-                receiver.common.key,
-                data.len()
-            );
+impl From<&StatusReport> for Status {
+    fn from(r: &StatusReport) -> Self {
+        Status {
+            status: r.status,
+            bearing_offset: r.bearing_offset,
+            interference_rejection: Some(r.interference_rejection),
+            sectors: [
+                (r.blank_start_1, r.blank_end_1, r.blank_enabled_1),
+                (r.blank_start_2, r.blank_end_2, r.blank_enabled_2),
+            ],
+            ranges: r.ranges,
+            range_a: RangeSettings {
+                range_index: r.range_index,
+                wire_mode: r.mode,
+                mode: r
+                    .controls
+                    .get(r.mode as usize)
+                    .map(|controls| (r.mode, *controls)),
+                target_expansion: r.target_expansion,
+                sea_clutter_curve: r.sea_clutter_curve,
+                mbs_enabled: r.mbs_enabled,
+                interference_rejection: None,
+            },
         }
-        let report = &data[0..STATUS_REPORT_LENGTH];
-        let report: StatusReport = match decode_head(report) {
-            Ok(h) => h,
-            Err(e) => {
-                bail!(
-                    "{}: Failed to deserialize header: {}",
-                    receiver.common.key,
-                    e
-                );
-            }
-        };
-        Ok(report)
+    }
+}
+
+/// One of the four controls a Cyclone keeps for each preset mode.
+#[derive(DekuRead, Debug, Copy, Clone)]
+#[deku(
+    ctx = "endian: deku::ctx::Endian",
+    endian = "endian",
+    ctx_default = "deku::ctx::Endian::Little"
+)]
+struct CycloneControl {
+    mode: u8,         // @0 auto for gain, colour gain and sea; enabled for rain
+    value: u8,        // @1
+    _auto_adjust: u8, // @2 the offset applied while in auto
+}
+
+#[derive(DekuRead, Debug, Copy, Clone)]
+#[deku(
+    ctx = "endian: deku::ctx::Endian",
+    endian = "endian",
+    ctx_default = "deku::ctx::Endian::Little"
+)]
+struct CyclonePreset {
+    gain: CycloneControl,       // @0
+    color_gain: CycloneControl, // @3
+    sea: CycloneControl,        // @6
+    rain: CycloneControl,       // @9
+}
+
+impl From<&CyclonePreset> for ControlsPerMode {
+    fn from(p: &CyclonePreset) -> Self {
+        ControlsPerMode {
+            gain_auto: p.gain.mode,
+            gain: p.gain.value,
+            color_gain_auto: p.color_gain.mode,
+            color_gain: p.color_gain.value,
+            sea_auto: p.sea.mode,
+            sea: p.sea.value,
+            rain_enabled: p.rain.mode,
+            rain: p.rain.value,
+        }
+    }
+}
+
+/// What a Cyclone reports of one of its two ranges.
+#[derive(DekuRead, Debug, Copy, Clone)]
+#[deku(
+    ctx = "endian: deku::ctx::Endian",
+    endian = "endian",
+    ctx_default = "deku::ctx::Endian::Little"
+)]
+struct CycloneRange {
+    range_index: u8,                                // @0
+    preset: u8,                                     // @1 see `CYCLONE_PRESETS`
+    presets: [CyclonePreset; CYCLONE_PRESET_COUNT], // @2 controls indexed by preset
+    interference_rejection: u8,                     // @38
+    target_expansion: u8,                           // @39
+    _something_1: [u8; 2],                          // @40
+    sea_clutter_curve: u8,                          // @42
+    mbs_enabled: u8,                                // @43
+    _display_timing: u16,                           // @44
+    _something_2: [u8; 6],                          // @46
+}
+
+impl From<&CycloneRange> for RangeSettings {
+    fn from(r: &CycloneRange) -> Self {
+        RangeSettings {
+            range_index: r.range_index,
+            wire_mode: r.preset,
+            mode: r
+                .presets
+                .get(r.preset as usize)
+                .zip(mode_of_cyclone_preset(r.preset))
+                .map(|(preset, mode)| (mode, preset.into())),
+            target_expansion: r.target_expansion,
+            sea_clutter_curve: r.sea_clutter_curve,
+            mbs_enabled: r.mbs_enabled,
+            interference_rejection: Some(r.interference_rejection),
+        }
+    }
+}
+
+/// The status report of a Cyclone, which sends this in place of a Quantum's
+/// 0x280002.
+///
+/// No capture of a Cyclone exists: the layout is what Axiom v4.09.167
+/// libSystemFunctions reads. `CLNetQuantumRadarSource::
+/// ProcessCycloneStatusMessage`@0x1cc8ec4 takes the 284 bytes,
+/// `CycloneStatusMsg_t::ValidateCycloneStatus`@0x1ccafe0 bounds the fields
+/// and `CRadarProxy::SetCycloneStatus`@0x1e50248 stores them, in the places
+/// `SetQuantumStatus`@0x1e4fa18 stores the fields of a Quantum that mayara
+/// reads from captures. Only what that pairing names is decoded.
+#[derive(DekuRead, Debug, Copy, Clone)]
+#[deku(endian = "little")]
+struct CycloneStatusReport {
+    _id: u32,                            // @0 0x281002
+    status: u8,                          // @4 as a Quantum's
+    _something_1: [u8; 8], // @5 transmit frequency @9, parking offset @10, antenna size @12
+    _dual_range: u8,       // @13 not zero while the radar runs two ranges
+    bearing_offset: i16,   // @14
+    _something_2: [u8; 4], // @16 rotation speed, guard zone and bird sensitivity
+    range_a: CycloneRange, // @20
+    _range_b: CycloneRange, // @72
+    _guard_zones: [u8; 32], // @124
+    blank_start_1: u16,    // @156
+    blank_end_1: u16,      // @158
+    blank_enabled_1: u8,   // @160
+    _pad_1: [u8; 3],       // @161
+    blank_start_2: u16,    // @164
+    blank_end_2: u16,      // @166
+    blank_enabled_2: u8,   // @168
+    _pad_2: [u8; 3],       // @169
+    ranges: [u32; QUANTUM_RADAR_RANGES], // @172
+    _something_3: [u8; 32], // @252
+}
+
+const CYCLONE_STATUS_REPORT_LENGTH: usize = 284;
+const CYCLONE_PRESET_COUNT: usize = 3;
+
+impl From<&CycloneStatusReport> for Status {
+    fn from(r: &CycloneStatusReport) -> Self {
+        Status {
+            status: r.status,
+            bearing_offset: r.bearing_offset,
+            interference_rejection: None,
+            sectors: [
+                (r.blank_start_1, r.blank_end_1, r.blank_enabled_1),
+                (r.blank_start_2, r.blank_end_2, r.blank_enabled_2),
+            ],
+            ranges: r.ranges,
+            range_a: (&r.range_a).into(),
+        }
+    }
+}
+
+/// Decode the head of a status report as `T`, which is `length` bytes long.
+fn decode_status<'a, T: deku::DekuContainerRead<'a>>(
+    key: &str,
+    data: &'a [u8],
+    length: usize,
+) -> Option<T> {
+    if data.len() < length {
+        log::warn!(
+            "{}: Invalid data length for status report: {}",
+            key,
+            data.len()
+        );
+        return None;
+    }
+    match decode_head(&data[..length]) {
+        Ok(report) => Some(report),
+        Err(e) => {
+            log::warn!("{}: Failed to deserialize status report: {}", key, e);
+            None
+        }
     }
 }
 
@@ -303,13 +492,85 @@ pub(super) fn process_status_report(receiver: &mut RaymarineReportReceiver, data
     if receiver.model.is_none() {
         return;
     }
-
-    let report = match StatusReport::transmute(receiver, data) {
-        Ok(r) => r,
-        Err(_) => return,
+    let Some(report) =
+        decode_status::<StatusReport>(&receiver.common.key, data, STATUS_REPORT_LENGTH)
+    else {
+        return;
     };
     log::debug!("{}: Quantum report {:?}", receiver.common.key, report);
+    apply_status(receiver, &(&report).into());
+}
 
+pub(super) fn process_cyclone_status_report(receiver: &mut RaymarineReportReceiver, data: &[u8]) {
+    if receiver.model.is_none() {
+        return;
+    }
+    let Some(report) = decode_status::<CycloneStatusReport>(
+        &receiver.common.key,
+        data,
+        CYCLONE_STATUS_REPORT_LENGTH,
+    ) else {
+        return;
+    };
+    log::debug!("{}: Cyclone report {:?}", receiver.common.key, report);
+    // Only a Cyclone sends this report, whatever its features report said
+    // or has yet to say.
+    receiver.note_cyclone();
+    apply_status(receiver, &(&report).into());
+}
+
+/// Set the controls of one range from its part of a status report. Returns
+/// the range in meters.
+/// `pending_curve` is a sea clutter curve that was asked for and is still to
+/// be sent; it is shown instead of the one the radar reports.
+fn apply_range_settings(
+    common: &mut CommonRadar,
+    settings: &RangeSettings,
+    pending_curve: Option<f64>,
+) -> u32 {
+    let range_meters = common
+        .info
+        .ranges
+        .get_distance(settings.range_index as usize);
+    common.set_value(&ControlId::Range, range_meters as f64);
+
+    if let Some((mode, controls)) = &settings.mode {
+        common.set_value(&ControlId::Mode, *mode as f64);
+        common.set_value_auto(&ControlId::Gain, controls.gain as f64, controls.gain_auto);
+        common.set_value_auto(
+            &ControlId::ColorGain,
+            controls.color_gain as f64,
+            controls.color_gain_auto,
+        );
+        common.set_value_auto(&ControlId::Sea, controls.sea as f64, controls.sea_auto);
+        common.set_value_enabled(
+            &ControlId::Rain,
+            controls.rain as f64,
+            controls.rain_enabled,
+        );
+    } else {
+        log::warn!("{}: Unknown mode {}", common.key, settings.wire_mode);
+    }
+    let reported_curve = (settings.sea_clutter_curve as f64) + 1.;
+    common.set_value(
+        &ControlId::SeaClutterCurve,
+        pending_curve.unwrap_or(reported_curve),
+    );
+    common.set_value(
+        &ControlId::TargetExpansion,
+        settings.target_expansion as f64,
+    );
+    common.set_value(&ControlId::MainBangSuppression, settings.mbs_enabled as f64);
+    if let Some(interference_rejection) = settings.interference_rejection {
+        common.set_value(
+            &ControlId::InterferenceRejection,
+            interference_rejection as f64,
+        );
+    }
+    range_meters as u32
+}
+
+fn apply_status(receiver: &mut RaymarineReportReceiver, report: &Status) {
     // Update controls based on the report
     let status = status_to_power(report.status, &receiver.common.key);
     let in_fault = status == Power::Fault;
@@ -373,74 +634,31 @@ pub(super) fn process_status_report(receiver: &mut RaymarineReportReceiver, data
             receiver.common.info.ranges
         );
     }
-    let range_meters = receiver
-        .common
-        .info
-        .ranges
-        .get_distance(report.range_index as usize);
-    receiver
-        .common
-        .set_value(&ControlId::Range, range_meters as f64);
-    receiver.range_meters = range_meters as u32;
+    receiver.range_meters = apply_range_settings(
+        &mut receiver.common,
+        &report.range_a,
+        receiver.pending_sea_clutter_curve,
+    );
     receiver.state = ReceiverState::StatusRequestReceived;
 
-    let mode = report.mode as usize;
-    if mode <= 3 {
-        receiver.common.set_value(&ControlId::Mode, mode as f64);
-        receiver.common.set_value_auto(
-            &ControlId::Gain,
-            report.controls[mode].gain as f64,
-            report.controls[mode].gain_auto,
+    if let Some(interference_rejection) = report.interference_rejection {
+        receiver.common.set_value(
+            &ControlId::InterferenceRejection,
+            interference_rejection as f64,
         );
-        receiver.common.set_value_auto(
-            &ControlId::ColorGain,
-            report.controls[mode].color_gain as f64,
-            report.controls[mode].color_gain_auto,
-        );
-        receiver.common.set_value_auto(
-            &ControlId::Sea,
-            report.controls[mode].sea as f64,
-            report.controls[mode].sea_auto,
-        );
-        receiver.common.set_value_enabled(
-            &ControlId::Rain,
-            report.controls[mode].rain as f64,
-            report.controls[mode].rain_enabled,
-        );
-    } else {
-        log::warn!("{}: Unknown mode {}", receiver.common.key, report.mode);
     }
-    let reported_curve = (report.sea_clutter_curve + 1) as f64;
-    let curve = receiver.pending_sea_clutter_curve.unwrap_or(reported_curve);
-    receiver
-        .common
-        .set_value(&ControlId::SeaClutterCurve, curve);
-    receiver
-        .common
-        .set_value(&ControlId::TargetExpansion, report.target_expansion as f64);
-    receiver.common.set_value(
-        &ControlId::InterferenceRejection,
-        report.interference_rejection as f64,
-    );
     receiver
         .common
         .set_value(&ControlId::BearingAlignment, report.bearing_offset as f64);
-    receiver
-        .common
-        .set_value(&ControlId::MainBangSuppression, report.mbs_enabled as f64);
 
-    receiver.common.set_sector(
-        &ControlId::NoTransmitSector1,
-        report.blank_start_1 as f64,
-        report.blank_end_1 as f64,
-        Some(report.blank_enabled_1 > 0),
-    );
-    receiver.common.set_sector(
-        &ControlId::NoTransmitSector2,
-        report.blank_start_2 as f64,
-        report.blank_end_2 as f64,
-        Some(report.blank_enabled_2 > 0),
-    );
+    for (id, (start, end, enabled)) in [ControlId::NoTransmitSector1, ControlId::NoTransmitSector2]
+        .iter()
+        .zip(report.sectors)
+    {
+        receiver
+            .common
+            .set_sector(id, start as f64, end as f64, Some(enabled > 0));
+    }
 }
 
 /// Which source decides whether this radar has Doppler.
@@ -462,6 +680,9 @@ fn settle_capabilities(receiver: &mut RaymarineReportReceiver) {
     let base_model = receiver.base_model;
     let doppler = receiver.common.info.doppler;
     settings::offer_doppler_control(&mut receiver.common.info.controls, base_model, doppler);
+    if receiver.cyclone {
+        settings::offer_cyclone_controls(&mut receiver.common.info.controls);
+    }
 
     // A 0x280030 Doppler status report can have arrived during the wait, when
     // there was no control for it to land on. Seed the control from what it
@@ -802,14 +1023,22 @@ pub(super) fn process_self_test_results(receiver: &mut RaymarineReportReceiver, 
 #[cfg(test)]
 mod tests {
     use super::{
-        FRAME_HEADER_LENGTH, FrameHeader, SELF_TEST_ITEM_COUNT, SELF_TEST_LAYOUT,
-        STATUS_REPORT_LENGTH, SelfTestKind, StatusReport, TargetStatus, decode_target,
-        item_is_failing, process_spoke, spoke_range, status_to_power,
+        CYCLONE_STATUS_REPORT_LENGTH, CycloneRange, CycloneStatusReport, FRAME_HEADER_LENGTH,
+        FrameHeader, RangeSettings, SELF_TEST_ITEM_COUNT, SELF_TEST_LAYOUT, STATUS_REPORT_LENGTH,
+        SelfTestKind, Status, StatusReport, TargetStatus, decode_target, item_is_failing,
+        process_cyclone_status_report, process_info_report, process_spoke, spoke_range,
+        status_to_power,
     };
+    use crate::brand::raymarine::BaseModel;
     use crate::brand::raymarine::protocol::{
-        MSG_QUANTUM_TARGET_STATUS, QUANTUM_TARGET_STATUS_LENGTH,
+        CYCLONE_PRESETS, FEATURE_CYCLONE, FEATURE_DUAL_RANGE_SCANNER, FEATURE_QUANTUM,
+        MSG_CYCLONE_STATUS, MSG_QUANTUM_TARGET_STATUS, QUANTUM_TARGET_STATUS_LENGTH,
+        cyclone_preset_of_mode, mode_of_cyclone_preset,
     };
-    use crate::radar::{BYTE_LOOKUP_LENGTH, Power};
+    use crate::brand::raymarine::report::RaymarineReportReceiver;
+    use crate::brand::raymarine::report::tests::{info_report, test_receiver_of};
+    use crate::radar::settings::ControlId;
+    use crate::radar::{BYTE_LOOKUP_LENGTH, CommonRadar, Power};
     use crate::util::{decode_exact, decode_head};
 
     /// Both structs are read at a length stated as a constant, so the
@@ -831,6 +1060,242 @@ mod tests {
 
         assert!(decode_exact::<StatusReport>(&[0u8; STATUS_REPORT_LENGTH]).is_ok());
         assert!(decode_head::<StatusReport>(&[0u8; STATUS_REPORT_LENGTH - 1]).is_err());
+
+        assert!(decode_exact::<CycloneRange>(&[0u8; 52]).is_ok());
+        assert!(decode_exact::<CycloneStatusReport>(&[0u8; CYCLONE_STATUS_REPORT_LENGTH]).is_ok());
+        assert!(
+            decode_head::<CycloneStatusReport>(&[0u8; CYCLONE_STATUS_REPORT_LENGTH - 1]).is_err()
+        );
+    }
+
+    // ----- Cyclone -----
+    //
+    // No capture of a Cyclone exists. The reports below are made up from the
+    // layout an Axiom reads, so these tests hold the code to that reading and
+    // say nothing of what a Cyclone sends.
+
+    /// The feature word of a Cyclone with a second range, and no more.
+    const CYCLONE_FEATURES: u32 = FEATURE_QUANTUM | FEATURE_CYCLONE | FEATURE_DUAL_RANGE_SCANNER;
+
+    fn features_report(features: u32) -> Vec<u8> {
+        [0x0028_0007u32.to_le_bytes(), features.to_le_bytes()].concat()
+    }
+
+    /// The range table a Q24C sends, in the unit the status report has it.
+    const RANGES: [u32; 20] = [
+        31, 63, 125, 250, 375, 500, 750, 1000, 1500, 2000, 3000, 4000, 6000, 8000, 12000, 16000,
+        24000, 32000, 48000, 64000,
+    ];
+
+    /// One range of a Cyclone status report: its range, its preset mode and
+    /// the gain, colour gain, sea and rain of that mode as (mode, value), and
+    /// its interference rejection, target expansion, sea clutter curve and
+    /// main bang suppression.
+    fn cyclone_range(
+        range_index: u8,
+        preset: u8,
+        controls: [(u8, u8); 4],
+        rest: [u8; 4],
+    ) -> [u8; 52] {
+        let mut range = [0u8; 52];
+        range[0] = range_index;
+        range[1] = preset;
+        for (i, (mode, value)) in controls.iter().enumerate() {
+            let at = 2 + preset as usize * 12 + i * 3;
+            range[at] = *mode;
+            range[at + 1] = *value;
+        }
+        range[38] = rest[0];
+        range[39] = rest[1];
+        range[42] = rest[2];
+        range[43] = rest[3];
+        range
+    }
+
+    /// A status report of a transmitting Cyclone. Range A is at 6 nm in
+    /// Harbor mode, range B at 1/8 nm in Offshore mode.
+    fn cyclone_status_report(dual_range: u8) -> [u8; CYCLONE_STATUS_REPORT_LENGTH] {
+        let mut report = [0u8; CYCLONE_STATUS_REPORT_LENGTH];
+        report[0..4].copy_from_slice(&MSG_CYCLONE_STATUS.to_le_bytes());
+        report[4] = 1;
+        report[13] = dual_range;
+        report[14..16].copy_from_slice(&25i16.to_le_bytes());
+        report[20..72].copy_from_slice(&cyclone_range(
+            12,
+            2,
+            [(0, 65), (1, 40), (0, 30), (1, 20)],
+            [3, 1, 1, 1],
+        ));
+        report[72..124].copy_from_slice(&cyclone_range(
+            2,
+            0,
+            [(1, 50), (0, 45), (1, 10), (0, 0)],
+            [1, 0, 0, 0],
+        ));
+        report[156..158].copy_from_slice(&100u16.to_le_bytes());
+        report[158..160].copy_from_slice(&200u16.to_le_bytes());
+        report[160] = 1;
+        for (i, range) in RANGES.iter().enumerate() {
+            report[172 + i * 4..176 + i * 4].copy_from_slice(&range.to_le_bytes());
+        }
+        report
+    }
+
+    fn value(common: &CommonRadar, id: ControlId) -> Option<f64> {
+        common.info.controls.get(&id).and_then(|c| c.value)
+    }
+
+    /// The labels of the Mode control, in the order of their values.
+    fn modes(common: &CommonRadar) -> Vec<String> {
+        let control = common.info.controls.get(&ControlId::Mode).unwrap();
+        let control = serde_json::to_value(&control).unwrap();
+        let descriptions = control["descriptions"].as_object().unwrap();
+        (0..descriptions.len())
+            .map(|i| descriptions[&i.to_string()].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// A Cyclone that has told what it is and sent a status report.
+    fn cyclone(dual_range: u8) -> RaymarineReportReceiver {
+        let mut receiver = test_receiver_of(BaseModel::Quantum, false);
+        receiver.process_features(&features_report(CYCLONE_FEATURES));
+        process_info_report(&mut receiver, &info_report("E70620"));
+        process_cyclone_status_report(&mut receiver, &cyclone_status_report(dual_range));
+        receiver
+    }
+
+    #[test]
+    fn a_cyclone_preset_is_the_mode_the_control_lists_it_as() {
+        for (mode, (_, preset)) in CYCLONE_PRESETS.iter().enumerate() {
+            assert_eq!(cyclone_preset_of_mode(mode as u8), Some(*preset));
+            assert_eq!(mode_of_cyclone_preset(*preset), Some(mode as u8));
+        }
+        assert_eq!(cyclone_preset_of_mode(3), None);
+        assert_eq!(mode_of_cyclone_preset(3), None);
+    }
+
+    /// Each range of a Cyclone status report is read with the controls of
+    /// the preset mode it is in, and no others.
+    #[test]
+    fn the_status_report_of_a_cyclone_is_read() {
+        let report: CycloneStatusReport = decode_exact(&cyclone_status_report(1)).unwrap();
+        assert_eq!((report.status, report._dual_range), (1, 1));
+
+        let status = Status::from(&report);
+        assert_eq!(status.bearing_offset, 25);
+        assert_eq!(status.interference_rejection, None);
+        assert_eq!(status.sectors, [(100, 200, 1), (0, 0, 0)]);
+        assert_eq!(status.ranges, RANGES);
+
+        let a = status.range_a;
+        let (mode, controls) = a.mode.unwrap();
+        assert_eq!((a.range_index, mode), (12, 0));
+        assert_eq!(
+            (
+                controls.gain_auto,
+                controls.gain,
+                controls.color_gain_auto,
+                controls.color_gain
+            ),
+            (0, 65, 1, 40)
+        );
+        assert_eq!(
+            (
+                controls.sea_auto,
+                controls.sea,
+                controls.rain_enabled,
+                controls.rain
+            ),
+            (0, 30, 1, 20)
+        );
+        assert_eq!(
+            (
+                a.interference_rejection,
+                a.target_expansion,
+                a.sea_clutter_curve,
+                a.mbs_enabled
+            ),
+            (Some(3), 1, 1, 1)
+        );
+
+        let b = RangeSettings::from(&report._range_b);
+        let (mode, controls) = b.mode.unwrap();
+        assert_eq!((b.range_index, mode), (2, 1));
+        assert_eq!((controls.gain_auto, controls.gain), (1, 50));
+        assert_eq!(b.interference_rejection, Some(1));
+    }
+
+    /// A preset mode no Cyclone has leaves the controls of the mode alone.
+    #[test]
+    fn a_cyclone_in_an_unknown_preset_mode_has_no_mode_controls() {
+        let mut report = cyclone_status_report(0);
+        report[21] = 3;
+        let report: CycloneStatusReport = decode_exact(&report).unwrap();
+        let a = Status::from(&report).range_a;
+        assert!(a.mode.is_none());
+        assert_eq!(a.wire_mode, 3);
+    }
+
+    /// The status report of a Cyclone reaches its controls, which without it
+    /// stayed empty and left the radar without ranges, never shown.
+    #[test]
+    fn a_cyclone_is_shown_with_what_its_status_report_says() {
+        let receiver = cyclone(0);
+        let common = &receiver.common;
+
+        assert!(receiver.cyclone);
+        assert_eq!(common.info.ranges.len(), RANGES.len());
+        assert_eq!(modes(common), ["Harbor", "Offshore", "Bird"]);
+        assert_eq!(
+            value(common, ControlId::Power),
+            Some(Power::Transmit as i32 as f64)
+        );
+        assert_eq!(
+            value(common, ControlId::Range),
+            Some(common.info.ranges.get_distance(12) as f64)
+        );
+        assert_eq!(receiver.range_meters, (6000. * 1.852) as u32);
+        assert_eq!(value(common, ControlId::Mode), Some(0.));
+        assert_eq!(value(common, ControlId::Gain), Some(65.));
+        assert_eq!(value(common, ControlId::ColorGain), Some(40.));
+        assert_eq!(value(common, ControlId::Sea), Some(30.));
+        assert_eq!(value(common, ControlId::Rain), Some(20.));
+        assert_eq!(value(common, ControlId::InterferenceRejection), Some(3.));
+        assert_eq!(value(common, ControlId::TargetExpansion), Some(1.));
+        assert_eq!(value(common, ControlId::SeaClutterCurve), Some(2.));
+        assert_eq!(value(common, ControlId::MainBangSuppression), Some(1.));
+        let gain = common.info.controls.get(&ControlId::Gain).unwrap();
+        let color_gain = common.info.controls.get(&ControlId::ColorGain).unwrap();
+        assert_eq!((gain.auto, color_gain.auto), (Some(false), Some(true)));
+    }
+
+    /// A Cyclone whose features report never arrives is still known for one
+    /// by the status report only a Cyclone sends.
+    #[test]
+    fn a_cyclone_is_known_by_its_status_report_alone() {
+        let mut receiver = test_receiver_of(BaseModel::Quantum, false);
+        process_info_report(&mut receiver, &info_report("E70620"));
+        for _ in 0..5 {
+            process_cyclone_status_report(&mut receiver, &cyclone_status_report(0));
+        }
+
+        assert!(receiver.cyclone);
+        assert!(!receiver.common.info.ranges.is_empty());
+        assert_eq!(modes(&receiver.common), ["Harbor", "Offshore", "Bird"]);
+    }
+
+    /// A Quantum keeps the modes it has.
+    #[test]
+    fn a_quantum_keeps_its_own_modes() {
+        let mut receiver = test_receiver_of(BaseModel::Quantum, false);
+        receiver.process_features(&features_report(0x004a_7900));
+        process_info_report(&mut receiver, &info_report("E70498"));
+
+        assert!(!receiver.cyclone);
+        assert_eq!(
+            modes(&receiver.common),
+            ["Harbor", "Coastal", "Offshore", "Weather"]
+        );
     }
 
     #[test]

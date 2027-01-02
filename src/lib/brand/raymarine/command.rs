@@ -26,7 +26,10 @@ pub(crate) struct Command {
     /// Whether this is an HD radar, which keeps the gain a user sets in
     /// another message than the other RD radars.
     pub(super) hd: bool,
-    /// Which of an HD radar's two ranges this sender commands.
+    /// Whether this is a Cyclone, which takes some commands of its own in
+    /// place of a Quantum's.
+    cyclone: bool,
+    /// Which of a dual range radar's two ranges this sender commands.
     channel: u8,
     /// The dual range command that went out since this was last taken, on or
     /// off. A request that fails after it still changed the radar.
@@ -45,7 +48,11 @@ impl Command {
             sock: None,
             unicast_mode: unicast,
             hd: false,
-            channel: rd::CHANNEL_A,
+            cyclone: false,
+            channel: match model {
+                BaseModel::RD => rd::CHANNEL_A,
+                BaseModel::Quantum => quantum::CHANNEL_A,
+            },
             sent_dual_range: None,
             #[cfg(test)]
             fails_after: None,
@@ -82,6 +89,10 @@ impl Command {
 
     pub(crate) fn set_hd(&mut self) {
         self.hd = true;
+    }
+
+    pub(crate) fn set_cyclone(&mut self) {
+        self.cyclone = true;
     }
 
     async fn start_socket(&mut self) -> Result<(), RadarError> {

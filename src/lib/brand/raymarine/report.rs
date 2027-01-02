@@ -20,7 +20,9 @@ use crate::replay::RadarSocket;
 
 // use super::command::Command;
 use super::command::Command;
-use super::protocol::{MSG_QUANTUM_MODE, MSG_QUANTUM_TARGET_STATUS, QUANTUM_TARGET_STATUS_LENGTH};
+use super::protocol::{
+    MSG_CYCLONE_STATUS, MSG_QUANTUM_MODE, MSG_QUANTUM_TARGET_STATUS, QUANTUM_TARGET_STATUS_LENGTH,
+};
 use super::{BaseModel, DualRangeRadars, ExternalControllerWitness, settings};
 
 mod quantum;
@@ -308,6 +310,9 @@ pub(crate) struct RaymarineReportReceiver {
     reported_unknown: HashMap<u32, bool>,
     features: FeatureFlags,
     features_seen: bool,
+    /// Whether this is a Cyclone, which its features report says and the
+    /// status report it sends shows.
+    pub(super) cyclone: bool,
     /// Whether the control set has been decided from the radar's
     /// capabilities. Decided once, after the wait for the features report;
     /// from then on the capability is frozen so the two cannot disagree.
@@ -449,6 +454,7 @@ impl RaymarineReportReceiver {
             reported_unknown: HashMap::new(),
             features: FeatureFlags::default(),
             features_seen: false,
+            cyclone: false,
             capabilities_settled: false,
             status_reports_without_features: 0,
             first_status_without_features: None,
@@ -1043,6 +1049,10 @@ impl RaymarineReportReceiver {
                 self.maybe_reapply_transmit().await;
                 self.maybe_apply_sea_clutter_curve().await;
             }
+            MSG_CYCLONE_STATUS => {
+                quantum::process_cyclone_status_report(self, data);
+                self.maybe_reapply_transmit().await;
+            }
             0x280003 => {
                 quantum::process_frame(self, data);
             }
@@ -1151,6 +1161,26 @@ impl RaymarineReportReceiver {
 
             self.features = features;
             self.features_seen = true;
+            if features.is_cyclone() {
+                self.note_cyclone();
+            }
+        }
+    }
+
+    /// The radar turned out to be a Cyclone: from here on it is sent the
+    /// commands of one. Its controls follow where the control set is
+    /// decided, or here if that is past.
+    pub(super) fn note_cyclone(&mut self) {
+        if self.cyclone {
+            return;
+        }
+        log::info!("{}: radar is a Cyclone", self.common.key);
+        self.cyclone = true;
+        if let Some(sender) = &mut self.command_sender {
+            sender.set_cyclone();
+        }
+        if self.capabilities_settled {
+            settings::offer_cyclone_controls(&mut self.common.info.controls);
         }
     }
 
@@ -1715,7 +1745,7 @@ mod tests {
         assert_eq!(receiver.model.as_ref().map(|m| m.name), Some("RD424D"));
     }
 
-    fn info_report(part: &str) -> Vec<u8> {
+    pub(super) fn info_report(part: &str) -> Vec<u8> {
         let mut data = vec![0u8; 17];
         data[0..4].copy_from_slice(&0x0028_0001u32.to_le_bytes());
         data[4..10].copy_from_slice(part.as_bytes());
