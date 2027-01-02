@@ -7,6 +7,7 @@ use tokio::time::{Instant, sleep, sleep_until};
 use tokio_graceful_shutdown::SubsystemHandle;
 
 use crate::Cli;
+use crate::brand::CommandSender;
 use crate::brand::raymarine::RaymarineModel;
 use crate::network;
 use crate::radar::range::Ranges;
@@ -274,6 +275,12 @@ pub(crate) struct RaymarineReportReceiver {
     /// user asks for Standby/Off in the meantime.
     pub(super) pending_transmit: bool,
 
+    /// The sea clutter curve asked for while the radar was not transmitting. A
+    /// Quantum ignores that command in standby, where it does take the others,
+    /// so it is sent once the radar transmits. Until then the control shows
+    /// this value rather than the one the radar still reports.
+    pub(super) pending_sea_clutter_curve: Option<f64>,
+
     // For data (spokes)
     range_meters: u32,
     wire_to_legend: WireToLegendTable,
@@ -370,6 +377,7 @@ impl RaymarineReportReceiver {
             self_test_fault: false,
             self_test_results: None,
             pending_transmit: false,
+            pending_sea_clutter_curve: None,
             range_meters: 0,
             wire_to_legend,
             doppler: false,
@@ -512,6 +520,7 @@ impl RaymarineReportReceiver {
                         Err(_) => {},
                         Ok(cv) => {
                             self.note_power_request(&cv.control_value);
+                            self.note_sea_clutter_curve_request(&cv.control_value);
                             let _ = self.common.process_control_update(cv, &mut self.command_sender).await;
                         },
                     }
@@ -554,6 +563,44 @@ impl RaymarineReportReceiver {
                 self.common.key
             );
             let _ = cs.send(&super::protocol::SET_TRANSMIT_QUANTUM).await;
+        }
+    }
+
+    /// Observe a request for the sea clutter curve that the radar will ignore
+    /// (see `pending_sea_clutter_curve`). A factory reset drops it: what was
+    /// asked for before the reset must not survive it.
+    fn note_sea_clutter_curve_request(&mut self, cv: &ControlValue) {
+        let controls = &self.common.info.controls;
+        match cv.id {
+            ControlId::SeaClutterCurve => {
+                let held =
+                    controls.command_reachable() && controls.get_status() != Some(Power::Transmit);
+                self.pending_sea_clutter_curve = cv.as_f64().ok().filter(|_| held);
+            }
+            ControlId::RestoreDefaults => self.pending_sea_clutter_curve = None,
+            _ => {}
+        }
+    }
+
+    /// Send the sea clutter curve asked for in standby, now that the radar
+    /// transmits. One shot, as for `maybe_reapply_transmit`: the next status
+    /// report shows what the radar made of it.
+    async fn maybe_apply_sea_clutter_curve(&mut self) {
+        if self.common.info.controls.get_status() != Some(Power::Transmit) {
+            return;
+        }
+        let Some(curve) = self.pending_sea_clutter_curve.take() else {
+            return;
+        };
+        if let Some(ref mut cs) = self.command_sender {
+            log::info!(
+                "{}: radar transmits, applying sea clutter curve {curve}",
+                self.common.key
+            );
+            let cv = ControlValue::new(ControlId::SeaClutterCurve, curve.into());
+            if let Err(e) = cs.set_control(&cv, &self.common.info.controls).await {
+                log::warn!("{}: sea clutter curve not sent: {e}", self.common.key);
+            }
         }
     }
 
@@ -686,6 +733,7 @@ impl RaymarineReportReceiver {
             0x280002 => {
                 quantum::process_status_report(self, data);
                 self.maybe_reapply_transmit().await;
+                self.maybe_apply_sea_clutter_curve().await;
             }
             0x280003 => {
                 quantum::process_frame(self, data);
@@ -1176,6 +1224,119 @@ mod tests {
         0x00, 0x00, 0x00, 0x00, 0x32, 0x00, 0x00, 0x00, 0xAF, 0x00, 0x00, 0x00, 0x08, 0x07, 0x08,
         0x07, 0x00, 0x00, 0x00, 0x00,
     ];
+
+    /// `STATUS_REPORT` from a radar that transmits or not, with a curve.
+    fn curve_status_report(transmits: bool, curve: u8) -> [u8; 260] {
+        let mut report = STATUS_REPORT;
+        report[4] = transmits as u8;
+        report[55] = curve - 1;
+        report
+    }
+
+    /// A Quantum 2 in standby that reports curve 2, commanded over a socket
+    /// the test can read.
+    async fn commanded_quantum() -> (super::RaymarineReportReceiver, std::net::UdpSocket) {
+        use crate::brand::raymarine::BaseModel;
+        use crate::brand::raymarine::command::Command;
+        use std::net::{Ipv4Addr, UdpSocket};
+
+        let radar = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        radar.set_read_timeout(Some(RADAR_LISTENS)).unwrap();
+        let mut receiver = test_receiver(false);
+        receiver.process_features(&features_report(false));
+        super::quantum::process_info_report(&mut receiver, &info_report("E70498"));
+        // Its own socket would take the radar's port, which is taken here
+        let commands = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        commands.connect(radar.local_addr().unwrap()).await.unwrap();
+        let info = receiver.common.info.clone();
+        let mut sender = Command::new(info, BaseModel::Quantum, true);
+        sender.set_shared_socket(std::sync::Arc::new(commands));
+        receiver.command_sender = Some(sender);
+        receiver
+            .process_report(&curve_status_report(false, 2))
+            .await
+            .unwrap();
+        (receiver, radar)
+    }
+
+    fn shown_curve(receiver: &super::RaymarineReportReceiver) -> Option<f64> {
+        receiver
+            .common
+            .info
+            .controls
+            .get(&ControlId::SeaClutterCurve)
+            .and_then(|c| c.value)
+    }
+
+    fn ask(receiver: &mut super::RaymarineReportReceiver, id: ControlId, value: i32) {
+        receiver.note_sea_clutter_curve_request(&super::ControlValue::new(id, value.into()));
+    }
+
+    /// Ample for a datagram that was sent over loopback to arrive.
+    const RADAR_LISTENS: std::time::Duration = std::time::Duration::from_millis(300);
+
+    /// What the radar received, or `None`.
+    fn received(radar: &std::net::UdpSocket) -> Option<Vec<u8>> {
+        let mut buf = [0u8; 64];
+        radar.recv(&mut buf).ok().map(|len| buf[..len].to_vec())
+    }
+
+    const CURVE_1: [u8; 8] = [0x12, 0x03, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00];
+
+    /// Seen on a Q24D: in standby it keeps the curve it had, whatever it is
+    /// sent, and takes one within half a second of being sent it in transmit.
+    #[tokio::test]
+    async fn a_sea_clutter_curve_asked_for_in_standby_is_sent_on_transmit() {
+        let (mut receiver, radar) = commanded_quantum().await;
+        ask(&mut receiver, ControlId::SeaClutterCurve, 1);
+
+        let standby = curve_status_report(false, 2);
+        receiver.process_report(&standby).await.unwrap();
+        assert_eq!(shown_curve(&receiver), Some(1.), "the request stays shown");
+        assert_eq!(received(&radar), None);
+
+        let transmits = curve_status_report(true, 2);
+        receiver.process_report(&transmits).await.unwrap();
+        assert_eq!(shown_curve(&receiver), Some(1.));
+        assert_eq!(received(&radar).as_deref(), Some(&CURVE_1[..]));
+
+        // Sent once; from here on the radar's own word counts
+        receiver.process_report(&transmits).await.unwrap();
+        assert_eq!(shown_curve(&receiver), Some(2.));
+        assert_eq!(received(&radar), None);
+    }
+
+    #[tokio::test]
+    async fn a_sea_clutter_curve_asked_for_in_transmit_is_not_held() {
+        let (mut receiver, radar) = commanded_quantum().await;
+        ask(&mut receiver, ControlId::SeaClutterCurve, 1);
+        let transmits = curve_status_report(true, 2);
+        receiver.process_report(&transmits).await.unwrap();
+        received(&radar).unwrap();
+
+        ask(&mut receiver, ControlId::SeaClutterCurve, 1);
+        receiver.process_report(&transmits).await.unwrap();
+
+        assert_eq!(shown_curve(&receiver), Some(2.));
+        assert_eq!(received(&radar), None);
+    }
+
+    #[tokio::test]
+    async fn a_factory_reset_drops_the_held_sea_clutter_curve() {
+        let (mut receiver, radar) = commanded_quantum().await;
+        ask(&mut receiver, ControlId::SeaClutterCurve, 1);
+        ask(&mut receiver, ControlId::RestoreDefaults, 1);
+
+        receiver
+            .process_report(&curve_status_report(true, 2))
+            .await
+            .unwrap();
+
+        assert_eq!(shown_curve(&receiver), Some(2.));
+        assert_eq!(received(&radar), None);
+    }
 
     fn doppler_status_report(on: bool) -> [u8; 5] {
         let mut data = [0u8; 5];
