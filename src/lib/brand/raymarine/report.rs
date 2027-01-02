@@ -253,8 +253,8 @@ pub(super) struct RangeB {
     pub(super) common: CommonRadar,
     pub(super) command_sender: Option<Command>,
     pub(super) range_meters: u32,
-    /// The range that was asked for since the radar last reported its own.
-    pub(super) asked_range_meters: Option<u32>,
+    /// The range that was asked for and the radar has not reported yet.
+    pub(super) asked_range_meters: Option<Asked<u32>>,
 }
 
 pub(crate) struct RaymarineReportReceiver {
@@ -272,14 +272,13 @@ pub(crate) struct RaymarineReportReceiver {
     /// it back when range A stops. A plotter's dual range is left alone,
     /// unless a client stops range B itself.
     dual_range_is_ours: bool,
-    /// How many more status reports may still say dual range after mayara
-    /// switched it off, before that is believed. The radar reports about
-    /// once a second, and a report can be one from before the command.
-    single_range_awaited: u8,
-    /// The range that was asked for range A since the radar last reported
-    /// its own. The order of the two ranges is checked against what was
-    /// asked, so that a second request cannot pass on an old report.
-    pub(super) asked_range_meters: Option<u32>,
+    /// The dual range, on or off, that mayara asked for and the radar has
+    /// not reported yet. `dual_range` is what was asked until then.
+    asked_dual_range: Option<Asked<bool>>,
+    /// The range that was asked for range A and the radar has not reported
+    /// yet. The order of the two ranges is checked against what was asked,
+    /// so that a second request cannot pass on an old report.
+    pub(super) asked_range_meters: Option<Asked<u32>>,
     unicast_mode: bool,
     report_socket: Option<RadarSocket>,
     // When the radar streams unicast back to the command source port (MFD
@@ -421,7 +420,7 @@ impl RaymarineReportReceiver {
             range_b: None,
             dual_range_radars,
             found_anew: false,
-            single_range_awaited: 0,
+            asked_dual_range: None,
             asked_range_meters: None,
             dual_range: false,
             dual_range_is_ours: false,
@@ -662,7 +661,8 @@ impl RaymarineReportReceiver {
     /// The range of range A as far as mayara knows: the one it asked for
     /// last, or else the one the radar reported.
     fn range_a_meters(&self) -> u32 {
-        self.asked_range_meters.unwrap_or(self.range_meters)
+        self.asked_range_meters
+            .map_or(self.range_meters, |asked| asked.value)
     }
 
     /// The range a range request asks for, if it is one.
@@ -684,8 +684,8 @@ impl RaymarineReportReceiver {
         if !matches!(outcome, Ok(CommandOutcome::Done)) {
             return;
         }
-        if asked_range.is_some() {
-            self.asked_range_meters = asked_range;
+        if let Some(range) = asked_range {
+            self.asked_range_meters = Some(Asked::new(range));
         }
         if power.is_some_and(|p| p != Power::Transmit) {
             self.end_our_dual_range().await;
@@ -726,7 +726,7 @@ impl RaymarineReportReceiver {
                 }
                 return;
             }
-            range_b.asked_range_meters = Some(range_a);
+            range_b.asked_range_meters = Some(Asked::new(range_a));
         }
         let outcome = range_b
             .common
@@ -738,35 +738,28 @@ impl RaymarineReportReceiver {
             .command_sender
             .as_mut()
             .and_then(|sender| sender.sent_dual_range.take());
-        if matches!(outcome, Ok(CommandOutcome::Done)) && asked_range.is_some() {
-            range_b.asked_range_meters = asked_range;
+        if matches!(outcome, Ok(CommandOutcome::Done))
+            && let Some(range) = asked_range
+        {
+            range_b.asked_range_meters = Some(Asked::new(range));
         }
-        self.note_dual_range_request(sent);
+        if let Some(on) = sent {
+            self.note_dual_range_request(on);
+        }
     }
 
-    /// The radar was sent a dual range command for range B, on or off.
-    /// Starting range B makes the dual range ours unless the radar ran two
-    /// ranges already, for a plotter; stopping range B ended it.
-    fn note_dual_range_request(&mut self, sent: Option<bool>) {
-        let Some(on) = sent else {
-            return;
-        };
+    /// The radar was sent a dual range command, on or off. Starting range B
+    /// makes the dual range ours unless the radar ran two ranges already,
+    /// for a plotter; switching it off ended it.
+    ///
+    /// Until the radar reports otherwise it is taken to run what was asked:
+    /// the order of the two ranges is kept from the moment dual range is
+    /// asked for, and a range B started again right away is ours.
+    fn note_dual_range_request(&mut self, on: bool) {
         self.dual_range_is_ours =
             dual_range_is_ours_after_request(self.dual_range_is_ours, self.dual_range, on);
-        self.note_requested_single_range(!on);
-    }
-
-    /// Mayara asked the radar for a single range, or for two again. Until
-    /// the radar says otherwise it is taken to run what was asked, so that
-    /// a range B started again right away is ours, and is kept within
-    /// range A.
-    fn note_requested_single_range(&mut self, single: bool) {
-        if single {
-            self.dual_range = false;
-            self.single_range_awaited = SINGLE_RANGE_REPORTS;
-        } else {
-            self.single_range_awaited = 0;
-        }
+        self.dual_range = on;
+        self.asked_dual_range = Some(Asked::new(on));
     }
 
     /// Put the radar back in single range if mayara took it out.
@@ -778,10 +771,7 @@ impl RaymarineReportReceiver {
             return;
         };
         match sender.set_dual_range(false).await {
-            Ok(()) => {
-                self.dual_range_is_ours = false;
-                self.note_requested_single_range(true);
-            }
+            Ok(()) => self.note_dual_range_request(false),
             Err(e) => log::warn!("{}: single range request failed: {}", self.common.key, e),
         }
     }
@@ -789,17 +779,12 @@ impl RaymarineReportReceiver {
     /// The radar reported whether it runs two ranges. A dual range that
     /// ended is nobody's any more.
     ///
-    /// A report of dual range shortly after mayara switched it off may be
-    /// one from before that command; it is believed once it keeps coming.
-    fn note_dual_range(&mut self, dual_range: bool) {
-        if !dual_range {
-            self.single_range_awaited = 0;
-            if self.dual_range {
-                self.dual_range_is_ours = false;
-            }
-        } else if self.single_range_awaited > 0 {
-            self.single_range_awaited -= 1;
-            return;
+    /// A report that contradicts what mayara asked for a moment ago may be
+    /// one from before that command; see [`Asked`].
+    fn note_dual_range(&mut self, reported: bool) {
+        let dual_range = settle(&mut self.asked_dual_range, reported);
+        if self.dual_range && !dual_range {
+            self.dual_range_is_ours = false;
         }
         self.dual_range = dual_range;
     }
@@ -1268,14 +1253,52 @@ fn dual_range_is_ours_after_request(ours: bool, dual_range: bool, on: bool) -> b
     on && (ours || !dual_range)
 }
 
-/// How many status reports may contradict a single range mayara asked for.
-const SINGLE_RANGE_REPORTS: u8 = 3;
+/// Something mayara asked the radar for, which the radar has not reported
+/// yet. The radar tells its state about once a second, and a report can be
+/// one from before the command, so a report that says otherwise is not
+/// believed at once. It is once the radar keeps saying so: a command can be
+/// lost, and the radar has the last word on what it does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Asked<T> {
+    pub(super) value: T,
+    /// How many more reports may say otherwise before they are believed.
+    contradictions_left: u8,
+}
+
+/// How many status reports may contradict what mayara asked for.
+const CONTRADICTIONS_BEFORE_BELIEVED: u8 = 3;
+
+impl<T> Asked<T> {
+    pub(super) fn new(value: T) -> Self {
+        Asked {
+            value,
+            contradictions_left: CONTRADICTIONS_BEFORE_BELIEVED,
+        }
+    }
+}
+
+/// Take the radar's report of something that may have been asked for.
+/// Returns what to take it to be: what was asked, until the radar reports
+/// that, or has said otherwise for long enough.
+pub(super) fn settle<T: Copy + PartialEq>(asked: &mut Option<Asked<T>>, reported: T) -> T {
+    match asked {
+        Some(pending) if pending.value != reported && pending.contradictions_left > 0 => {
+            pending.contradictions_left -= 1;
+            pending.value
+        }
+        _ => {
+            *asked = None;
+            reported
+        }
+    }
+}
 
 impl RangeB {
     /// The range of range B as far as mayara knows: the one it asked for
     /// last, or else the one the radar reported.
     pub(super) fn meters(&self) -> u32 {
-        self.asked_range_meters.unwrap_or(self.range_meters)
+        self.asked_range_meters
+            .map_or(self.range_meters, |asked| asked.value)
     }
 }
 
