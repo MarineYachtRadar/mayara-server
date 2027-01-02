@@ -681,11 +681,12 @@ impl RaymarineReportReceiver {
     /// Whether the radar said it has a second range. A Quantum sets the bit
     /// for it only as a Cyclone: Axiom v4.09.167 libSystemFunctions
     /// `CLNetQuantumRadarSource::SetDualRange`@0x1cc5694 sends nothing to one
-    /// that is not.
+    /// that is not. A Cyclone is one by its beacon or its status report
+    /// too, whether or not its features say so.
     pub(super) fn has_two_ranges(&self) -> bool {
         self.features_seen
             && self.features.is_dual_range_scanner()
-            && (self.base_model == BaseModel::RD || self.features.is_cyclone())
+            && (self.base_model == BaseModel::RD || self.cyclone)
     }
 
     /// Whether the short range may not pass the long one right now. Until
