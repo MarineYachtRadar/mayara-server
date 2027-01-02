@@ -53,6 +53,8 @@ jobs:
     needs: guard
     runs-on: ubuntu-latest
     strategy:
+      # One target that does not build must not cancel the others.
+      fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
@@ -167,14 +169,18 @@ jobs:
         name: mayara-server-windows
         path: mayara-server-${{ github.ref_name }}-x86_64-pc-windows.zip
 
+  # A build that failed leaves out its own binary only: the ones that were
+  # built are attached, and the run still ends as failed.
+  # `gh run rerun <run> --failed` builds the missing ones again and attaches
+  # them.
+  #
   # GitHub cancels a job that finds no macOS runner within 15 minutes, which
   # happens often enough that a release must not wait for one: the other
-  # binaries and the Docker image go out without it, and attach-macos adds the
-  # macOS binary. If its build was cancelled, `gh run rerun <run> --failed`
-  # runs only those two again.
+  # binaries go out without it, and attach-macos adds the macOS binary.
   release:
     name: Attach binaries
-    needs: [build-linux, build-windows]
+    needs: [guard, build-linux, build-windows]
+    if: ${{ !cancelled() && needs.guard.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       # release-please has created the release, with its notes; this only
@@ -195,11 +201,17 @@ jobs:
       env:
         GH_TOKEN: ${{ github.token }}
       run: |
-        gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
-          artifacts/mayara-server-x86_64-unknown-linux-musl/*.tar.gz \
-          artifacts/mayara-server-aarch64-unknown-linux-musl/*.tar.gz \
-          artifacts/mayara-server-mipsel-unknown-linux-musl/*.tar.gz \
+        shopt -s nullglob
+        binaries=(
+          artifacts/mayara-server-*-unknown-linux-musl/*.tar.gz
           artifacts/mayara-server-windows/*.zip
+        )
+        if [ ${#binaries[@]} -eq 0 ]; then
+          echo "::error::No binary was built."
+          exit 1
+        fi
+        gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
+          "${binaries[@]}"
 
   attach-macos:
     name: Attach macOS binary
@@ -221,9 +233,11 @@ jobs:
         gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
           mayara-server-"$GITHUB_REF_NAME"-universal-apple-darwin.tar.gz
 
+  # docker.yml builds its own binaries, so the image waits for none of the
+  # builds above.
   docker:
     name: Publish Docker Image
-    needs: release
+    needs: guard
     uses: ./.github/workflows/docker.yml
     permissions:
       contents: read
