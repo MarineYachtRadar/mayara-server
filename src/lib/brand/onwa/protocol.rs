@@ -175,6 +175,11 @@ pub(crate) fn sea_command(percent: f64) -> Vec<u8> {
     clutter_command("ACSEA", percent)
 }
 
+/// Whether the radar sets its sea clutter itself.
+pub(crate) fn sea_auto_command(auto: bool) -> Vec<u8> {
+    command("ACAUT", if auto { "ON" } else { "OFF" })
+}
+
 pub(crate) fn rain_command(percent: f64) -> Vec<u8> {
     clutter_command("ACRAI", percent)
 }
@@ -238,7 +243,8 @@ const RDANT_NOISE: usize = 50;
 const RDANT_SWEEP_TIMING: usize = 56;
 const RDANT_TRANSMIT: usize = 58;
 const RDANT_ZOOM: usize = 61;
-const RDANT_LEN: usize = 62;
+const RDANT_SEA_AUTO: usize = 62;
+const RDANT_LEN: usize = 63;
 
 const GAINS_RAIN: usize = 0;
 const GAINS_SEA: usize = 2;
@@ -260,6 +266,7 @@ pub(crate) struct State {
     pub(crate) sweep_timing: u16,
     pub(crate) transmit: bool,
     pub(crate) zoom: bool,
+    pub(crate) sea_auto: bool,
 }
 
 pub(crate) fn parse_state(data: &[u8]) -> Option<State> {
@@ -289,6 +296,7 @@ pub(crate) fn parse_state(data: &[u8]) -> Option<State> {
         sweep_timing: u16_at(RDANT_SWEEP_TIMING),
         transmit: b[RDANT_TRANSMIT] != 0,
         zoom: b[RDANT_ZOOM] != 0,
+        sea_auto: b[RDANT_SEA_AUTO] != 0,
     })
 }
 
@@ -389,6 +397,7 @@ mod tests {
         assert_eq!(state.sweep_timing, 35);
         assert!(state.transmit);
         assert!(!state.zoom);
+        assert!(!state.sea_auto);
 
         // A KRA-1009 set this byte, and no other, on `$SETZM,1*`
         let mut zoomed = rdant();
@@ -429,6 +438,8 @@ mod tests {
         assert_eq!(gain_command(100.), b"$RXGAI,0*\r\n");
         assert_eq!(sea_command(1.), b"$ACSEA,1013**\r\n");
         assert_eq!(rain_command(10.), b"$ACRAI,921**\r\n");
+        assert_eq!(sea_auto_command(true), b"$ACAUT,ON*\r\n");
+        assert_eq!(sea_auto_command(false), b"$ACAUT,OFF*\r\n");
     }
 
     #[test]

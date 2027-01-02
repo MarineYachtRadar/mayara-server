@@ -269,6 +269,8 @@ impl OnwaReportReceiver {
             None,
         );
         let _ = controls.set(&ControlId::DisplayTiming, state.sweep_timing as f64, None);
+        // Its level is in the gains report
+        let _ = controls.set_auto_state(&ControlId::Sea, state.sea_auto);
         let (start, end) = state.dead_sector;
         self.common.set_sector(
             &ControlId::NoTransmitSector1,

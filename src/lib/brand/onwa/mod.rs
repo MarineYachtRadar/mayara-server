@@ -144,6 +144,7 @@ mod tests {
             sweep_timing: 0,
             transmit: false,
             zoom: false,
+            sea_auto: false,
         }
     }
 

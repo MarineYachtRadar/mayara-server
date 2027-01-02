@@ -97,7 +97,17 @@ impl CommandSender for Command {
                 self.send_all(&range_commands(current, wanted)).await
             }
             ControlId::Gain => self.send(&gain_command(cv.as_f64()?)).await,
-            ControlId::Sea => self.send(&sea_command(cv.as_f64()?)).await,
+            ControlId::Sea => {
+                if let Some(auto) = cv.auto {
+                    self.send(&sea_auto_command(auto)).await?;
+                    // The auto toggle comes without a level, and in automatic
+                    // the level is the radar's own
+                    if auto || cv.value.is_none() {
+                        return Ok(());
+                    }
+                }
+                self.send(&sea_command(cv.as_f64()?)).await
+            }
             ControlId::Rain => self.send(&rain_command(cv.as_f64()?)).await,
             ControlId::InterferenceRejection => {
                 self.send(&command("IRLVL", &cv.as_i32()?.to_string()))
@@ -129,5 +139,62 @@ impl CommandSender for Command {
             }
             _ => Err(RadarError::CannotSetControlId(cv.id)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+    use serde_json::json;
+
+    use super::*;
+    use crate::Cli;
+    use crate::brand::onwa::settings;
+
+    /// What the radar is sent for a control, one datagram to a string.
+    async fn sent(cv: ControlValue) -> Vec<String> {
+        let args = Cli::parse_from(["mayara-server", "--replay"]);
+        let info = crate::radar::ui_strings::radar_info(crate::Brand::Onwa, &args, |id, tx| {
+            settings::new(id, tx, &args)
+        });
+        let radar = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        socket.connect(radar.local_addr().unwrap()).await.unwrap();
+        let mut command = Command::new(&info);
+        command.socket = Some(socket);
+
+        command.set_control(&cv, &info.controls).await.unwrap();
+        // Marks the end, as datagrams over loopback keep their order
+        command.send(b"end").await.unwrap();
+
+        let mut lines = Vec::new();
+        let mut buf = [0; 256];
+        loop {
+            let len = radar.recv(&mut buf).await.unwrap();
+            if &buf[..len] == b"end" {
+                return lines;
+            }
+            lines.push(String::from_utf8_lossy(&buf[..len]).trim_end().to_string());
+        }
+    }
+
+    fn sea(value: Option<f64>, auto: Option<bool>) -> ControlValue {
+        let mut cv = ControlValue::new(ControlId::Sea, json!(0));
+        cv.value = value.map(|v| json!(v));
+        cv.auto = auto;
+        cv
+    }
+
+    /// The GUI's auto toggle comes without a level.
+    #[tokio::test]
+    async fn sea_clutter_goes_to_automatic_and_back() {
+        assert_eq!(sent(sea(None, Some(true))).await, ["$ACAUT,ON*"]);
+        assert_eq!(sent(sea(Some(1.), Some(true))).await, ["$ACAUT,ON*"]);
+        assert_eq!(sent(sea(None, Some(false))).await, ["$ACAUT,OFF*"]);
+        assert_eq!(
+            sent(sea(Some(1.), Some(false))).await,
+            ["$ACAUT,OFF*", "$ACSEA,1013**"]
+        );
+        assert_eq!(sent(sea(Some(1.), None)).await, ["$ACSEA,1013**"]);
     }
 }

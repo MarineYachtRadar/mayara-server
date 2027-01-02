@@ -3,7 +3,10 @@ use std::collections::HashMap;
 use crate::{
     Cli,
     radar::{
-        settings::{ControlId, SharedControls, new_list, new_numeric, new_sector, new_string},
+        settings::{
+            ControlId, HAS_AUTO_NOT_ADJUSTABLE, SharedControls, new_auto, new_list, new_numeric,
+            new_sector, new_string,
+        },
         units::Units,
     },
     stream::SignalKDelta,
@@ -31,7 +34,7 @@ pub(crate) fn new(
         .build(&mut controls);
 
     new_numeric(ControlId::Gain, 0., 100.).build(&mut controls);
-    new_numeric(ControlId::Sea, 0., 100.).build(&mut controls);
+    new_auto(ControlId::Sea, 0., 100., HAS_AUTO_NOT_ADJUSTABLE).build(&mut controls);
     new_numeric(ControlId::Rain, 0., 100.).build(&mut controls);
     new_list(
         ControlId::InterferenceRejection,
