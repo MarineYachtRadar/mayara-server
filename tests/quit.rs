@@ -15,7 +15,9 @@ const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 ///
 /// `--parent` with our own pid keeps the server on the loopback interface and
 /// off mDNS, so a test run neither exposes a port to the network nor
-/// advertises itself, and orphans die with the test process.
+/// advertises itself, and orphans die with the test process. Only `--share`
+/// in `extra_args` opens the port to the network; `--no-mdns` with it still
+/// keeps the server from advertising itself.
 fn start_server(extra_args: &[&str]) -> (Child, u16) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_mayara-server"))
         .args(["--port", "0", "--parent", &std::process::id().to_string()])
