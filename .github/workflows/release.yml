@@ -188,10 +188,13 @@ jobs:
       contents: write
 
     steps:
-    - name: Download all artifacts
+    # Merged, as otherwise a lone artifact gets no directory of its own.
+    - name: Download the binaries
       uses: actions/download-artifact@v8
       with:
         path: artifacts
+        pattern: mayara-server-*
+        merge-multiple: true
 
     - name: List artifacts
       run: find artifacts -type f
@@ -203,8 +206,8 @@ jobs:
       run: |
         shopt -s nullglob
         binaries=(
-          artifacts/mayara-server-*-unknown-linux-musl/*.tar.gz
-          artifacts/mayara-server-windows/*.zip
+          artifacts/mayara-server-*-unknown-linux-musl.tar.gz
+          artifacts/mayara-server-*-pc-windows.zip
         )
         if [ ${#binaries[@]} -eq 0 ]; then
           echo "::error::No binary was built."
