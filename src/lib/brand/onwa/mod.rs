@@ -142,6 +142,7 @@ mod tests {
             interference_rejection: 0,
             noise_rejection: 0,
             sweep_timing: 0,
+            sampling_range: 0,
             transmit: false,
             zoom: false,
             sea_auto: false,

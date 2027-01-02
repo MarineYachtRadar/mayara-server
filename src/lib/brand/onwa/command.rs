@@ -125,6 +125,10 @@ impl CommandSender for Command {
                 self.send(&command("SWPTM", &cv.as_i32()?.to_string()))
                     .await
             }
+            ControlId::WeakEchoes => {
+                self.send(&command("SDRNG", &cv.as_i32()?.to_string()))
+                    .await
+            }
             ControlId::NoTransmitSector1 => {
                 if let (Ok(start), Ok(end)) = (cv.as_f64(), cv.end_as_f64()) {
                     self.send(&dead_sector_command(start, end)).await?;
@@ -196,5 +200,11 @@ mod tests {
             ["$ACAUT,OFF*", "$ACSEA,1013**"]
         );
         assert_eq!(sent(sea(Some(1.), None)).await, ["$ACSEA,1013**"]);
+    }
+
+    #[tokio::test]
+    async fn weak_echoes_is_the_radars_sampling_range() {
+        let cv = ControlValue::new(ControlId::WeakEchoes, json!(2));
+        assert_eq!(sent(cv).await, ["$SDRNG,2*"]);
     }
 }

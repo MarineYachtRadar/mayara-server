@@ -142,6 +142,7 @@ pub enum ControlId {
     RangeUnits,
     MainBangSuppression,
     SeaClutterCurve,
+    WeakEchoes,
     DisplayTiming,
     NoTransmitSector1,
     NoTransmitSector2,
@@ -299,6 +300,7 @@ impl ControlId {
             | ControlId::Ftc
             | ControlId::MainBangSuppression
             | ControlId::SeaClutterCurve
+            | ControlId::WeakEchoes
             | ControlId::DisplayTiming
             | ControlId::SpokeProcessing
             | ControlId::DopplerSpeedThreshold
@@ -381,6 +383,7 @@ impl ControlId {
             ControlId::RangeUnits => "Which unit system to use for range values",
             ControlId::MainBangSuppression => "Main bang suppression",
             ControlId::SeaClutterCurve => "Sea clutter curve",
+            ControlId::WeakEchoes => "How many of the weak echoes are shown",
             ControlId::DisplayTiming => "Display timing",
             ControlId::NoTransmitSector1 => "First no-transmit sector",
             ControlId::NoTransmitSector2 => "Second no-transmit sector",
@@ -494,6 +497,7 @@ impl ControlId {
             ControlId::ScanSpeed => "Scan speed",
             ControlId::Sea => "Sea clutter",
             ControlId::SeaClutterCurve => "Sea clutter curve",
+            ControlId::WeakEchoes => "Weak echoes",
             ControlId::SeaState => "Sea state",
             ControlId::SerialNumber => "Serial Number",
             ControlId::SideLobeSuppression => "Side lobe suppression",
@@ -591,6 +595,7 @@ impl ControlId {
             ControlId::Ftc => ControlDestination::Command,
             ControlId::MainBangSuppression => ControlDestination::Command,
             ControlId::SeaClutterCurve => ControlDestination::Command,
+            ControlId::WeakEchoes => ControlDestination::Command,
             ControlId::NoTransmitSector1 => ControlDestination::Command,
             ControlId::NoTransmitSector2 => ControlDestination::Command,
             ControlId::NoTransmitSector3 => ControlDestination::Command,

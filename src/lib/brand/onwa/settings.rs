@@ -46,6 +46,9 @@ pub(crate) fn new(
     new_list(ControlId::NoiseRejection, &["Off", "On"]).build(&mut controls);
     // The radar's "sweep timing"
     new_numeric(ControlId::DisplayTiming, 0., 100.).build(&mut controls);
+    // The radar's "sampling range", named for what it does on a KRA-1009: 0
+    // shows the most weak echoes and 2 the fewest
+    new_list(ControlId::WeakEchoes, &["Most", "Some", "Fewest"]).build(&mut controls);
 
     // The radar's "dead sector": tenths of a degree on the wire
     new_sector(ControlId::NoTransmitSector1, -180., 180.)
