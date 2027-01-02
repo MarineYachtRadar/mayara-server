@@ -309,6 +309,27 @@ mayara-server --nmea0183 -n udp:0.0.0.0:10110</code></pre>
         </table>
       </div>
 
+      <h3 id="cyclone">Cyclone</h3>
+      <p>
+        The Quantums have been run with Mayara; a Cyclone has not. Mayara has
+        never seen a Cyclone or a capture of one, and everything it does with
+        one is built from the software of a Raymarine chartplotter:
+      </p>
+      <ul>
+        <li>finding the radar and telling which Cyclone it is, with or without a camera;</li>
+        <li>its status: power, range, mode, gain, colour gain, sea and rain clutter, interference rejection;</li>
+        <li>its three modes, Harbor, Offshore and Bird;</li>
+        <li>its picture, which is finer than a Quantum's: the chartplotter's own simulator has 1024 spokes a turn with 926 samples each, where a Quantum has 250 spokes of up to 252. Mayara takes up to 2048 spokes of 1024 samples, as the radar says it sends, and passes them on as they are;</li>
+        <li><a href="#dual-range">dual range</a>.</li>
+      </ul>
+      <p>
+        Still to be confirmed on a radar is all of the above, and Doppler.
+        Beam sharpening, close target expansion and bird mode sensitivity are
+        not offered. If you have a Cyclone, a
+        <a href="https://github.com/MarineYachtRadar/mayara-server/blob/main/docs/capturing-traffic.md">capture</a>
+        is very welcome.
+      </p>
+
       <p>
         Only the <strong>Q24W</strong> was WiFi-only, and it is discontinued.
         The Q24C, the Quantum 2 Q24D and the Cyclones all have a RayNet socket

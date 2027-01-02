@@ -430,8 +430,15 @@ impl RaymarineReportReceiver {
         // socket (that is the collision this fixes); it stays socketless until
         // start_report_socket() supplies the shared one. The normal multicast
         // topology lets it open its own socket as usual.
+        // A radar that its beacon told to be a Cyclone is one from the
+        // start, and is sent the commands of one before it has said so.
+        let cyclone = located_as_cyclone(base_model, &info);
         let command_sender = if !replay {
-            Some(Command::new(info.clone(), base_model, unicast_mode))
+            let mut sender = Command::new(info.clone(), base_model, unicast_mode);
+            if cyclone {
+                sender.set_cyclone();
+            }
+            Some(sender)
         } else {
             None
         };
@@ -490,7 +497,7 @@ impl RaymarineReportReceiver {
             reported_unknown: HashMap::new(),
             features: FeatureFlags::default(),
             features_seen: false,
-            cyclone: false,
+            cyclone,
             capabilities_settled: false,
             status_reports_without_features: 0,
             first_status_without_features: None,
@@ -1400,6 +1407,14 @@ impl RaymarineReportReceiver {
     }
 }
 
+/// Whether the locator found this radar as a Cyclone, by the unit type in
+/// its beacon: it then gave it a picture that is sent as the radar gives
+/// it, with fewer spokes to a turn than it has angles, where a Quantum's is
+/// resampled.
+fn located_as_cyclone(base_model: BaseModel, info: &RadarInfo) -> bool {
+    base_model == BaseModel::Quantum && info.sparse_spokes && !info.has_picture()
+}
+
 /// Whether a sea clutter curve asked for now has to wait: the radar can be
 /// commanded and does not transmit, and so would ignore it.
 fn sea_clutter_curve_is_held(controls: &crate::radar::settings::SharedControls) -> bool {
@@ -1478,12 +1493,13 @@ pub(super) fn add_range_b(receiver: &mut RaymarineReportReceiver) -> bool {
         a.spoke_data_addr,
         a.report_addr,
         a.send_command_addr,
-        |id, tx| settings::new_range_b(id, tx, &receiver.args, base_model),
+        |id, tx| settings::new_range_b(id, tx, &receiver.args, base_model, a.has_picture()),
         // Both ranges come from one transmitter, with the same echoes
         a.doppler,
-        false,
+        // and are as coarse or as fine as each other
+        a.sparse_spokes && !a.has_picture(),
     );
-    if base_model == BaseModel::Quantum {
+    if a.has_picture() {
         info.set_picture(super::protocol::QUANTUM_PICTURE);
     }
     info.legacy_addr = a.legacy_addr;

@@ -73,7 +73,7 @@ impl RaymarineModel {
         (
             BaseModel::Quantum,
             true,
-            protocol::QUANTUM_MAX_SPOKE_LEN,
+            protocol::CYCLONE_MAX_SPOKE_LEN,
             true,
             name,
         )
@@ -262,6 +262,9 @@ type LinkId = u32;
 struct RadarState {
     model_name: Option<String>,
     model: BaseModel,
+    /// A Cyclone by its identity beacon, which has a finer picture than the
+    /// other radars of the Quantum family.
+    cyclone: bool,
 }
 
 /// Witness for "another controller is on the beacon group right now".
@@ -446,6 +449,7 @@ impl RaymarineLocator {
                     log::trace!("{}: data {:?}", from, data);
 
                     let model = info.model;
+                    let cyclone = info.cyclone;
                     let subtype = data.subtype;
 
                     match model {
@@ -479,6 +483,10 @@ impl RaymarineLocator {
                     let doppler = false; // Improved later when model is known better
 
                     let (spokes_per_revolution, max_spoke_len) = match model {
+                        BaseModel::Quantum if cyclone => (
+                            protocol::CYCLONE_SPOKES_PER_REVOLUTION as usize,
+                            protocol::CYCLONE_MAX_SPOKE_LEN,
+                        ),
                         BaseModel::Quantum => (
                             protocol::QUANTUM_SPOKES_PER_REVOLUTION as usize,
                             protocol::QUANTUM_MAX_SPOKE_LEN,
@@ -555,11 +563,21 @@ impl RaymarineLocator {
                         report_addr,
                         report_addr,
                         radar_send,
-                        |id, tx| settings::new(id, tx, &self.args, info.model),
+                        |id, tx| {
+                            if cyclone {
+                                settings::new_cyclone(id, tx, &self.args)
+                            } else {
+                                settings::new(id, tx, &self.args, info.model)
+                            }
+                        },
                         doppler,
-                        false,
+                        // A Cyclone's turn may have fewer spokes than the
+                        // angles its picture is given
+                        cyclone,
                     );
-                    if model == BaseModel::Quantum {
+                    // A Cyclone's own picture is as fine as the grid a
+                    // Quantum's is resampled onto.
+                    if model == BaseModel::Quantum && !cyclone {
                         location_info.set_picture(protocol::QUANTUM_PICTURE);
                     }
                     // Before the link_id identified it, a Raymarine was keyed
@@ -629,6 +647,7 @@ impl RaymarineLocator {
                                 RadarState {
                                     model_name: model_name.clone(),
                                     model,
+                                    cyclone: protocol::beacon56::is_cyclone(s),
                                 },
                             )
                             .is_none()
@@ -681,6 +700,7 @@ impl RaymarineLocator {
                                 RadarState {
                                     model_name: model_name.clone(),
                                     model,
+                                    cyclone: false,
                                 },
                             )
                             .is_none()
@@ -1709,9 +1729,9 @@ mod tests {
         }
     }
 
-    /// Every Cyclone pedestal the plotter's product table has is known; the
-    /// part numbers between them, which that table does not have, are not
-    /// taken for radars.
+    /// Every Cyclone pedestal the plotter's product table has is known, with
+    /// the room its spokes need; the part numbers between them, which that
+    /// table does not have, are not taken for radars.
     #[test]
     fn every_cyclone_pedestal_is_known() {
         for part in [
@@ -1722,9 +1742,82 @@ mod tests {
                 .unwrap_or_else(|| panic!("{part} must be a known part number"));
             assert_eq!(model.model, BaseModel::Quantum, "{part}");
             assert!(model.name.starts_with("Cyclone"), "{part}");
+            assert_eq!(
+                model.max_spoke_len,
+                protocol::CYCLONE_MAX_SPOKE_LEN,
+                "{part}"
+            );
         }
         for part in ["E70619", "E70628", "E70629", "E70630", "E70631", "E70634"] {
             assert!(RaymarineModel::try_into(part).is_none(), "{part}");
+        }
+        for (part, max_spoke_len) in [("E70210", 252), ("E70344", 252), ("E70498", 252)] {
+            let model = RaymarineModel::try_into(part).unwrap();
+            assert_eq!(model.max_spoke_len, max_spoke_len, "{part}");
+        }
+    }
+
+    /// A Cyclone, known by the unit type in its identity beacon, is given a
+    /// picture of its own size, sent as the radar gives it. A Quantum keeps
+    /// its 250 spokes of 252 samples, resampled for clients.
+    #[test]
+    fn a_cyclone_is_located_with_a_finer_picture_than_a_quantum() {
+        use crate::radar::settings::ControlId;
+
+        // The beacons of a Quantum from MarineYachtRadar/mayara-server#701;
+        // those of the Cyclones differ in the unit type alone, which no
+        // capture shows.
+        const BEACON_56: [u8; 56] = [
+            0x01, 0x00, 0x00, 0x00, 0x4C, 0x00, 0x00, 0x00, 0x37, 0x39, 0x82, 0xCB, 0xA2, 0x00,
+            0x00, 0x00, 0x9B, 0x00, 0xA8, 0xC0, 0x51, 0x75, 0x61, 0x6E, 0x74, 0x75, 0x6D, 0x52,
+            0x61, 0x64, 0x61, 0x72, 0x00, 0x00, 0x00, 0x00, 0xA5, 0xA5, 0xA5, 0xA5, 0xE4, 0x7F,
+            0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0xA5, 0xA5, 0xA5, 0xA5, 0x02, 0x00, 0x00, 0x00,
+        ];
+        const BEACON_36: [u8; 36] = [
+            0x00, 0x00, 0x00, 0x00, 0x37, 0x39, 0x82, 0xCB, 0x28, 0x00, 0x00, 0x00, 0x03, 0x00,
+            0x64, 0x00, 0x06, 0x08, 0x10, 0x00, 0x01, 0x9B, 0x01, 0xE8, 0x0E, 0x0A, 0x0A, 0x00,
+            0x42, 0x07, 0x12, 0xC6, 0x0F, 0x0A, 0x00, 0x00,
+        ];
+        const SRC: Ipv4Addr = Ipv4Addr::new(198, 18, 7, 66);
+
+        let locate = |subtype: u32| {
+            let args = Cli::parse_from(["mayara-server"]);
+            let mut locator = RaymarineLocator::new(args);
+            let mut identity = BEACON_56;
+            identity[4..8].copy_from_slice(&subtype.to_le_bytes());
+            locator.process_beacon_56_report(&identity, &SRC).unwrap();
+            let (info, model) = locator
+                .process_beacon_36_report(&BEACON_36, &SRC, &SRC, &SharedRadars::new())
+                .unwrap()
+                .expect("radar should be created");
+            assert_eq!(model, BaseModel::Quantum);
+            info
+        };
+
+        for subtype in protocol::beacon56::CYCLONE_FIRST..=protocol::beacon56::CYCLONE_LAST {
+            let info = locate(subtype);
+            assert_eq!(info.spokes_per_revolution, 2048, "{subtype:#x}");
+            assert_eq!(info.max_spoke_len, 1024, "{subtype:#x}");
+            assert_eq!(info.picture_spokes(), 2048, "{subtype:#x}");
+            assert_eq!(info.picture_spoke_len(), 1024, "{subtype:#x}");
+            assert!(!info.has_picture(), "{subtype:#x}");
+            // Its turn may have half the spokes, which a client fills in
+            assert!(info.sparse_spokes, "{subtype:#x}");
+            assert!(info.controls.get(&ControlId::SpokeProcessing).is_some());
+            assert!(info.controls.get(&ControlId::ImageResolution).is_none());
+        }
+
+        for subtype in [
+            protocol::beacon56::QUANTUM,
+            protocol::beacon56::QUANTUM_ALT,
+            protocol::beacon56::QUANTUM_WIFI,
+        ] {
+            let info = locate(subtype);
+            assert_eq!(info.spokes_per_revolution, 250, "{subtype:#x}");
+            assert_eq!(info.max_spoke_len, 252, "{subtype:#x}");
+            assert!(info.has_picture(), "{subtype:#x}");
+            assert_eq!(info.picture_spokes(), 2000, "{subtype:#x}");
+            assert!(info.controls.get(&ControlId::ImageResolution).is_some());
         }
     }
 

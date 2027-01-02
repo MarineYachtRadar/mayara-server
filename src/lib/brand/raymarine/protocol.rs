@@ -4,7 +4,8 @@
 //!
 //! - **Quantum** (FMCW solid-state): Q24, Q24C, Q24D, Cyclone series.
 //!   Message IDs in the `0x2800xx` range, 250 spokes/revolution,
-//!   up to 252 samples per spoke.
+//!   up to 252 samples per spoke; a Cyclone says how many spokes its turn
+//!   has, 1024 where seen, with up to 1024 samples.
 //!
 //! - **RD** (magnetron): RD418/424 HD/D, Magnum, Open Array.
 //!   Message IDs in the `0x0100xx` / `0x0188xx` range, 2048
@@ -109,13 +110,18 @@ pub(crate) mod beacon56 {
     pub(crate) const CYCLONE_FIRST: u32 = 0x7d;
     pub(crate) const CYCLONE_LAST: u32 = 0x86;
 
+    /// Whether this identity subtype is a Cyclone.
+    pub(crate) fn is_cyclone(subtype: u32) -> bool {
+        (CYCLONE_FIRST..=CYCLONE_LAST).contains(&subtype)
+    }
+
     /// Whether this identity subtype is a radar of the Quantum family, which
     /// includes the Cyclones: one protocol, one command dialect.
     pub(crate) fn is_quantum_family(subtype: u32) -> bool {
         matches!(
             subtype,
             QUANTUM | QUANTUM_ALT | QUANTUM_WIFI | QUANTUM_JOHNSON | QUANTUM_FLIR
-        ) || (CYCLONE_FIRST..=CYCLONE_LAST).contains(&subtype)
+        ) || is_cyclone(subtype)
     }
     /// RD (magnetron) radar identity.
     pub(crate) const RD: u32 = 0x01;
@@ -384,6 +390,23 @@ pub(crate) const RD_SPOKES_PER_REVOLUTION: u16 = 2048;
 
 /// Quantum: maximum 252 samples per spoke.
 pub(crate) const QUANTUM_MAX_SPOKE_LEN: usize = 252;
+
+/// Cyclone: the angles mayara's picture of a Cyclone has.
+///
+/// A Cyclone says in each spoke how many spokes its turn has, and the number
+/// is not known to be fixed: the 7168 spokes of a Cyclone built into Axiom
+/// v4.09.167 for its simulator (`RADAR_SIM_DATA::CycloneRadarSimData1` and
+/// `2` in libSystemFunctions) all say 1024, and no capture of a radar shows
+/// any other. 2048 is what the plotter takes a spoke that says none to mean
+/// (`PPIRenderer::OnReceivedSpokes`) and the width of the picture it draws
+/// into, so it is the most a turn is taken to have; a turn of fewer is
+/// spread over these angles.
+pub(crate) const CYCLONE_SPOKES_PER_REVOLUTION: u16 = 2048;
+
+/// Cyclone: maximum 1024 samples per spoke, the room the plotter has for an
+/// unpacked spoke (`CRadarSpokes::AddQuantumSpoke`@0x1e55e84). The spokes of
+/// its simulator have 926.
+pub(crate) const CYCLONE_MAX_SPOKE_LEN: usize = 1024;
 
 /// mayara's finest grid for a Quantum, as fine as the plotter's 2048 × 1024.
 /// Every grid is a whole multiple of the 250 spokes and 252 samples, so each

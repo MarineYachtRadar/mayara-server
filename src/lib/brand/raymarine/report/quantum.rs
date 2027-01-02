@@ -2,7 +2,8 @@ use deku::DekuRead;
 
 use crate::brand::raymarine::command::Command;
 use crate::brand::raymarine::protocol::{
-    DOPPLER_MODE_APPROACHING, DOPPLER_MODE_BOTH, DOPPLER_MODE_RECEDING, mode_of_cyclone_preset,
+    DOPPLER_MODE_APPROACHING, DOPPLER_MODE_BOTH, DOPPLER_MODE_RECEDING,
+    QUANTUM_SPOKES_PER_REVOLUTION, mode_of_cyclone_preset,
 };
 use crate::brand::raymarine::report::{LookupDoppler, WireToLegendTable, wire_to_legend};
 use crate::brand::raymarine::{RaymarineModel, hd_to_pixel_values, settings};
@@ -61,18 +62,29 @@ pub(crate) fn process_frame(receiver: &mut RaymarineReportReceiver, data: &[u8])
         }
     };
     log::trace!("{}: FrameHeader {:?}", receiver.common.key, header);
-    let nspokes = header.num_spokes;
     let returns_per_range = header.returns_per_range as u32;
     let returns_per_line = header.scan_len as u32;
-    // Rotate image 180 degrees to get our "0 = up" view
-    let azimuth = (header.azimuth + receiver.common.info.spokes_per_revolution / 2)
-        % receiver.common.info.spokes_per_revolution as SpokeBearing;
-
-    if nspokes != receiver.common.info.spokes_per_revolution {
+    let Some(azimuth) = frame_azimuth(
+        receiver.common.info.spokes_per_revolution,
+        header.num_spokes,
+        header.azimuth,
+    ) else {
         log::warn!(
-            "{}: Invalid spokes per revolution {}",
+            "{}: Invalid spokes per revolution {} or azimuth {}",
             receiver.common.key,
-            nspokes
+            header.num_spokes,
+            header.azimuth
+        );
+        return;
+    };
+    // A Quantum's spokes are taken at the length they say, as they were
+    // before a Cyclone's were bounded.
+    let bounded = receiver.common.info.spokes_per_revolution != QUANTUM_SPOKES_PER_REVOLUTION;
+    if bounded && header.scan_len > receiver.common.info.max_spoke_len {
+        log::warn!(
+            "{}: Invalid spoke length {}",
+            receiver.common.key,
+            header.scan_len
         );
         return;
     }
@@ -146,6 +158,40 @@ pub(crate) fn process_frame(receiver: &mut RaymarineReportReceiver, data: &[u8])
     common.send_spoke_message();
 }
 
+/// The angle in a picture of `picture_spokes` angles of the spoke at
+/// `azimuth` of a turn the frame says has `frame_spokes`, `None` for a frame
+/// that cannot be placed.
+///
+/// A Quantum's turn has 250 spokes, in every capture, and so has its
+/// picture: a frame that says otherwise is not a Quantum's. A Cyclone's
+/// picture is as fine as its turn may get. How many spokes the turn has is
+/// taken from each frame, as the plotter takes it
+/// (`CRadarSpokes::AddQuantumSpoke`@0x1e55e84 in Axiom v4.09.167
+/// libSystemFunctions hands the number on with the spoke, and
+/// `PPIRenderer::OnReceivedSpokes` takes none to mean 2048), and the spoke
+/// is put at the angle of the picture it points to.
+///
+/// The picture is turned half round, to have the bow at the top.
+fn frame_azimuth(picture_spokes: u16, frame_spokes: u16, azimuth: u16) -> Option<SpokeBearing> {
+    if picture_spokes == QUANTUM_SPOKES_PER_REVOLUTION {
+        if frame_spokes != picture_spokes {
+            return None;
+        }
+        let angle =
+            (u32::from(azimuth) + u32::from(picture_spokes) / 2) % u32::from(picture_spokes);
+        return Some(angle as SpokeBearing);
+    }
+    let frame_spokes = match frame_spokes {
+        0 => picture_spokes,
+        n => n,
+    };
+    if frame_spokes > picture_spokes || azimuth >= frame_spokes {
+        return None;
+    }
+    let angle = u32::from(azimuth) * u32::from(picture_spokes) / u32::from(frame_spokes);
+    Some(((angle + u32::from(picture_spokes) / 2) % u32::from(picture_spokes)) as SpokeBearing)
+}
+
 /// Whether a spoke is of range B, the short range of a Cyclone in dual
 /// range, from the channel in its frame header.
 ///
@@ -177,7 +223,9 @@ fn process_spoke(
 ) -> GenericSpoke {
     let mut unpacked_data: Vec<u8> = Vec::with_capacity(1024);
     let mut src_offset: usize = 0;
-    while src_offset < spoke.len() {
+    // What is past the length the frame gives is cut off below, so it is not
+    // unpacked either.
+    while src_offset < spoke.len() && unpacked_data.len() < returns_per_line {
         if spoke[src_offset] != 0x5c {
             let pixel = spoke[src_offset] as usize;
             unpacked_data.push(wire_to_legend[doppler][pixel]);
@@ -1101,16 +1149,16 @@ mod tests {
     use super::{
         CYCLONE_STATUS_REPORT_LENGTH, CycloneRange, CycloneStatusReport, FRAME_HEADER_LENGTH,
         FrameHeader, SELF_TEST_ITEM_COUNT, SELF_TEST_LAYOUT, STATUS_REPORT_LENGTH, SelfTestKind,
-        Status, StatusReport, TargetStatus, decode_target, frame_is_of_range_b, item_is_failing,
-        process_cyclone_status_report, process_frame, process_info_report, process_spoke,
-        spoke_range, status_to_power,
+        Status, StatusReport, TargetStatus, decode_target, frame_azimuth, frame_is_of_range_b,
+        item_is_failing, process_cyclone_status_report, process_frame, process_info_report,
+        process_spoke, spoke_range, status_to_power,
     };
     use crate::brand::raymarine::BaseModel;
     use crate::brand::raymarine::protocol::{
-        CYCLONE_PRESETS, FEATURE_CYCLONE, FEATURE_DUAL_RANGE_SCANNER,
-        FEATURE_NO_DUAL_RANGE_RESTRICTIONS, FEATURE_QUANTUM, MSG_CYCLONE_STATUS,
-        MSG_QUANTUM_TARGET_STATUS, QUANTUM_TARGET_STATUS_LENGTH, cyclone_preset_of_mode,
-        mode_of_cyclone_preset,
+        CYCLONE_MAX_SPOKE_LEN, CYCLONE_PRESETS, CYCLONE_SPOKES_PER_REVOLUTION, FEATURE_CYCLONE,
+        FEATURE_DUAL_RANGE_SCANNER, FEATURE_NO_DUAL_RANGE_RESTRICTIONS, FEATURE_QUANTUM,
+        MSG_CYCLONE_STATUS, MSG_QUANTUM_TARGET_STATUS, QUANTUM_TARGET_STATUS_LENGTH,
+        cyclone_preset_of_mode, mode_of_cyclone_preset,
     };
     use crate::brand::raymarine::report::tests::{
         STANDBY_POWER, TRANSMIT_POWER, ask_range as ask, commanded, commands_sent, info_report,
@@ -1610,6 +1658,186 @@ mod tests {
         let a = broadcast(&mut rx);
         assert!(a.len() > 100, "{}", a.len());
         assert!(a.iter().all(|(angle, _)| angle % 4 != 3));
+    }
+
+    /// A spoke of a Cyclone as Axiom v4.09.167 has it for its simulator, in
+    /// `RADAR_SIM_DATA::CycloneRadarSimData1` of libSystemFunctions: spoke
+    /// 601 of a turn of 1024, with 926 samples, all of them zero. The 7168
+    /// spokes there all have these numbers.
+    const CYCLONE_SIMULATOR_FRAME: [u8; 32] = [
+        0x03, 0x00, 0x28, 0x00, 0x85, 0x81, 0x01, 0x01, 0x9e, 0x03, 0x00, 0x04, 0x08, 0x00, 0xcf,
+        0x01, 0x59, 0x02, 0x0c, 0x00, 0x5c, 0xff, 0x00, 0x5c, 0xff, 0x00, 0x5c, 0xff, 0x00, 0x5c,
+        0xa1, 0x00,
+    ];
+
+    /// A frame of a Cyclone with one spoke of `samples` samples at this
+    /// azimuth of a turn the frame says has `spokes`, scaled as the
+    /// simulator's are: two samples to each return of the range.
+    fn cyclone_frame(spokes: u16, azimuth: u16, samples: u16) -> Vec<u8> {
+        let mut frame = CYCLONE_SIMULATOR_FRAME[..20].to_vec();
+        frame[8..10].copy_from_slice(&samples.to_le_bytes());
+        frame[10..12].copy_from_slice(&spokes.to_le_bytes());
+        frame[14..16].copy_from_slice(&(samples / 2).to_le_bytes());
+        frame[16..18].copy_from_slice(&azimuth.to_le_bytes());
+        let mut left = samples;
+        while left > 0 {
+            let run = left.min(255);
+            frame.extend([0x5c, run as u8, 0x40]);
+            left -= run;
+        }
+        let data_len = (frame.len() - FRAME_HEADER_LENGTH) as u16;
+        frame[18..20].copy_from_slice(&data_len.to_le_bytes());
+        frame
+    }
+
+    /// The (angle, samples) of every spoke a radar has broadcast.
+    fn broadcast_lengths(
+        rx: &mut tokio::sync::broadcast::Receiver<bytes::Bytes>,
+    ) -> Vec<(u32, usize)> {
+        let mut spokes = Vec::new();
+        while let Ok(bytes) = rx.try_recv() {
+            let message = RadarMessage::parse_from_bytes(&bytes).unwrap();
+            spokes.extend(message.spokes.iter().map(|s| (s.angle, s.data.len())));
+        }
+        spokes
+    }
+
+    /// A Cyclone located as one, with the picture the locator gives it.
+    fn located_cyclone_picture() -> RaymarineReportReceiver {
+        let receiver = cyclone(0);
+        assert_eq!(
+            receiver.common.info.spokes_per_revolution,
+            CYCLONE_SPOKES_PER_REVOLUTION
+        );
+        assert_eq!(
+            receiver.common.info.max_spoke_len as usize,
+            CYCLONE_MAX_SPOKE_LEN
+        );
+        receiver
+    }
+
+    /// A Quantum's turn has 250 spokes and a frame that says otherwise is
+    /// dropped, as it was. A Cyclone's frame says how many its turn has, and
+    /// its spoke is put at the angle of the 2048 it points to.
+    #[test]
+    fn a_spoke_is_placed_by_the_spokes_its_frame_says_the_turn_has() {
+        // Quantum
+        assert_eq!(frame_azimuth(250, 250, 0), Some(125));
+        assert_eq!(frame_azimuth(250, 250, 125), Some(0));
+        assert_eq!(frame_azimuth(250, 250, 249), Some(124));
+        assert_eq!(frame_azimuth(250, 250, 300), Some(175), "as before");
+        assert_eq!(frame_azimuth(250, 250, u16::MAX), Some(160), "no overflow");
+        assert_eq!(frame_azimuth(250, 249, 0), None);
+        assert_eq!(frame_azimuth(250, 0, 0), None);
+        assert_eq!(frame_azimuth(250, 1024, 0), None);
+
+        // Cyclone
+        let picture = CYCLONE_SPOKES_PER_REVOLUTION;
+        assert_eq!(frame_azimuth(picture, 1024, 0), Some(1024));
+        assert_eq!(frame_azimuth(picture, 1024, 512), Some(0));
+        assert_eq!(frame_azimuth(picture, 1024, 601), Some(178));
+        assert_eq!(frame_azimuth(picture, 1024, 1023), Some(1022));
+        assert_eq!(frame_azimuth(picture, 2048, 5), Some(1029));
+        assert_eq!(frame_azimuth(picture, 2048, 2047), Some(1023));
+        assert_eq!(frame_azimuth(picture, 0, 5), Some(1029), "none is 2048");
+        assert_eq!(frame_azimuth(picture, 250, 249), Some(1015));
+        assert_eq!(frame_azimuth(picture, 1, 0), Some(1024));
+        assert_eq!(frame_azimuth(picture, 1024, 1024), None, "past the turn");
+        assert_eq!(
+            frame_azimuth(picture, 2049, 0),
+            None,
+            "finer than the picture"
+        );
+        assert_eq!(frame_azimuth(picture, 4096, 0), None);
+        assert_eq!(frame_azimuth(picture, u16::MAX, u16::MAX - 1), None);
+    }
+
+    /// The spokes of the plotter's simulator make a picture: each of the 1024
+    /// of a turn is sent, at every other angle, with its 926 samples.
+    #[tokio::test]
+    async fn a_turn_of_a_cyclone_is_sent_as_the_radar_gives_it() {
+        let mut receiver = located_cyclone_picture();
+        let mut rx = receiver.common.info.message_tx.subscribe();
+
+        // Twice round, for the last batch of the first turn to be sent
+        let mut spokes = Vec::new();
+        for azimuth in (0..1024u16).chain(0..1024) {
+            let mut frame = CYCLONE_SIMULATOR_FRAME;
+            frame[16..18].copy_from_slice(&azimuth.to_le_bytes());
+            process_frame(&mut receiver, &frame);
+            spokes.extend(broadcast_lengths(&mut rx));
+        }
+        assert!(spokes.len() >= 1024, "{}", spokes.len());
+        assert!(spokes.iter().all(|&(angle, _)| angle % 2 == 0));
+        assert!(spokes.iter().all(|&(_, samples)| samples == 926));
+        let angles: std::collections::HashSet<u32> = spokes.iter().map(|s| s.0).collect();
+        assert_eq!(angles.len(), 1024);
+        // Spoke 601 of the simulator, half a turn on
+        assert!(angles.contains(&178));
+    }
+
+    /// A Cyclone's spoke may be as long as the plotter has room for, 1024
+    /// samples, and its turn may have as many spokes as the picture has
+    /// angles. A frame that says more of either is dropped.
+    #[tokio::test]
+    async fn a_cyclone_frame_is_held_to_what_the_picture_has_room_for() {
+        let mut receiver = located_cyclone_picture();
+        let mut rx = receiver.common.info.message_tx.subscribe();
+        let mut sent = |receiver: &mut RaymarineReportReceiver, frame: Vec<u8>, past: u16| {
+            // Twice over the start of a turn: the second time round sends
+            // what the first left
+            for azimuth in (0..64u16).chain(0..64) {
+                let mut frame = frame.clone();
+                frame[16..18].copy_from_slice(&(azimuth + past).to_le_bytes());
+                process_frame(receiver, &frame);
+            }
+            broadcast_lengths(&mut rx)
+        };
+
+        for (spokes, samples) in [(1024, 253), (1024, 1024), (2048, 1024), (512, 64), (0, 926)] {
+            // With them comes what the frames before left unsent
+            let spokes_sent = sent(&mut receiver, cyclone_frame(spokes, 0, samples), 0);
+            assert!(
+                spokes_sent.iter().any(|&(_, len)| len == samples as usize),
+                "{spokes} spokes of {samples}: {spokes_sent:?}"
+            );
+        }
+        for (spokes, samples) in [(1024, 1025), (1024, 2000), (2049, 926), (u16::MAX, 926)] {
+            let spokes_sent = sent(&mut receiver, cyclone_frame(spokes, 0, samples), 0);
+            assert!(spokes_sent.is_empty(), "{spokes} spokes of {samples}");
+        }
+        // Azimuths past the turn the frame says they are of
+        let spokes_sent = sent(&mut receiver, cyclone_frame(1024, 0, 926), 1024);
+        assert!(spokes_sent.is_empty());
+    }
+
+    /// The second range of a Cyclone has the picture of the first.
+    #[tokio::test]
+    async fn range_b_of_a_cyclone_has_the_picture_of_range_a() {
+        let mut receiver = located_cyclone(Some("A"), DUAL_RANGE_CYCLONE_FEATURES, 1);
+        receiver.common.info.sparse_spokes = true;
+        assert!(add_range_b(&mut receiver));
+        process_cyclone_status_report(&mut receiver, &cyclone_status_report(1));
+
+        let info = &receiver.range_b.as_ref().unwrap().common.info;
+        assert_eq!(info.spokes_per_revolution, CYCLONE_SPOKES_PER_REVOLUTION);
+        assert_eq!(info.max_spoke_len as usize, CYCLONE_MAX_SPOKE_LEN);
+        assert!(info.sparse_spokes);
+        assert!(!info.has_picture());
+        assert!(info.controls.get(&ControlId::ImageResolution).is_none());
+
+        let range_b = receiver.range_b.as_ref().unwrap();
+        let mut rx_b = range_b.common.info.message_tx.subscribe();
+        let mut spokes = Vec::new();
+        for azimuth in (0..1024u16).chain(0..1024) {
+            let mut frame = CYCLONE_SIMULATOR_FRAME;
+            frame[13] = 1;
+            frame[16..18].copy_from_slice(&azimuth.to_le_bytes());
+            process_frame(&mut receiver, &frame);
+            spokes.extend(broadcast_lengths(&mut rx_b));
+        }
+        assert!(spokes.len() >= 1024, "{}", spokes.len());
+        assert!(spokes.iter().all(|&(_, samples)| samples == 926));
     }
 
     async fn range_b_request_is_refused(receiver: &RaymarineReportReceiver, index: usize) -> bool {
@@ -2178,6 +2406,43 @@ mod tests {
             commands_sent(&radar),
             [vec![0x12, 0x03, 0x28, 0x00, 1, 1, 0, 0]]
         );
+    }
+
+    /// A radar that its beacon told to be a Cyclone is commanded as one
+    /// before it has sent a features or a status report; a Quantum is not.
+    #[tokio::test]
+    async fn a_cyclone_known_by_its_beacon_is_commanded_as_one_from_the_start() {
+        use crate::Cli;
+        use crate::brand::raymarine::{ExternalControllerWitness, settings};
+        use clap::Parser;
+        use std::sync::Arc;
+
+        let located = |cyclone: bool| {
+            let args = Cli::parse_from(["mayara-server", "--replay"]);
+            let mut info =
+                crate::radar::ui_strings::radar_info(crate::Brand::Raymarine, &args, |id, tx| {
+                    if cyclone {
+                        settings::new_cyclone(id, tx, &args)
+                    } else {
+                        settings::new(id, tx, &args, BaseModel::Quantum)
+                    }
+                });
+            info.sparse_spokes = cyclone;
+            if !cyclone {
+                info.set_picture(crate::brand::raymarine::protocol::QUANTUM_PICTURE);
+            }
+            RaymarineReportReceiver::new(
+                &args,
+                info,
+                crate::radar::SharedRadars::new(),
+                BaseModel::Quantum,
+                Arc::new(ExternalControllerWitness::default()),
+                Arc::new(crate::brand::raymarine::DualRangeRadars::default()),
+            )
+        };
+        assert!(located(true).cyclone);
+        assert!(!located(false).cyclone);
+        assert!(!test_receiver_of(BaseModel::Quantum, false).cyclone);
     }
 
     /// A Quantum keeps the modes it has.
