@@ -254,6 +254,7 @@ const RDANT_INTERFERENCE: usize = 49;
 const RDANT_NOISE: usize = 50;
 const RDANT_TUNE_MANUAL: usize = 51;
 const RDANT_SAMPLING_RANGE: usize = 52;
+const RDANT_MAIN_BANG: usize = 53;
 const RDANT_SWEEP_TIMING: usize = 56;
 const RDANT_TRANSMIT: usize = 58;
 const RDANT_ZOOM: usize = 61;
@@ -279,6 +280,7 @@ pub(crate) struct State {
     pub(crate) noise_rejection: u8,
     pub(crate) sweep_timing: u16,
     pub(crate) sampling_range: u8,
+    pub(crate) main_bang_suppression: u8,
     pub(crate) transmit: bool,
     pub(crate) zoom: bool,
     pub(crate) sea_auto: bool,
@@ -313,6 +315,7 @@ pub(crate) fn parse_state(data: &[u8]) -> Option<State> {
         noise_rejection: b[RDANT_NOISE],
         sweep_timing: u16_at(RDANT_SWEEP_TIMING),
         sampling_range: b[RDANT_SAMPLING_RANGE],
+        main_bang_suppression: b[RDANT_MAIN_BANG],
         transmit: b[RDANT_TRANSMIT] != 0,
         zoom: b[RDANT_ZOOM] != 0,
         sea_auto: b[RDANT_SEA_AUTO] != 0,
@@ -417,6 +420,7 @@ mod tests {
         assert_eq!(state.noise_rejection, 0);
         assert_eq!(state.sweep_timing, 35);
         assert_eq!(state.sampling_range, 1);
+        assert_eq!(state.main_bang_suppression, 0);
         assert!(state.transmit);
         assert!(!state.zoom);
         assert!(!state.sea_auto);

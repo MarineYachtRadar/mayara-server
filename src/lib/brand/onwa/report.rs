@@ -28,6 +28,9 @@ pub(crate) struct OnwaReportReceiver {
     range_index: Option<u8>,
     /// A chartplotter's zoom mode, which a spoke does not tell either.
     zoom: bool,
+    /// Pixels to blank at the centre: a KRA-1009 keeps the setting but sends
+    /// its main bang all the same.
+    main_bang_pixels: usize,
     prev_angle: Option<u16>,
     warmup: Warmup,
 }
@@ -107,6 +110,7 @@ impl OnwaReportReceiver {
             command_sender,
             range_index: None,
             zoom: false,
+            main_bang_pixels: 0,
             prev_angle: None,
             warmup: Warmup::default(),
         }
@@ -213,11 +217,13 @@ impl OnwaReportReceiver {
         // The strongest of the samples that make one pixel, so that a small
         // echo stays
         let samples_per_pixel = if self.zoom { ZOOM_SAMPLES } else { 1 };
-        let pixels = spoke
+        let mut pixels: Vec<u8> = spoke
             .samples
             .chunks(samples_per_pixel)
             .map(|samples| samples.iter().max().unwrap_or(&0) >> 1)
             .collect();
+        let main_bang = self.main_bang_pixels.min(pixels.len());
+        pixels[..main_bang].fill(0);
 
         // The radar knows no heading; the spoke takes the navigation heading.
         self.common.new_spoke_message();
@@ -283,6 +289,12 @@ impl OnwaReportReceiver {
             Some(state.tune_auto),
         );
         let _ = controls.set(&ControlId::WeakEchoes, state.sampling_range as f64, None);
+        self.main_bang_pixels = state.main_bang_suppression as usize;
+        let _ = controls.set(
+            &ControlId::MainBangSuppression,
+            state.main_bang_suppression as f64,
+            None,
+        );
         // Its level is in the gains report
         let _ = controls.set_auto_state(&ControlId::Sea, state.sea_auto);
         let (start, end) = state.dead_sector;
@@ -431,6 +443,31 @@ mod tests {
         assert_eq!(offered.len(), 17);
     }
 
+    /// The pixels up to the level set are blank, and the next one is not.
+    #[test]
+    fn main_bang_suppression_blanks_the_centre() {
+        use crate::protos::RadarMessage::RadarMessage;
+        use protobuf::Message;
+
+        const SPOKE_BYTES: usize = 1000;
+        const HEADER: usize = 4;
+        let mut receiver = receiver();
+        receiver.common.set_spoke_batch_threshold(0);
+        let mut picture = receiver.common.info.message_tx.subscribe();
+        receiver.process_reply(b"#ACMD,$RDACK,$TXRNG,3*\r\n");
+        for (angle, suppressed) in [(10u16, 0), (11, 12), (12, 255)] {
+            receiver.main_bang_pixels = suppressed;
+            let mut spoke = vec![200; SPOKE_BYTES];
+            spoke[..HEADER].fill(0);
+            spoke[..2].copy_from_slice(&angle.to_le_bytes());
+            receiver.process_spoke(&spoke);
+            let message = RadarMessage::parse_from_bytes(&picture.try_recv().unwrap()).unwrap();
+            let data = &message.spokes[0].data;
+            assert_eq!(data.len(), SPOKE_LEN);
+            assert_eq!(data.iter().position(|&p| p > 0), Some(suppressed));
+        }
+    }
+
     /// A chartplotter's zoom mode spreads the selected range over twice as
     /// many samples. An echo halfway the range stays halfway the picture.
     #[test]
@@ -535,6 +572,7 @@ mod tests {
             noise_rejection: 0,
             sweep_timing: 0,
             sampling_range: 0,
+            main_bang_suppression: 0,
             zoom: false,
             sea_auto: false,
             tune_auto: true,

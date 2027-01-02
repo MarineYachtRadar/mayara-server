@@ -134,6 +134,10 @@ impl CommandSender for Command {
                 self.send(&command("SWPTM", &cv.as_i32()?.to_string()))
                     .await
             }
+            ControlId::MainBangSuppression => {
+                self.send(&command("MBSLV", &cv.as_i32()?.to_string()))
+                    .await
+            }
             ControlId::WeakEchoes => {
                 self.send(&command("SDRNG", &cv.as_i32()?.to_string()))
                     .await
@@ -250,5 +254,11 @@ mod tests {
         cv.end_value = Some(170.8);
         assert_eq!(sent(cv.clone()).await, ["$DEAZN,3550,1758*"]);
         assert_eq!(sent_when_aligned(cv, -10.).await, ["$DEAZN,50,1758*"]);
+    }
+
+    #[tokio::test]
+    async fn main_bang_suppression_goes_to_the_radar() {
+        let cv = ControlValue::new(ControlId::MainBangSuppression, json!(12));
+        assert_eq!(sent(cv).await, ["$MBSLV,12*"]);
     }
 }
