@@ -290,6 +290,27 @@ struct RaymarineLocator {
     /// When a Quantum's address beacon relayed by another device was first
     /// seen.
     quantum_relayed_since: HashMap<LinkId, Instant>,
+    dual_range: Arc<DualRangeRadars>,
+}
+
+/// The HD radars that said they have a second range, by hardware id.
+///
+/// A radar is found by its beacon, and a beacon does not tell. The radar's
+/// receiver learns it from the features report while it holds the radar back,
+/// notes it here and forgets the radar. The next beacon, about a second
+/// later, then registers the radar as range A, to which the receiver adds
+/// range B.
+#[derive(Default)]
+pub(crate) struct DualRangeRadars(Mutex<HashSet<String>>);
+
+impl DualRangeRadars {
+    pub(crate) fn note(&self, hardware_id: &str) {
+        self.0.lock().unwrap().insert(hardware_id.to_string());
+    }
+
+    fn contains(&self, hardware_id: &str) -> bool {
+        self.0.lock().unwrap().contains(hardware_id)
+    }
 }
 
 /// How long a Quantum's address beacon relayed by another device waits for
@@ -306,6 +327,7 @@ impl RaymarineLocator {
             reported_unknown_subtypes: HashSet::new(),
             quantum_direct: HashSet::new(),
             quantum_relayed_since: HashMap::new(),
+            dual_range: Arc::new(DualRangeRadars::default()),
         }
     }
 
@@ -495,13 +517,26 @@ impl RaymarineLocator {
                     // distinguishes one radar from another.
                     let hardware_id = format!("{:08x}", link_id);
 
+                    // Range A of a radar that has said it has two ranges.
+                    // That it has is remembered for this run, and from one
+                    // run to the next by the settings saved for its range A.
+                    let dual = (model == BaseModel::RD).then_some("A").filter(|a| {
+                        self.dual_range.contains(&hardware_id)
+                            || radars.has_saved_settings(&crate::radar::radar_key_of(
+                                Brand::Raymarine,
+                                Some(hardware_id.as_str()),
+                                Some(a),
+                                &radar_send,
+                            ))
+                    });
+
                     let mut location_info: RadarInfo = RadarInfo::new(
                         radars,
                         &self.args,
                         Brand::Raymarine,
                         None,
                         Some(hardware_id.as_str()),
-                        None,
+                        dual,
                         0,
                         spokes_per_revolution,
                         max_spoke_len,
@@ -692,6 +727,16 @@ impl RaymarineLocator {
         Ok(())
     }
 
+    /// Whether this is a radar that its receiver forgot in this run, for its
+    /// next beacon to find it with two ranges. Not one that is known to have
+    /// two ranges from the settings saved for it alone: that can be another
+    /// radar than the one the locator had found.
+    fn forgot_to_find_anew(&self, info: &RadarInfo) -> bool {
+        info.hardware_id
+            .as_deref()
+            .is_some_and(|hardware_id| self.dual_range.contains(hardware_id))
+    }
+
     fn found(
         &self,
         info: RadarInfo,
@@ -705,10 +750,13 @@ impl RaymarineLocator {
             .unwrap();
 
         // While the locator listens only for a silent radar that may have
-        // moved, another radar it hears is not one to add.
+        // moved, another radar it hears is not one to add. A radar that was
+        // forgotten a moment ago, only to be found again as one with two
+        // ranges, is no other radar.
         if !forget_if_moved(radars, &info, sender)
             && !radars.keep_looking(&self.args)
             && radars.get_by_key(&info.key()).is_none()
+            && !self.forgot_to_find_anew(&info)
         {
             return;
         }
@@ -755,6 +803,7 @@ impl RaymarineLocator {
                 radars.clone(),
                 base_model,
                 self.external_seen.clone(),
+                self.dual_range.clone(),
             );
 
             radars.track_task(
@@ -1497,6 +1546,30 @@ mod tests {
             SocketAddrV4::new(Ipv4Addr::new(224, 106, 90, 66), 2572)
         );
         assert_eq!(info.spoke_data_addr, info.report_addr);
+
+        // A beacon does not tell of a second range, so the radar is found
+        // as a radar with one...
+        assert_eq!(info.dual, None);
+        assert_eq!(info.key(), "rayc1c2");
+
+        // ...until its receiver has learnt otherwise from the features
+        // report. The next beacon then finds range A.
+        locator.dual_range.note("b940c1c2");
+        let (info, _) = locator
+            .process_beacon_36_report(&BEACON_36_RD, &SRC, &SRC, radars)
+            .unwrap()
+            .expect("radar should be created");
+        assert_eq!(info.dual.as_deref(), Some("A"));
+        assert_eq!(info.key(), "rayc1c2A");
+        assert!(locator.forgot_to_find_anew(&info));
+
+        // Another radar, known to have two ranges from the settings saved
+        // for it, was not forgotten: heard while the locator listens only
+        // for the radar it had found, it is not one to add.
+        let mut other = info.clone();
+        other.hardware_id = Some("b940c1c3".to_string());
+        assert_eq!(other.dual.as_deref(), Some("A"));
+        assert!(!locator.forgot_to_find_anew(&other));
     }
 
     #[test]

@@ -95,6 +95,12 @@ async fn replay_raymarine_rd418hd() {
                     if !keys.is_empty() {
                         let key = &keys[0];
                         let info = radars.get_by_key(key).expect("radar info");
+                        // An RD418HD has two ranges. It is held back, without
+                        // ranges, until its features report has told so, and
+                        // shown only as range A.
+                        if !info.ranges.all.is_empty() {
+                            assert_eq!(info.dual.as_deref(), Some("A"), "{key}");
+                        }
 
                         // The capture switches the radar to transmit at
                         // t=3.0; the HD status report carries the power

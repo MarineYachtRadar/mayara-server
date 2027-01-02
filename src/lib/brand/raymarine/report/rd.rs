@@ -1,14 +1,16 @@
 use deku::DekuRead;
 
+use crate::Brand;
+use crate::brand::raymarine::command::Command;
 use crate::brand::raymarine::report::wire_to_legend;
 use crate::brand::raymarine::{RaymarineModel, hd_to_pixel_values, settings};
-use crate::radar::Power;
 use crate::radar::range::{Range, Ranges};
 use crate::radar::settings::ControlId;
 use crate::radar::spoke::GenericSpoke;
+use crate::radar::{CommonRadar, Power, RadarInfo};
 use crate::util::decode_head;
 
-use super::{RaymarineReportReceiver, ReceiverState};
+use super::{RangeB, RaymarineReportReceiver, ReceiverState};
 
 #[derive(DekuRead, Debug, Clone, Copy)]
 #[deku(endian = "little")]
@@ -41,7 +43,9 @@ struct SpokeHeader1 {
     fieldx_4: u32, // 0x00000001 - 0x03 - HD
     fieldx_5: u32, // 0x00000001 - 0x00 - HD
     fieldx_6: u32, // 0x000001f4 - 0x00 - HD
-    _zero_1: u32,
+    // Which of the two ranges of a dual range radar the spoke belongs to,
+    // see `spoke_range`.
+    range_flag: u32,
     fieldx_7: u32, // 0x00000001
 }
 
@@ -51,6 +55,32 @@ struct SpokeHeader3 {
     field01: u32, // 0x00000003
     length: u32,
     data_len: u32,
+}
+
+/// One of the two ranges of a dual range radar.
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum SpokeRange {
+    A,
+    B,
+}
+
+/// The range a spoke belongs to, from the range flag in its header.
+///
+/// A radar in dual range sends the spokes of both ranges in one stream. Zero
+/// is what a radar with a single range sends, in every capture there is. The
+/// other two come from the plotters' software and no capture shows them: an
+/// Axiom reads the flag in `CRadarSpokes::AddSpokeHeader`@0x1e4542c, and its
+/// radar application draws a spoke with flag 1 in the short range picture
+/// and one with flag 2 in the long range picture
+/// (`PPIRenderer::_updateExpectedRangeIndex`), as a G-Series does
+/// (`CPPIRenderController::OnAppProperties`@0x096a7240). That is the range
+/// the commands number 0 and 1, plus one.
+fn spoke_range(range_flag: u32) -> Option<SpokeRange> {
+    match range_flag {
+        0 | 2 => Some(SpokeRange::A),
+        1 => Some(SpokeRange::B),
+        _ => None,
+    }
 }
 
 /// A spoke reaches twice as far as the range the radar reports: the last
@@ -122,6 +152,9 @@ pub(crate) fn process_frame(receiver: &mut RaymarineReportReceiver, data: &[u8])
     }
 
     receiver.common.new_spoke_message();
+    if let Some(range_b) = &mut receiver.range_b {
+        range_b.common.new_spoke_message();
+    }
 
     let mut scanline = 0;
     let mut next_offset = FRAME_HEADER_LENGTH;
@@ -251,12 +284,33 @@ pub(crate) fn process_frame(receiver: &mut RaymarineReportReceiver, data: &[u8])
             + receiver.common.info.spokes_per_revolution / 2)
             % receiver.common.info.spokes_per_revolution;
 
-        receiver.common.add_spoke(
-            receiver.range_meters * RD_SPOKE_RANGE_FACTOR,
-            angle,
-            None,
-            process_spoke(hd_type, returns_per_line, spoke, data_len),
-        );
+        let range = match spoke_range(spoke_header_1.range_flag) {
+            // A range has no distance for its spokes until a status report
+            // has told it: range A when that report was held back for the
+            // features report, and range B as it is added between two.
+            Some(SpokeRange::A) => {
+                (receiver.range_meters > 0).then_some((&mut receiver.common, receiver.range_meters))
+            }
+            Some(SpokeRange::B) => receiver
+                .range_b
+                .as_mut()
+                .filter(|range_b| range_b.range_meters > 0)
+                .map(|range_b| (&mut range_b.common, range_b.range_meters)),
+            None => None,
+        };
+        match range {
+            Some((common, range_meters)) => common.add_spoke(
+                range_meters * RD_SPOKE_RANGE_FACTOR,
+                angle,
+                None,
+                process_spoke(hd_type, returns_per_line, spoke, data_len),
+            ),
+            None => log::trace!(
+                "{}: spoke with range flag {} dropped",
+                receiver.common.key,
+                spoke_header_1.range_flag
+            ),
+        }
 
         next_offset += header3.length as usize - SPOKE_DATA_LENGTH;
 
@@ -272,6 +326,9 @@ pub(crate) fn process_frame(receiver: &mut RaymarineReportReceiver, data: &[u8])
     }
 
     receiver.common.send_spoke_message();
+    if let Some(range_b) = &mut receiver.range_b {
+        range_b.common.send_spoke_message();
+    }
 }
 
 fn process_spoke(
@@ -381,10 +438,13 @@ const HD_STATUS_REPORT_LENGTH: usize = 408;
 /// the range table, which [`StatusReport`] reads, and the guard zones.
 const HD_STATUS_OFFSET: usize = 124;
 
-/// The settings in the HD (0x018801) status report, as an Axiom reads them:
-/// every field is 32 bits wide, and those of a range sit in a block of their
-/// own. The report carries that block twice; the first copy, for a second
-/// range, holds stale values on an RD418HD and is skipped here.
+/// Where the settings of each range start in the HD status report, see
+/// [`HdRangeStatus`]. Range B, the short range of dual range, comes first.
+const HD_RANGE_B_OFFSET: usize = 208;
+const HD_RANGE_A_OFFSET: usize = 296;
+
+/// What the radar has once in the HD (0x018801) status report, as an Axiom
+/// reads it: every field is 32 bits wide.
 #[derive(DekuRead, Debug, Clone, Copy)]
 #[deku(endian = "little")]
 struct HdStatus {
@@ -392,33 +452,45 @@ struct HdStatus {
     _u00: [u32; 2],              // 128
     warmup_time: u32,            // 136
     signal_strength: u32,        // 140
-    _u01: [u32; 5],              // 144, timed transmit and dual range
+    _u01: [u32; 2],              // 144, timed transmit
+    dual_range: u32,             // 152, not zero while the radar runs two ranges
+    _u011: [u32; 2],             // 156
     auto_tune: u32,              // 164
     tune: u32,                   // 168, fine in the low byte, coarse above
     bearing_offset: i16,         // 172
     _u02: u16,                   // 174
     interference_rejection: u32, // 176
-    _u03: [u32; 29],             // 180, among it the second range's block
-    range_id: u32,               // 296
-    _u04: [u32; 2],              // 300, a gain that is not the one the user sets
-    auto_gain: u32,              // 308
-    gain: u32,                   // 312
-    auto_sea: u32,               // 316
-    sea: u32,                    // 320
-    rain_enabled: u32,           // 324
-    rain: u32,                   // 328
-    ftc_enabled: u32,            // 332
-    ftc: u32,                    // 336
-    _u05: [u32; 2],              // 340
-    target_expansion: u32,       // 348
-    _u06: u32,                   // 352
-    mbs_enabled: u32,            // 356
+    _u03: [u32; 3],              // 180
+    scan_speed: u32,             // 192, 48 RPM in the low byte; bit 31 unexplained
+}
+
+/// The settings of one range in the HD status report. The report carries
+/// this block twice: for range A, the only range of a radar that is not in
+/// dual range, and before it for range B, which holds values on a radar
+/// with a single range as well.
+#[derive(DekuRead, Debug, Clone, Copy)]
+#[deku(endian = "little")]
+struct HdRangeStatus {
+    range_id: u32,         // 0
+    _u04: [u32; 2],        // 4, a gain that is not the one the user sets
+    auto_gain: u32,        // 12
+    gain: u32,             // 16
+    auto_sea: u32,         // 20
+    sea: u32,              // 24
+    rain_enabled: u32,     // 28
+    rain: u32,             // 32
+    ftc_enabled: u32,      // 36
+    ftc: u32,              // 40
+    _u05: [u32; 2],        // 44
+    target_expansion: u32, // 52
+    _u06: u32,             // 56
+    mbs_enabled: u32,      // 60
 }
 
 /// The settings both layouts of the status report carry, each at its own
 /// place.
-#[derive(Debug, PartialEq)]
-struct Settings {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Settings {
     status: u8,
     range_id: u8,
     auto_gain: u8,
@@ -437,6 +509,10 @@ struct Settings {
     mbs_enabled: u8,
     warmup_time: u8,
     signal_strength: u8,
+    /// Only the HD report tells whether the radar turns at 48 RPM.
+    scan_speed: Option<u8>,
+    /// Whether the radar runs two ranges, which only an HD radar can.
+    dual_range: bool,
 }
 
 impl From<&StatusReport> for Settings {
@@ -460,34 +536,70 @@ impl From<&StatusReport> for Settings {
             mbs_enabled: r.mbs_enabled,
             warmup_time: r.warmup_time,
             signal_strength: r.signal_strength,
+            scan_speed: None,
+            dual_range: false,
         }
     }
 }
 
-impl From<&HdStatus> for Settings {
-    /// The MFD keeps the low byte of each of these fields, as is done here.
-    fn from(r: &HdStatus) -> Self {
-        Settings {
+impl Settings {
+    /// The settings of the range at `range_offset` of an HD status report,
+    /// with what the radar has once. The MFD keeps the low byte of each of
+    /// these fields, as is done here.
+    fn of_hd_range(data: &[u8], range_offset: usize) -> Option<Self> {
+        if data.len() != HD_STATUS_REPORT_LENGTH {
+            return None;
+        }
+        let r: HdStatus = decode_head(&data[HD_STATUS_OFFSET..]).ok()?;
+        let range: HdRangeStatus = decode_head(&data[range_offset..]).ok()?;
+        Some(Settings {
             status: r.status as u8,
-            range_id: r.range_id as u8,
-            auto_gain: r.auto_gain as u8,
-            gain: r.gain & 0xff,
-            auto_sea: r.auto_sea as u8,
-            sea: r.sea as u8,
-            rain_enabled: r.rain_enabled as u8,
-            rain: r.rain as u8,
-            ftc_enabled: r.ftc_enabled as u8,
-            ftc: r.ftc as u8,
+            range_id: range.range_id as u8,
+            auto_gain: range.auto_gain as u8,
+            gain: range.gain & 0xff,
+            auto_sea: range.auto_sea as u8,
+            sea: range.sea as u8,
+            rain_enabled: range.rain_enabled as u8,
+            rain: range.rain as u8,
+            ftc_enabled: range.ftc_enabled as u8,
+            ftc: range.ftc as u8,
             auto_tune: r.auto_tune as u8,
             tune: r.tune as u8,
             bearing_offset: r.bearing_offset,
             interference_rejection: r.interference_rejection as u8,
-            target_expansion: r.target_expansion as u8,
-            mbs_enabled: r.mbs_enabled as u8,
+            target_expansion: range.target_expansion as u8,
+            mbs_enabled: range.mbs_enabled as u8,
             warmup_time: r.warmup_time as u8,
             signal_strength: r.signal_strength as u8,
-        }
+            scan_speed: Some(r.scan_speed as u8),
+            dual_range: r.dual_range != 0,
+        })
     }
+}
+
+/// Range B has no transmitter of its own: it transmits while the radar does
+/// so in dual range, and is otherwise in the state the radar is in.
+fn range_b_power(radar: Power, dual_range: bool) -> Power {
+    if radar == Power::Transmit && !dual_range {
+        Power::Standby
+    } else {
+        radar
+    }
+}
+
+/// Take what one range has of its own from the status report. Returns the
+/// range it is set to, in meters.
+fn apply_range_settings(common: &mut CommonRadar, settings: &Settings) -> u32 {
+    let range_meters = common.info.ranges.get_distance(settings.range_id as usize);
+    log::debug!("{}: range_meters={}", common.key, range_meters);
+    common.set_value(&ControlId::Range, range_meters as f64);
+    common.set_value_auto(&ControlId::Gain, settings.gain as f64, settings.auto_gain);
+    common.set_value_auto(&ControlId::Sea, settings.sea, settings.auto_sea);
+    common.set_value_enabled(&ControlId::Rain, settings.rain, settings.rain_enabled);
+    common.set_value_enabled(&ControlId::Ftc, settings.ftc, settings.ftc_enabled);
+    common.set_value(&ControlId::TargetExpansion, settings.target_expansion);
+    common.set_value(&ControlId::MainBangSuppression, settings.mbs_enabled);
+    range_meters as u32
 }
 
 pub(super) fn process_status_report(receiver: &mut RaymarineReportReceiver, data: &[u8]) {
@@ -535,16 +647,13 @@ pub(super) fn process_status_report(receiver: &mut RaymarineReportReceiver, data
         return;
     }
 
-    if receiver.state == ReceiverState::FixedRequestReceived {
-        receiver.state = ReceiverState::StatusRequestReceived;
-    }
-
     let hd = report.field01 == 0x00018801;
 
+    // A report that is not one must not count as one: not for the wait for
+    // the features report, which ends after a few status reports, and not
+    // for the spokes, which are taken once a status report has come.
     let settings = if hd {
-        let Some(Ok(hd_status)) = (data.len() == HD_STATUS_REPORT_LENGTH)
-            .then(|| decode_head::<HdStatus>(&data[HD_STATUS_OFFSET..]))
-        else {
+        let Some(settings) = Settings::of_hd_range(data, HD_RANGE_A_OFFSET) else {
             log::warn!(
                 "{}: Invalid data length for HD status report: {}",
                 receiver.common.key,
@@ -552,10 +661,31 @@ pub(super) fn process_status_report(receiver: &mut RaymarineReportReceiver, data
             );
             return;
         };
-        Settings::from(&hd_status)
+        settings
     } else {
         Settings::from(&report)
     };
+
+    if receiver.state == ReceiverState::FixedRequestReceived {
+        receiver.state = ReceiverState::StatusRequestReceived;
+    }
+
+    // An HD radar is held back until its features report has told whether
+    // it has a second range, since that decides the key it is known by. One
+    // that has is forgotten here and found again by its next beacon, as
+    // range A. One already found so has nothing to wait for.
+    if !receiver.capabilities_settled {
+        let waits = hd && receiver.common.info.dual.is_none();
+        if receiver.hold_for_features(waits) {
+            return;
+        }
+        receiver.capabilities_settled = true;
+        if waits && receiver.features.is_dual_range_scanner() {
+            receiver.find_anew_with_two_ranges();
+            return;
+        }
+    }
+
     let status = match settings.status {
         0x00 => Power::Standby,
         0x01 => Power::Transmit,
@@ -583,41 +713,18 @@ pub(super) fn process_status_report(receiver: &mut RaymarineReportReceiver, data
         }
         // When we set ranges, the UI starts showing this radar, so this should be the
         // last thing we do -- eg. only do this once model and min/max info is known
-        receiver.set_ranges(Ranges::new(ranges.all));
+        receiver.set_ranges(crate::radar::range::Ranges::new(ranges.all));
         log::info!(
             "{}: Ranges initialized: {}",
             receiver.common.key,
             receiver.common.info.ranges
         );
     }
-    let range_index = settings.range_id as usize;
-    let range_meters = receiver.common.info.ranges.get_distance(range_index);
-    receiver.range_meters = range_meters as u32;
-    log::debug!("{}: range_meters={}", receiver.common.key, range_meters);
-
-    receiver
-        .common
-        .set_value(&ControlId::Range, range_meters as f64);
-
-    receiver
-        .common
-        .set_value_auto(&ControlId::Gain, settings.gain as f64, settings.auto_gain);
-
-    receiver
-        .common
-        .set_value_auto(&ControlId::Sea, settings.sea, settings.auto_sea);
-    receiver
-        .common
-        .set_value_enabled(&ControlId::Rain, settings.rain, settings.rain_enabled);
-    receiver
-        .common
-        .set_value_enabled(&ControlId::Ftc, settings.ftc, settings.ftc_enabled);
+    receiver.range_meters = apply_range_settings(&mut receiver.common, &settings);
+    super::settle(&mut receiver.asked_range_meters, receiver.range_meters);
     receiver
         .common
         .set_value_auto(&ControlId::Tune, settings.tune, settings.auto_tune);
-    receiver
-        .common
-        .set_value(&ControlId::TargetExpansion, settings.target_expansion);
     receiver.common.set_value(
         &ControlId::InterferenceRejection,
         settings.interference_rejection,
@@ -625,9 +732,6 @@ pub(super) fn process_status_report(receiver: &mut RaymarineReportReceiver, data
     receiver
         .common
         .set_value(&ControlId::BearingAlignment, settings.bearing_offset);
-    receiver
-        .common
-        .set_value(&ControlId::MainBangSuppression, settings.mbs_enabled);
     receiver.common.set_value_enabled(
         &ControlId::WarmupTime,
         settings.warmup_time,
@@ -636,6 +740,142 @@ pub(super) fn process_status_report(receiver: &mut RaymarineReportReceiver, data
     receiver
         .common
         .set_value(&ControlId::SignalStrength, settings.signal_strength);
+    // The control is there only once the features report has offered it
+    if let Some(scan_speed) = settings.scan_speed
+        && receiver.features.has_48_rpm()
+    {
+        receiver.common.set_value(&ControlId::ScanSpeed, scan_speed);
+    }
+
+    receiver.note_dual_range(settings.dual_range);
+    // What mayara asked for a moment ago, if this report is from before
+    let dual_range = receiver.dual_range;
+    // Kept for a range B that this very report lets be added
+    receiver.range_b_report = hd
+        .then(|| Settings::of_hd_range(data, HD_RANGE_B_OFFSET))
+        .flatten()
+        .map(|settings_b| (settings_b, status));
+    if let Some(range_b) = &mut receiver.range_b
+        && let Some((settings_b, status)) = &receiver.range_b_report
+    {
+        apply_range_b_report(range_b, settings_b, *status, dual_range);
+    }
+}
+
+/// Take what the status report tells of range B.
+fn apply_range_b_report(range_b: &mut RangeB, settings: &Settings, radar: Power, dual_range: bool) {
+    range_b.range_meters = apply_range_settings(&mut range_b.common, settings);
+    super::settle(&mut range_b.asked_range_meters, range_b.range_meters);
+    let power = range_b_power(radar, dual_range);
+    range_b
+        .common
+        .set_value(&ControlId::Power, power as i32 as f64);
+}
+
+/// Add range B of a dual range radar, once everything its controls are
+/// built from is known: the model and the ranges, which the beacon that
+/// found range A does not tell. That is also when range A gets its ranges
+/// and is shown, so the two appear together. Returns whether it was added
+/// just now.
+pub(super) fn add_range_b(receiver: &mut RaymarineReportReceiver) -> bool {
+    // The ranges can be the ones saved for the radar, known before it has
+    // said a word. Range B waits for the status report all the same: that
+    // tells where both ranges are, which a request for range B is judged by.
+    if receiver.range_b.is_some()
+        || receiver.common.info.dual.as_deref() != Some("A")
+        || receiver.common.info.ranges.is_empty()
+        || receiver.range_b_report.is_none()
+    {
+        return false;
+    }
+    let Some(model) = receiver.model.clone().filter(|model| model.hd) else {
+        return false;
+    };
+
+    let a = &receiver.common.info;
+    // No serial number here: the key of range A was made before the radar
+    // told its own, and that of range B must differ in the "B" alone.
+    let mut info = RadarInfo::new(
+        &receiver.radars,
+        &receiver.args,
+        Brand::Raymarine,
+        None,
+        a.hardware_id.as_deref(),
+        Some("B"),
+        hd_to_pixel_values(model.hd),
+        a.spokes_per_revolution as usize,
+        model.max_spoke_len,
+        a.addr,
+        a.nic_addr,
+        a.spoke_data_addr,
+        a.report_addr,
+        a.send_command_addr,
+        |id, tx| settings::new_range_b(id, tx, &receiver.args),
+        false,
+        false,
+    );
+    info.legacy_addr = a.legacy_addr;
+    info.serial_no = a.serial_no.clone();
+    info.dual_range = true;
+    info.shares_transmitter = true;
+    info.controls
+        .set_string(&ControlId::UserName, info.key())
+        .unwrap();
+    // A range B left behind by a receiver that is gone serves nobody.
+    receiver.radars.remove(&info.key());
+    let identity = info.clone();
+    settings::update_when_model_known(&mut info.controls, &model, &identity);
+    info.set_ranges(a.ranges.clone());
+
+    let Some(info) = receiver.radars.add(info) else {
+        return false;
+    };
+    log::info!(
+        "{}: dual range radar, range B is {}",
+        receiver.common.key,
+        info.key()
+    );
+
+    let command_sender = receiver.command_sender.is_some().then(|| {
+        let mut sender = Command::new_range_b(info.clone(), receiver.unicast_mode);
+        if let Some(socket) = &receiver.unicast_socket {
+            sender.set_shared_socket(socket.clone());
+        }
+        sender
+    });
+    let key = info.key();
+    let control_update_rx = info.control_update_subscribe();
+    let mut common = CommonRadar::new(
+        &receiver.args,
+        key,
+        info,
+        receiver.radars.clone(),
+        control_update_rx,
+        receiver.common.replay,
+        receiver.radars.get_arpa_tx(),
+    );
+    common.set_spoke_batch_threshold(common.info.spokes_per_revolution.div_ceil(32) as usize);
+    for level in HD_LEVELS {
+        common.map_wire_range(&level, HD_LEVEL_MIN, HD_LEVEL_MAX);
+    }
+    common.update();
+    let mut range_b = RangeB {
+        common,
+        command_sender,
+        range_meters: 0,
+        asked_range_meters: None,
+    };
+    // The status report that gave range A its ranges tells of range B too.
+    // Without it range B would have no range until the next one, and a
+    // request for it in between would be judged without.
+    if let Some((settings_b, status)) = &receiver.range_b_report {
+        apply_range_b_report(&mut range_b, settings_b, *status, receiver.dual_range);
+    }
+    receiver.range_b = Some(range_b);
+
+    receiver.common.info.dual_range = true;
+    receiver.common.update();
+    true
 }
 
 #[derive(DekuRead, Debug, Clone, Copy)]
@@ -943,14 +1183,26 @@ pub(super) fn process_hd_info_report(receiver: &mut RaymarineReportReceiver, dat
 
 #[cfg(test)]
 mod tests {
+    use std::net::{Ipv4Addr, UdpSocket};
+
     use super::{
-        FIXED_REPORT_LENGTH, FRAME_HEADER_LENGTH, FixedReport, FrameHeader, HD_STATUS_OFFSET,
-        HD_STATUS_REPORT_LENGTH, HdStatus, SPOKE_DATA_LENGTH, SPOKE_HEADER_1_LENGTH,
-        SPOKE_HEADER_2_LENGTH, STATUS_REPORT_LENGTH, Settings, SpokeHeader1, SpokeHeader2,
-        SpokeHeader3, StatusReport, hd_info_string, model_from_info_field, model_from_serial,
-        process_spoke,
+        FIXED_REPORT_LENGTH, FRAME_HEADER_LENGTH, FixedReport, FrameHeader, HD_RANGE_A_OFFSET,
+        HD_RANGE_B_OFFSET, HD_STATUS_OFFSET, HD_STATUS_REPORT_LENGTH, HdRangeStatus, HdStatus,
+        SPOKE_DATA_LENGTH, SPOKE_HEADER_1_LENGTH, SPOKE_HEADER_2_LENGTH, STATUS_REPORT_LENGTH,
+        Settings, SpokeHeader1, SpokeHeader2, SpokeHeader3, SpokeRange, StatusReport, add_range_b,
+        hd_info_string, model_from_info_field, model_from_serial, process_spoke, range_b_power,
+        spoke_range,
     };
+    use crate::brand::raymarine::BaseModel;
+    use crate::brand::raymarine::report::RaymarineReportReceiver;
+    use crate::brand::raymarine::report::tests::{
+        rd_features_report, rd418hd_identity_report, test_receiver_of,
+    };
+    use crate::protos::RadarMessage::RadarMessage;
+    use crate::radar::Power;
+    use crate::radar::settings::ControlId;
     use crate::util::{decode_exact, decode_head};
+    use protobuf::Message;
 
     /// The first status report in testdata/pcap/raymarine-rd418hd.pcap.gz,
     /// from an RD418HD in standby: automatic gain at 65, automatic sea
@@ -990,9 +1242,8 @@ mod tests {
     /// the range in use and not from the second range's stale copy before it.
     #[test]
     fn the_settings_of_an_hd_radar_are_read() {
-        let report: HdStatus = decode_head(&HD_STATUS_REPORT[HD_STATUS_OFFSET..]).unwrap();
         assert_eq!(
-            Settings::from(&report),
+            Settings::of_hd_range(&HD_STATUS_REPORT, HD_RANGE_A_OFFSET).unwrap(),
             Settings {
                 status: 0,
                 range_id: 7,
@@ -1012,8 +1263,20 @@ mod tests {
                 mbs_enabled: 1,
                 warmup_time: 0,
                 signal_strength: 6,
+                scan_speed: Some(0),
+                dual_range: false,
             }
         );
+    }
+
+    /// The RD418HD behind an E90W reports 0x80000001 for its rotation speed;
+    /// an Axiom takes the low byte, and calls 1 the 48 RPM mode.
+    #[test]
+    fn the_scan_speed_of_an_hd_radar_is_read() {
+        let mut bytes = HD_STATUS_REPORT;
+        bytes[192..196].copy_from_slice(&0x8000_0001u32.to_le_bytes());
+        let settings = Settings::of_hd_range(&bytes, HD_RANGE_A_OFFSET).unwrap();
+        assert_eq!(settings.scan_speed, Some(1));
     }
 
     /// A radar that warms up says so in its status, with the time left.
@@ -1022,8 +1285,7 @@ mod tests {
         let mut bytes = HD_STATUS_REPORT;
         bytes[124] = 2;
         bytes[136] = 45;
-        let report: HdStatus = decode_head(&bytes[HD_STATUS_OFFSET..]).unwrap();
-        let settings = Settings::from(&report);
+        let settings = Settings::of_hd_range(&bytes, HD_RANGE_A_OFFSET).unwrap();
         assert_eq!((settings.status, settings.warmup_time), (2, 45));
     }
 
@@ -1048,6 +1310,16 @@ mod tests {
 
         assert!(decode_exact::<StatusReport>(&[0u8; STATUS_REPORT_LENGTH]).is_ok());
         assert!(decode_head::<StatusReport>(&[0u8; STATUS_REPORT_LENGTH - 1]).is_err());
+
+        // What the radar has once ends where the blocks of its ranges start,
+        // bar three words nobody reads; the blocks lie back to back.
+        const HD_STATUS_LENGTH: usize = 72;
+        const HD_RANGE_STATUS_LENGTH: usize = 64;
+        assert!(decode_exact::<HdStatus>(&[0u8; HD_STATUS_LENGTH]).is_ok());
+        assert!(decode_exact::<HdRangeStatus>(&[0u8; HD_RANGE_STATUS_LENGTH]).is_ok());
+        const { assert!(HD_STATUS_OFFSET + HD_STATUS_LENGTH <= HD_RANGE_B_OFFSET) };
+        const { assert!(HD_RANGE_B_OFFSET + HD_RANGE_STATUS_LENGTH <= HD_RANGE_A_OFFSET) };
+        const { assert!(HD_RANGE_A_OFFSET + HD_RANGE_STATUS_LENGTH <= HD_STATUS_REPORT_LENGTH) };
 
         assert!(decode_exact::<FixedReport>(&[0u8; FIXED_REPORT_LENGTH]).is_ok());
         assert!(decode_head::<FixedReport>(&[0u8; FIXED_REPORT_LENGTH - 1]).is_err());
@@ -1155,5 +1427,982 @@ mod tests {
         let mut bad = SERIAL_SLOT;
         bad[1] = 0xff;
         assert_eq!(hd_info_string(&bad), None);
+    }
+
+    // ----- dual range -----
+    //
+    // All of it is what the plotters' software does. The status report is a
+    // captured one, of a radar with a single range; the dual range in it and
+    // the spokes are made up to match, as no capture shows a radar in dual
+    // range.
+
+    /// The feature word of an RD418HD: dual range, and no restrictions on it.
+    const RD418HD_FEATURES: u32 = 0x0000_8d3c;
+
+    /// A status report with the radar transmitting, in dual range or not.
+    fn status_report(dual_range: bool) -> [u8; HD_STATUS_REPORT_LENGTH] {
+        let mut report = HD_STATUS_REPORT;
+        report[124] = 1;
+        report[152] = dual_range as u8;
+        report
+    }
+
+    /// That of an HD radar with a single range: an RD418HD's without the
+    /// dual range bit.
+    const SINGLE_RANGE_HD_FEATURES: u32 = RD418HD_FEATURES & !0x10;
+
+    /// An HD radar as its beacon found it, that has named itself since.
+    async fn located_hd(dual: Option<&str>) -> RaymarineReportReceiver {
+        let mut receiver = test_receiver_of(BaseModel::RD, false);
+        receiver.common.info.dual = dual.map(String::from);
+        receiver.common.info.hardware_id = Some("d6800001".to_string());
+        receiver
+            .process_report(&rd418hd_identity_report())
+            .await
+            .unwrap();
+        receiver
+    }
+
+    /// An HD radar with these features that is shown: the one radar it is,
+    /// or range A of the two.
+    async fn shown_hd(dual: Option<&str>, features: u32) -> RaymarineReportReceiver {
+        let mut receiver = located_hd(dual).await;
+        receiver
+            .process_report(&rd_features_report(features))
+            .await
+            .unwrap();
+        receiver
+            .process_report(&status_report(false))
+            .await
+            .unwrap();
+        assert!(!receiver.common.info.ranges.is_empty());
+        receiver
+    }
+
+    /// An HD radar with a single range.
+    async fn rd418hd() -> RaymarineReportReceiver {
+        shown_hd(None, SINGLE_RANGE_HD_FEATURES).await
+    }
+
+    /// An RD418HD with both its ranges.
+    async fn dual_range_rd418hd() -> RaymarineReportReceiver {
+        let mut receiver = shown_hd(Some("A"), RD418HD_FEATURES).await;
+        assert!(add_range_b(&mut receiver));
+        receiver
+    }
+
+    /// A frame of HD spokes, each with its azimuth and range flag.
+    fn hd_frame(spokes: &[(u32, u32)]) -> Vec<u8> {
+        const SAMPLES: [u8; 16] = [0x40; 16];
+        let words = |words: &[u32]| -> Vec<u8> {
+            words.iter().flat_map(|word| word.to_le_bytes()).collect()
+        };
+        let mut frame = words(&[0x0001_0003, 0, 0x1c, spokes.len() as u32, 0, 0, 1, 0]);
+        for &(azimuth, range_flag) in spokes {
+            frame.extend(words(&[1, 0x28, azimuth, 3, 2, 3, 1, 0, range_flag, 1]));
+            let length = (SPOKE_DATA_LENGTH + SAMPLES.len()) as u32;
+            frame.extend(words(&[3, length, SAMPLES.len() as u32]));
+            frame.extend(SAMPLES);
+        }
+        // The decoder wants more than a spoke header behind the last spoke
+        frame.resize(frame.len() + SPOKE_HEADER_1_LENGTH + 1, 0);
+        frame
+    }
+
+    /// The (angle, range) of every spoke a radar has broadcast.
+    fn broadcast(rx: &mut tokio::sync::broadcast::Receiver<bytes::Bytes>) -> Vec<(u32, u32)> {
+        let mut spokes = Vec::new();
+        while let Ok(bytes) = rx.try_recv() {
+            let message = RadarMessage::parse_from_bytes(&bytes).unwrap();
+            spokes.extend(message.spokes.iter().map(|s| (s.angle, s.range)));
+        }
+        spokes
+    }
+
+    #[test]
+    fn the_range_flag_of_a_spoke_names_its_range() {
+        assert_eq!(spoke_range(0), Some(SpokeRange::A), "a single range");
+        assert_eq!(spoke_range(1), Some(SpokeRange::B), "the short range");
+        assert_eq!(spoke_range(2), Some(SpokeRange::A), "the long range");
+        assert_eq!(spoke_range(3), None);
+    }
+
+    /// Range B transmits only while the radar does so in dual range.
+    #[test]
+    fn range_b_transmits_only_in_dual_range() {
+        assert_eq!(range_b_power(Power::Transmit, true), Power::Transmit);
+        assert_eq!(range_b_power(Power::Transmit, false), Power::Standby);
+        for dual_range in [false, true] {
+            for radar in [Power::Standby, Power::Preparing, Power::Off] {
+                assert_eq!(range_b_power(radar, dual_range), radar);
+            }
+        }
+    }
+
+    /// The status report holds the settings of both ranges, also when the
+    /// radar runs one: range B has its own range, gain and sea clutter.
+    #[test]
+    fn the_status_report_has_a_block_for_each_range() {
+        let a = Settings::of_hd_range(&HD_STATUS_REPORT, HD_RANGE_A_OFFSET).unwrap();
+        let b = Settings::of_hd_range(&HD_STATUS_REPORT, HD_RANGE_B_OFFSET).unwrap();
+
+        assert_eq!((a.range_id, a.auto_gain, a.gain), (7, 1, 65));
+        assert_eq!((b.range_id, b.auto_gain, b.gain), (0, 1, 75));
+        assert_eq!((a.auto_sea, a.sea), (3, 13));
+        assert_eq!((b.auto_sea, b.sea), (0, 2));
+        // What the radar has once reads the same through either
+        assert_eq!(a.bearing_offset, b.bearing_offset);
+        assert_eq!(a.interference_rejection, b.interference_rejection);
+        assert!(!a.dual_range && !b.dual_range);
+
+        let on = Settings::of_hd_range(&status_report(true), HD_RANGE_A_OFFSET).unwrap();
+        assert!(on.dual_range);
+    }
+
+    /// An HD radar is not shown until its features report has told whether
+    /// it has a second range. One that has is then forgotten, for its next
+    /// beacon to find it as range A.
+    #[tokio::test]
+    async fn an_hd_radar_with_two_ranges_is_held_back_and_found_anew() {
+        let mut receiver = located_hd(None).await;
+        receiver
+            .process_report(&status_report(false))
+            .await
+            .unwrap();
+        assert!(receiver.common.info.ranges.is_empty(), "held back");
+        assert!(!receiver.found_anew);
+        let radars = receiver.radars.clone();
+        let locator_woken =
+            || tokio::time::timeout(std::time::Duration::ZERO, radars.locator_woken());
+        assert!(locator_woken().await.is_err());
+
+        receiver
+            .process_report(&rd_features_report(RD418HD_FEATURES))
+            .await
+            .unwrap();
+        receiver
+            .process_report(&status_report(false))
+            .await
+            .unwrap();
+        assert!(receiver.found_anew);
+        // The locator stops listening once it has found a radar
+        assert!(locator_woken().await.is_ok(), "to hear the next beacon");
+        assert!(receiver.common.info.ranges.is_empty(), "never shown");
+        assert!(!add_range_b(&mut receiver));
+    }
+
+    /// One with a single range is shown as soon as it has said so, under
+    /// the key it always had.
+    #[tokio::test]
+    async fn an_hd_radar_with_a_single_range_is_shown_once_it_said_so() {
+        let mut receiver = located_hd(None).await;
+        receiver
+            .process_report(&status_report(false))
+            .await
+            .unwrap();
+        assert!(receiver.common.info.ranges.is_empty(), "held back");
+
+        receiver
+            .process_report(&rd_features_report(SINGLE_RANGE_HD_FEATURES))
+            .await
+            .unwrap();
+        receiver
+            .process_report(&status_report(false))
+            .await
+            .unwrap();
+        assert!(!receiver.found_anew);
+        assert!(!receiver.common.info.ranges.is_empty());
+        assert_eq!(receiver.common.info.dual, None);
+    }
+
+    /// An HD radar that never sends its features is shown all the same, as
+    /// a radar with a single range. Features that turn up after that do not
+    /// change the radar under its clients.
+    #[tokio::test]
+    async fn an_hd_radar_without_a_features_report_is_shown_with_a_single_range() {
+        use crate::brand::raymarine::report::MAX_STATUS_REPORTS_WITHOUT_FEATURES as MAX;
+
+        let mut receiver = located_hd(None).await;
+        for _ in 0..MAX {
+            receiver
+                .process_report(&status_report(false))
+                .await
+                .unwrap();
+            assert!(receiver.common.info.ranges.is_empty(), "held back");
+        }
+        receiver
+            .process_report(&status_report(false))
+            .await
+            .unwrap();
+        assert!(!receiver.common.info.ranges.is_empty(), "shown anyway");
+
+        receiver
+            .process_report(&rd_features_report(RD418HD_FEATURES))
+            .await
+            .unwrap();
+        receiver
+            .process_report(&status_report(false))
+            .await
+            .unwrap();
+        assert!(!receiver.found_anew);
+        assert!(!add_range_b(&mut receiver));
+    }
+
+    /// Range A, found as such, is not held back: it is known to have two
+    /// ranges. Range B is added beside it when it is shown: same antenna, a
+    /// "B" to its key and its name.
+    #[tokio::test]
+    async fn range_a_of_a_dual_range_radar_gets_a_range_b() {
+        let mut receiver = located_hd(Some("A")).await;
+        assert!(!add_range_b(&mut receiver), "not before its ranges");
+
+        receiver
+            .process_report(&status_report(false))
+            .await
+            .unwrap();
+        assert!(add_range_b(&mut receiver));
+        assert!(!add_range_b(&mut receiver), "and only once");
+
+        let a = &receiver.common.info;
+        let b = &receiver.range_b.as_ref().unwrap().common.info;
+        assert_eq!(
+            (a.dual.as_deref(), b.dual.as_deref()),
+            (Some("A"), Some("B"))
+        );
+        assert!(b.key().ends_with('B'));
+        assert!(a.dual_range && b.dual_range);
+        assert_eq!(b.ranges.len(), a.ranges.len());
+        assert_eq!(b.controls.user_name(), "RD418HD 9137606 B");
+        for per_range in [ControlId::Gain, ControlId::Sea, ControlId::Rain] {
+            assert!(b.controls.get(&per_range).is_some(), "{per_range:?}");
+        }
+        for once in [
+            ControlId::BearingAlignment,
+            ControlId::InterferenceRejection,
+        ] {
+            assert!(a.controls.get(&once).is_some(), "{once:?}");
+            assert!(b.controls.get(&once).is_none(), "{once:?}");
+        }
+    }
+
+    /// A radar without the feature stays the one radar it is.
+    #[tokio::test]
+    async fn a_radar_with_a_single_range_gets_no_range_b() {
+        let mut receiver = rd418hd().await;
+
+        assert!(!add_range_b(&mut receiver));
+        assert!(receiver.range_b.is_none());
+        assert!(!receiver.common.info.dual_range);
+    }
+
+    /// Each range is given its own block of the status report, and range B
+    /// the power that follows from the radar's and its dual range.
+    #[tokio::test]
+    async fn each_range_reads_its_own_block_of_the_status_report() {
+        let mut receiver = dual_range_rd418hd().await;
+        let value = |receiver: &RaymarineReportReceiver, b: bool, id: ControlId| {
+            let common = match b {
+                true => &receiver.range_b.as_ref().unwrap().common,
+                false => &receiver.common,
+            };
+            common.info.controls.get(&id).and_then(|c| c.value)
+        };
+        let transmit = Some(Power::Transmit as i32 as f64);
+        let standby = Some(Power::Standby as i32 as f64);
+
+        receiver
+            .process_report(&status_report(false))
+            .await
+            .unwrap();
+        assert_eq!(value(&receiver, false, ControlId::Gain), Some(65.));
+        assert_eq!(value(&receiver, true, ControlId::Gain), Some(75.));
+        assert_eq!(value(&receiver, false, ControlId::Range), Some(22224.));
+        assert_eq!(value(&receiver, true, ControlId::Range), Some(231.));
+        assert_eq!(value(&receiver, false, ControlId::Power), transmit);
+        assert_eq!(value(&receiver, true, ControlId::Power), standby);
+        assert!(!receiver.dual_range);
+
+        receiver.process_report(&status_report(true)).await.unwrap();
+        assert_eq!(value(&receiver, false, ControlId::Power), transmit);
+        assert_eq!(value(&receiver, true, ControlId::Power), transmit);
+        assert!(receiver.dual_range);
+    }
+
+    /// A request for the longest range on range B, and whether it is refused.
+    async fn longest_range_b_is_refused(receiver: &RaymarineReportReceiver) -> bool {
+        use crate::radar::settings::{ControlUpdate, ControlValue};
+
+        let longest = receiver.common.info.ranges.len() - 1;
+        let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel(1);
+        let request = ControlUpdate {
+            reply_tx,
+            control_value: ControlValue::new(ControlId::Range, serde_json::json!(longest)),
+        };
+        let refused = receiver.refuse_range_request(true, &request).await;
+        assert_eq!(
+            reply_rx.try_recv().is_ok(),
+            refused,
+            "the client is told of a refusal"
+        );
+        refused
+    }
+
+    /// A radar that does not say its ranges are unrestricted keeps range B
+    /// within range A while it runs both. An RD418HD says so, and may set
+    /// each range as it likes.
+    #[tokio::test]
+    async fn only_a_radar_with_range_restrictions_keeps_range_b_within_range_a() {
+        const NO_RESTRICTIONS: u32 = 0x800;
+        assert_ne!(RD418HD_FEATURES & NO_RESTRICTIONS, 0);
+
+        let mut restricted = shown_hd(Some("A"), RD418HD_FEATURES & !NO_RESTRICTIONS).await;
+        assert!(add_range_b(&mut restricted));
+        assert!(
+            !longest_range_b_is_refused(&restricted).await,
+            "single range: range B is not running"
+        );
+        restricted
+            .process_report(&status_report(true))
+            .await
+            .unwrap();
+        assert!(longest_range_b_is_refused(&restricted).await);
+
+        let mut unrestricted = dual_range_rd418hd().await;
+        unrestricted
+            .process_report(&status_report(true))
+            .await
+            .unwrap();
+        assert!(!longest_range_b_is_refused(&unrestricted).await);
+    }
+
+    /// In dual range the spokes of both ranges come in one stream, here one
+    /// of each in turn. Each goes to its own range, at that range's distance.
+    #[tokio::test]
+    async fn spokes_go_to_the_range_their_flag_names() {
+        let mut receiver = dual_range_rd418hd().await;
+        receiver.process_report(&status_report(true)).await.unwrap();
+        let mut rx_a = receiver.common.info.message_tx.subscribe();
+        let range_b = receiver.range_b.as_ref().unwrap();
+        let mut rx_b = range_b.common.info.message_tx.subscribe();
+
+        let spokes: Vec<(u32, u32)> = (0..400).map(|i| (i, 2 - i % 2)).collect();
+        for frame in spokes.chunks(8) {
+            receiver.process_report(&hd_frame(frame)).await.unwrap();
+        }
+
+        let (a, b) = (broadcast(&mut rx_a), broadcast(&mut rx_b));
+        assert!(
+            a.len() > 100 && b.len() > 100,
+            "{} and {}",
+            a.len(),
+            b.len()
+        );
+        // Azimuth 0 is astern, so every angle is half a turn on
+        assert!(a.iter().all(|(angle, _)| angle % 2 == 0), "long range");
+        assert!(b.iter().all(|(angle, _)| angle % 2 == 1), "short range");
+        assert!(a.iter().all(|&(_, range)| range == 2 * 22224));
+        assert!(b.iter().all(|&(_, range)| range == 2 * 231));
+    }
+
+    /// The status report that lets range B be added tells its range too: a
+    /// radar that runs two ranges already has its range B drawn at once.
+    #[tokio::test]
+    async fn range_b_has_its_range_from_the_report_that_let_it_be_added() {
+        let mut receiver = located_hd(Some("A")).await;
+        receiver
+            .process_report(&rd_features_report(RD418HD_FEATURES))
+            .await
+            .unwrap();
+        receiver.process_report(&status_report(true)).await.unwrap();
+        assert!(add_range_b(&mut receiver));
+
+        let range_b = receiver.range_b.as_ref().unwrap();
+        assert_eq!(range_b.range_meters, 231);
+        assert_eq!(
+            range_b.common.info.controls.get_status(),
+            Some(Power::Transmit)
+        );
+        let mut rx_b = range_b.common.info.message_tx.subscribe();
+        let spokes: Vec<(u32, u32)> = (0..400).map(|i| (i, 1)).collect();
+        for frame in spokes.chunks(8) {
+            receiver.process_report(&hd_frame(frame)).await.unwrap();
+        }
+        let b = broadcast(&mut rx_b);
+        assert!(b.len() > 100, "{}", b.len());
+        assert!(b.iter().all(|&(_, range)| range == 2 * 231));
+    }
+
+    /// A range B whose range is not known takes no spokes: they would be
+    /// drawn at no distance.
+    #[tokio::test]
+    async fn range_b_takes_no_spokes_while_its_range_is_not_known() {
+        let mut receiver = dual_range_rd418hd().await;
+        let range_b = receiver.range_b.as_mut().unwrap();
+        range_b.range_meters = 0;
+        let mut rx_b = range_b.common.info.message_tx.subscribe();
+        let spokes: Vec<(u32, u32)> = (0..400).map(|i| (i, 1)).collect();
+
+        for frame in spokes.chunks(8) {
+            receiver.process_report(&hd_frame(frame)).await.unwrap();
+        }
+        assert!(broadcast(&mut rx_b).is_empty());
+
+        receiver.process_report(&status_report(true)).await.unwrap();
+        for frame in spokes.chunks(8) {
+            receiver.process_report(&hd_frame(frame)).await.unwrap();
+        }
+        let b = broadcast(&mut rx_b);
+        assert!(b.len() > 100, "{}", b.len());
+    }
+
+    /// A report with the id of a status report and another length is not
+    /// one. It does not end the wait for the features report, after which
+    /// a radar with two ranges would be shown with one for good.
+    #[tokio::test]
+    async fn a_malformed_status_report_does_not_end_the_wait_for_features() {
+        let mut receiver = located_hd(None).await;
+        let malformed = &status_report(false)[..HD_STATUS_REPORT_LENGTH - 4];
+        for _ in 0..6 {
+            receiver.process_report(malformed).await.unwrap();
+        }
+        assert!(!receiver.capabilities_settled);
+        assert_ne!(receiver.state, super::ReceiverState::StatusRequestReceived);
+
+        receiver
+            .process_report(&rd_features_report(RD418HD_FEATURES))
+            .await
+            .unwrap();
+        receiver
+            .process_report(&status_report(false))
+            .await
+            .unwrap();
+        assert!(receiver.found_anew);
+    }
+
+    /// `--transmit` has every radar in standby asked to transmit. Range B
+    /// stands by whenever the radar runs a single range, and asking it to
+    /// transmit would switch the radar to dual range, which nobody asked.
+    #[tokio::test]
+    async fn range_b_is_not_started_by_the_transmit_option() {
+        let mut receiver = dual_range_rd418hd().await;
+        let radars = receiver.radars.clone();
+        radars.add(receiver.common.info.clone()).unwrap();
+        let mut standby = status_report(false);
+        standby[124] = 0;
+        receiver.process_report(&standby).await.unwrap();
+        let power = |common: &crate::radar::CommonRadar| common.info.controls.get_status();
+        assert_eq!(power(&receiver.common), Some(Power::Standby));
+
+        radars.request_transmit_all();
+        assert!(receiver.common.control_update_rx.try_recv().is_ok());
+        let range_b = receiver.range_b.as_mut().unwrap();
+        assert!(range_b.common.control_update_rx.try_recv().is_err());
+
+        receiver
+            .process_report(&status_report(false))
+            .await
+            .unwrap();
+        let range_b = receiver.range_b.as_mut().unwrap();
+        assert_eq!(power(&range_b.common), Some(Power::Standby));
+        radars.request_transmit_all();
+        assert!(range_b.common.control_update_rx.try_recv().is_err());
+        assert!(receiver.common.control_update_rx.try_recv().is_err());
+    }
+
+    const DUAL_RANGE_ON: [u8; 8] = [0x03, 0x81, 0x01, 0x00, 1, 0, 0, 0];
+    const DUAL_RANGE_OFF: [u8; 8] = [0x03, 0x81, 0x01, 0x00, 0, 0, 0, 0];
+    const TRANSMIT: [u8; 8] = [0x01, 0x80, 0x01, 0x00, 1, 0, 0, 0];
+    const STANDBY: [u8; 8] = [0x01, 0x80, 0x01, 0x00, 0, 0, 0, 0];
+
+    /// The command that sets range B to the range with this index.
+    fn range_b_command(index: usize) -> Vec<u8> {
+        vec![0x01, 0x81, 0x01, 0x00, 0, 0, 0, 0, index as u8, 0, 0, 0]
+    }
+
+    /// An RD418HD with both ranges, with or without restrictions on them,
+    /// commanded over a socket the test can read.
+    async fn commanded_dual_range(restricted: bool) -> (RaymarineReportReceiver, UdpSocket) {
+        let features = RD418HD_FEATURES & !((restricted as u32) << 11);
+        let mut receiver = shown_hd(Some("A"), features).await;
+        assert!(add_range_b(&mut receiver));
+        receiver
+            .process_report(&status_report(false))
+            .await
+            .unwrap();
+        let radar = commanded(&mut receiver).await;
+        (receiver, radar)
+    }
+
+    /// Have both ranges commanded over a socket the test can read.
+    async fn commanded(receiver: &mut RaymarineReportReceiver) -> UdpSocket {
+        use crate::brand::raymarine::command::Command;
+
+        let radar = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        radar
+            .set_read_timeout(Some(std::time::Duration::from_millis(100)))
+            .unwrap();
+        let commands = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        commands.connect(radar.local_addr().unwrap()).await.unwrap();
+        let commands = std::sync::Arc::new(commands);
+
+        let mut sender = Command::new(receiver.common.info.clone(), BaseModel::RD, true);
+        sender.set_hd();
+        sender.set_shared_socket(commands.clone());
+        receiver.command_sender = Some(sender);
+        let range_b = receiver.range_b.as_mut().unwrap();
+        let mut sender = Command::new_range_b(range_b.common.info.clone(), true);
+        sender.set_shared_socket(commands);
+        range_b.command_sender = Some(sender);
+        radar
+    }
+
+    /// Every command the radar was sent since this was last asked.
+    fn commands_sent(radar: &UdpSocket) -> Vec<Vec<u8>> {
+        let mut buf = [0u8; 64];
+        std::iter::from_fn(|| radar.recv(&mut buf).ok().map(|len| buf[..len].to_vec())).collect()
+    }
+
+    /// Ask one of the two ranges for something. Returns whether the client
+    /// was told of an error.
+    async fn ask(
+        receiver: &mut RaymarineReportReceiver,
+        range_b: bool,
+        id: ControlId,
+        value: usize,
+    ) -> bool {
+        use crate::radar::settings::{ControlUpdate, ControlValue};
+
+        let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel(1);
+        let request = ControlUpdate {
+            reply_tx,
+            control_value: ControlValue::new(id, serde_json::json!(value)),
+        };
+        if range_b {
+            receiver.process_range_b_request(request).await;
+        } else {
+            receiver.process_range_a_request(request).await;
+        }
+        reply_rx.try_recv().is_ok_and(|reply| reply.error.is_some())
+    }
+
+    const TRANSMIT_POWER: usize = Power::Transmit as usize;
+    const STANDBY_POWER: usize = Power::Standby as usize;
+
+    /// The index of the range that range A is reported to be set to.
+    fn range_a_index(receiver: &RaymarineReportReceiver) -> usize {
+        let ranges = &receiver.common.info.ranges;
+        (0..ranges.len())
+            .find(|&i| ranges.get_distance(i) as u32 == receiver.range_meters)
+            .unwrap()
+    }
+
+    /// Starting range B is two commands. When the second fails, the first
+    /// has still put the radar in dual range, which is then mayara's to end.
+    #[tokio::test]
+    async fn a_range_b_start_that_failed_halfway_is_still_ours_to_end() {
+        let (mut receiver, radar) = commanded_dual_range(false).await;
+        receiver
+            .range_b
+            .as_mut()
+            .unwrap()
+            .command_sender
+            .as_mut()
+            .unwrap()
+            .fails_after = Some(1);
+
+        assert!(ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+        assert_eq!(commands_sent(&radar), [DUAL_RANGE_ON.to_vec()]);
+
+        assert!(!ask(&mut receiver, false, ControlId::Power, STANDBY_POWER).await);
+        assert_eq!(
+            commands_sent(&radar),
+            [STANDBY.to_vec(), DUAL_RANGE_OFF.to_vec()]
+        );
+    }
+
+    /// A range B stopped and started again before the radar has reported
+    /// in between is a dual range mayara started, and ends with range A.
+    #[tokio::test]
+    async fn a_range_b_started_again_at_once_is_ours_to_end() {
+        let (mut receiver, radar) = commanded_dual_range(false).await;
+        assert!(!ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+        receiver.process_report(&status_report(true)).await.unwrap();
+        commands_sent(&radar);
+
+        assert!(!ask(&mut receiver, true, ControlId::Power, STANDBY_POWER).await);
+        assert!(!ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+        assert!(!ask(&mut receiver, false, ControlId::Power, STANDBY_POWER).await);
+
+        assert_eq!(
+            commands_sent(&radar),
+            [
+                DUAL_RANGE_OFF.to_vec(),
+                DUAL_RANGE_ON.to_vec(),
+                TRANSMIT.to_vec(),
+                STANDBY.to_vec(),
+                DUAL_RANGE_OFF.to_vec()
+            ]
+        );
+    }
+
+    /// A status report from before the radar took the command still says
+    /// dual range. It does not make a plotter's of what mayara ended.
+    #[tokio::test]
+    async fn an_old_report_of_dual_range_does_not_undo_a_stopped_range_b() {
+        let (mut receiver, radar) = commanded_dual_range(false).await;
+        assert!(!ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+        receiver.process_report(&status_report(true)).await.unwrap();
+
+        assert!(!ask(&mut receiver, true, ControlId::Power, STANDBY_POWER).await);
+        receiver.process_report(&status_report(true)).await.unwrap();
+        assert!(!receiver.dual_range, "asked for a single range just now");
+        assert!(!ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+        commands_sent(&radar);
+        assert!(!ask(&mut receiver, false, ControlId::Power, STANDBY_POWER).await);
+        assert_eq!(
+            commands_sent(&radar),
+            [STANDBY.to_vec(), DUAL_RANGE_OFF.to_vec()]
+        );
+
+        // A radar that keeps saying dual range is believed in the end
+        for _ in 0..4 {
+            receiver.process_report(&status_report(true)).await.unwrap();
+        }
+        assert!(receiver.dual_range);
+    }
+
+    /// The order of the two ranges is checked against what was asked of the
+    /// radar, not only against what it last reported.
+    #[tokio::test]
+    async fn a_second_range_request_is_checked_against_the_first() {
+        let (mut receiver, radar) = commanded_dual_range(true).await;
+        receiver.process_report(&status_report(true)).await.unwrap();
+        let a = range_a_index(&receiver);
+        assert!(a >= 2, "range A is reported at index {a}");
+
+        assert!(!ask(&mut receiver, true, ControlId::Range, a - 1).await);
+        assert_eq!(commands_sent(&radar), [range_b_command(a - 1)]);
+        assert!(
+            ask(&mut receiver, false, ControlId::Range, a - 2).await,
+            "below the range that range B was just asked for"
+        );
+        assert!(commands_sent(&radar).is_empty());
+
+        // A report from before the radar took the command changes nothing
+        receiver.process_report(&status_report(true)).await.unwrap();
+        assert!(ask(&mut receiver, false, ControlId::Range, a - 2).await);
+
+        // Nor do the reports that it took it: range B is there now
+        let mut report = status_report(true);
+        report[HD_RANGE_B_OFFSET] = (a - 1) as u8;
+        for _ in 0..4 {
+            receiver.process_report(&report).await.unwrap();
+        }
+        let range_b = receiver.range_b.as_ref().unwrap();
+        assert_eq!(range_b.asked_range_meters, None, "the radar's word now");
+        assert!(ask(&mut receiver, false, ControlId::Range, a - 2).await);
+        assert!(commands_sent(&radar).is_empty());
+    }
+
+    /// Two requests for one range, the second back to where it was. A
+    /// report from before them agrees with the second, and one from
+    /// between them tells of the first: neither undoes the second.
+    #[tokio::test]
+    async fn a_report_from_between_two_range_requests_does_not_undo_the_second() {
+        let (mut receiver, radar) = commanded_dual_range(true).await;
+        receiver.process_report(&status_report(true)).await.unwrap();
+        let a = range_a_index(&receiver);
+        assert!(!ask(&mut receiver, false, ControlId::Range, a + 1).await);
+        assert!(!ask(&mut receiver, false, ControlId::Range, a).await);
+        commands_sent(&radar);
+
+        receiver.process_report(&status_report(true)).await.unwrap();
+        let mut between = status_report(true);
+        between[HD_RANGE_A_OFFSET] = (a + 1) as u8;
+        receiver.process_report(&between).await.unwrap();
+
+        assert!(
+            ask(&mut receiver, true, ControlId::Range, a + 1).await,
+            "range A was last asked to be shorter than that"
+        );
+        assert!(commands_sent(&radar).is_empty());
+    }
+
+    /// A command can be lost. A radar that keeps reporting the range it had
+    /// has the last word, for either range.
+    #[tokio::test]
+    async fn a_range_the_radar_never_took_is_given_up() {
+        let (mut receiver, radar) = commanded_dual_range(true).await;
+        receiver.process_report(&status_report(true)).await.unwrap();
+        let a = range_a_index(&receiver);
+        assert!(!ask(&mut receiver, true, ControlId::Range, a - 1).await);
+        assert!(!ask(&mut receiver, false, ControlId::Range, a).await);
+        assert!(receiver.asked_range_meters.is_some());
+        commands_sent(&radar);
+
+        for _ in 0..4 {
+            receiver.process_report(&status_report(true)).await.unwrap();
+        }
+
+        assert_eq!(receiver.asked_range_meters, None);
+        assert_eq!(receiver.range_b.as_ref().unwrap().asked_range_meters, None);
+        assert!(!ask(&mut receiver, false, ControlId::Range, a - 2).await);
+    }
+
+    /// The two ranges are kept in order from the moment dual range is asked
+    /// for, not from the radar's first report of it; also when the transmit
+    /// command that follows did not go out.
+    #[tokio::test]
+    async fn the_ranges_are_kept_in_order_as_soon_as_range_b_is_started() {
+        for transmit_fails in [false, true] {
+            let (mut receiver, radar) = commanded_dual_range(true).await;
+            let longest = receiver.common.info.ranges.len() - 1;
+            let range_b = receiver.range_b.as_mut().unwrap();
+            range_b.command_sender.as_mut().unwrap().fails_after = transmit_fails.then_some(1);
+            assert_eq!(
+                ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await,
+                transmit_fails
+            );
+            commands_sent(&radar);
+
+            assert!(ask(&mut receiver, true, ControlId::Range, longest).await);
+            assert!(commands_sent(&radar).is_empty());
+        }
+    }
+
+    /// A status report from before the radar took the command still says a
+    /// single range. The dual range stays ours to end all the same.
+    #[tokio::test]
+    async fn an_old_report_of_a_single_range_does_not_disown_a_started_range_b() {
+        let (mut receiver, radar) = commanded_dual_range(false).await;
+        assert!(!ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+        receiver
+            .process_report(&status_report(false))
+            .await
+            .unwrap();
+        assert!(receiver.dual_range, "asked for dual range just now");
+        let range_b = receiver.range_b.as_ref().unwrap();
+        assert_eq!(
+            range_b.common.info.controls.get_status(),
+            Some(Power::Transmit),
+            "and shown so"
+        );
+        commands_sent(&radar);
+
+        assert!(!ask(&mut receiver, false, ControlId::Power, STANDBY_POWER).await);
+        assert_eq!(
+            commands_sent(&radar),
+            [STANDBY.to_vec(), DUAL_RANGE_OFF.to_vec()]
+        );
+    }
+
+    /// A radar that never went to dual range is believed in the end, and
+    /// there is then no dual range of ours left to end.
+    #[tokio::test]
+    async fn a_dual_range_the_radar_never_took_is_given_up() {
+        let (mut receiver, radar) = commanded_dual_range(false).await;
+        assert!(!ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+        for _ in 0..4 {
+            receiver
+                .process_report(&status_report(false))
+                .await
+                .unwrap();
+        }
+        assert!(!receiver.dual_range);
+        commands_sent(&radar);
+
+        assert!(!ask(&mut receiver, false, ControlId::Power, STANDBY_POWER).await);
+        assert_eq!(commands_sent(&radar), [STANDBY.to_vec()]);
+    }
+
+    /// A status report that comes before the features report is held back,
+    /// and leaves range A without a distance. A radar that is shown already,
+    /// with the ranges saved for it, does not get its spokes drawn at none.
+    #[tokio::test]
+    async fn range_a_takes_no_spokes_until_its_range_is_known() {
+        let mut receiver = located_hd(None).await;
+        let saved = rd418hd().await.common.info.ranges.clone();
+        receiver.set_ranges(saved);
+        receiver
+            .process_report(&status_report(false))
+            .await
+            .unwrap();
+        assert_eq!(receiver.range_meters, 0, "held back");
+        let mut rx = receiver.common.info.message_tx.subscribe();
+        let spokes: Vec<(u32, u32)> = (0..400).map(|i| (i, 0)).collect();
+
+        for frame in spokes.chunks(8) {
+            receiver.process_report(&hd_frame(frame)).await.unwrap();
+        }
+        assert!(broadcast(&mut rx).is_empty());
+
+        receiver
+            .process_report(&rd_features_report(SINGLE_RANGE_HD_FEATURES))
+            .await
+            .unwrap();
+        receiver
+            .process_report(&status_report(false))
+            .await
+            .unwrap();
+        for frame in spokes.chunks(8) {
+            receiver.process_report(&hd_frame(frame)).await.unwrap();
+        }
+        let a = broadcast(&mut rx);
+        assert!(a.len() > 100, "{}", a.len());
+        assert!(a.iter().all(|&(_, range)| range == 2 * 22224));
+    }
+
+    /// Range B is brought within range A when it starts, also when its
+    /// longer range was asked for a moment ago and not reported yet.
+    #[tokio::test]
+    async fn starting_range_b_brings_the_range_just_asked_for_within_range_a() {
+        let (mut receiver, radar) = commanded_dual_range(true).await;
+        let a = range_a_index(&receiver);
+        let longest = receiver.common.info.ranges.len() - 1;
+        assert!(longest > a);
+
+        assert!(!ask(&mut receiver, true, ControlId::Range, longest).await);
+        commands_sent(&radar);
+        assert!(!ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+
+        assert_eq!(
+            commands_sent(&radar),
+            [
+                range_b_command(a),
+                DUAL_RANGE_ON.to_vec(),
+                TRANSMIT.to_vec()
+            ]
+        );
+    }
+
+    /// A radar whose range B is longer than its range A when it is found
+    /// has that known from the report that lets range B be added, so that
+    /// a range B started before the next report is brought within range A.
+    #[tokio::test]
+    async fn a_range_b_started_before_its_second_report_is_brought_within_range_a() {
+        let mut receiver = located_hd(Some("A")).await;
+        receiver
+            .process_report(&rd_features_report(RD418HD_FEATURES & !0x800))
+            .await
+            .unwrap();
+        let mut report = status_report(false);
+        let longest = report[HD_RANGE_A_OFFSET] + 1;
+        report[HD_RANGE_B_OFFSET] = longest;
+        receiver.process_report(&report).await.unwrap();
+        assert!(add_range_b(&mut receiver));
+        let radar = commanded(&mut receiver).await;
+        let a = range_a_index(&receiver);
+        assert_eq!(a + 1, longest as usize);
+
+        assert!(!ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+
+        assert_eq!(
+            commands_sent(&radar),
+            [
+                range_b_command(a),
+                DUAL_RANGE_ON.to_vec(),
+                TRANSMIT.to_vec()
+            ]
+        );
+    }
+
+    /// The command that ends our dual range when range A stops can fail to
+    /// go out. It is sent on a later status report, once.
+    #[tokio::test]
+    async fn a_dual_range_that_could_not_be_ended_is_ended_later() {
+        let (mut receiver, radar) = commanded_dual_range(false).await;
+        assert!(!ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+        receiver.process_report(&status_report(true)).await.unwrap();
+        commands_sent(&radar);
+
+        receiver.command_sender.as_mut().unwrap().fails_after = Some(1);
+        assert!(!ask(&mut receiver, false, ControlId::Power, STANDBY_POWER).await);
+        assert_eq!(commands_sent(&radar), [STANDBY.to_vec()]);
+        receiver.process_report(&status_report(true)).await.unwrap();
+        assert!(commands_sent(&radar).is_empty(), "still failing");
+
+        receiver.command_sender.as_mut().unwrap().fails_after = None;
+        receiver.process_report(&status_report(true)).await.unwrap();
+        assert_eq!(commands_sent(&radar), [DUAL_RANGE_OFF.to_vec()]);
+        receiver.process_report(&status_report(true)).await.unwrap();
+        assert!(commands_sent(&radar).is_empty(), "sent once");
+    }
+
+    /// A client that starts range B again wants the dual range after all,
+    /// and a dual range that is ours is not ended just for being ours.
+    #[tokio::test]
+    async fn a_dual_range_that_could_not_be_ended_stays_when_range_b_is_started_again() {
+        let (mut receiver, radar) = commanded_dual_range(false).await;
+        assert!(!ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+        receiver.process_report(&status_report(true)).await.unwrap();
+        assert!(commands_sent(&radar).len() == 2, "ours, and nothing owed");
+
+        receiver.command_sender.as_mut().unwrap().fails_after = Some(1);
+        assert!(!ask(&mut receiver, false, ControlId::Power, STANDBY_POWER).await);
+        receiver.command_sender.as_mut().unwrap().fails_after = None;
+        assert!(!ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+        commands_sent(&radar);
+
+        receiver.process_report(&status_report(true)).await.unwrap();
+        assert!(commands_sent(&radar).is_empty());
+    }
+
+    /// The ranges saved for a radar are known before it has said a word.
+    /// Range B is not added on those alone: where the two ranges are set is
+    /// in the status report, and a request for range B is judged by that.
+    #[tokio::test]
+    async fn range_b_waits_for_a_status_report() {
+        let saved = rd418hd().await.common.info.ranges.clone();
+        let mut receiver = located_hd(Some("A")).await;
+        receiver.set_ranges(saved);
+        assert!(!add_range_b(&mut receiver));
+
+        receiver
+            .process_report(&rd_features_report(RD418HD_FEATURES))
+            .await
+            .unwrap();
+        receiver
+            .process_report(&status_report(false))
+            .await
+            .unwrap();
+        assert!(add_range_b(&mut receiver));
+        assert_eq!(receiver.range_b.as_ref().unwrap().range_meters, 231);
+    }
+
+    /// When range B cannot be brought within range A, it is not started:
+    /// the radar is not asked for two ranges it may not combine.
+    #[tokio::test]
+    async fn range_b_does_not_start_when_its_range_cannot_be_brought_within_range_a() {
+        let (mut receiver, radar) = commanded_dual_range(true).await;
+        let longest = receiver.common.info.ranges.len() - 1;
+        assert!(!ask(&mut receiver, true, ControlId::Range, longest).await);
+        commands_sent(&radar);
+        let range_b = receiver.range_b.as_mut().unwrap();
+        range_b.command_sender.as_mut().unwrap().fails_after = Some(0);
+
+        assert!(ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+
+        assert!(commands_sent(&radar).is_empty());
+        assert!(!receiver.dual_range_is_ours);
+    }
+
+    /// A radar with a single range flags every spoke 0, and gets them all.
+    /// A spoke of a second range it is not known to have is not drawn in
+    /// the picture of the first.
+    #[tokio::test]
+    async fn a_single_range_takes_the_spokes_flagged_for_it_alone() {
+        let mut receiver = rd418hd().await;
+        let mut rx = receiver.common.info.message_tx.subscribe();
+
+        let spokes: Vec<(u32, u32)> = (0..400).map(|i| (i, (i % 4 == 3) as u32)).collect();
+        for frame in spokes.chunks(8) {
+            receiver.process_report(&hd_frame(frame)).await.unwrap();
+        }
+
+        let spokes = broadcast(&mut rx);
+        assert!(spokes.len() > 100, "{}", spokes.len());
+        assert!(spokes.iter().all(|(angle, _)| angle % 4 != 3));
     }
 }

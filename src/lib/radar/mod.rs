@@ -521,8 +521,13 @@ pub struct RadarInfo {
     doppler_levels: u8,                  // Intensity sub-levels per direction (0, 1, or 4)
     has_rain_class: bool,                // Radar classifies rain on the wire (Furuno NXT)
     pub dual_range: bool,                // Is it dual range capable?
-    pub sparse_spokes: bool,             // Does it produce fewer spokes than spokes_per_revolution?
-    pub stationary: bool,                // Is radar stationary (shore-based)?
+    /// Whether this is the second range of a radar that has one transmitter
+    /// for both: it transmits only while the radar runs two ranges, so
+    /// asking it to transmit switches the radar to dual range. That is for a
+    /// user to ask, not for `--transmit`.
+    pub shares_transmitter: bool,
+    pub sparse_spokes: bool, // Does it produce fewer spokes than spokes_per_revolution?
+    pub stationary: bool,    // Is radar stationary (shore-based)?
     static_background: StaticBackgroundLayout,
     rotation_timestamp: Instant,
 
@@ -669,6 +674,17 @@ fn radar_key(
     key
 }
 
+/// The key a radar with this hardware id, and this range of a dual range
+/// radar, gets: for asking about a radar before there is a `RadarInfo` of it.
+pub(crate) fn radar_key_of(
+    brand: Brand,
+    hardware_id: Option<&str>,
+    dual: Option<&str>,
+    addr: &SocketAddrV4,
+) -> String {
+    radar_key(brand.to_prefix(), None, hardware_id, dual, addr)
+}
+
 /// The key a radar has when nothing identifies it but its address.
 ///
 /// Used to find settings saved before the radar had a hardware identity.
@@ -804,6 +820,7 @@ impl RadarInfo {
             doppler_levels,
             has_rain_class,
             dual_range: false,
+            shares_transmitter: false,
             sparse_spokes,
             picture: None,
             stationary: args.stationary,
@@ -1298,6 +1315,8 @@ fn distinguishing_suffix_len(keys: &[&str]) -> usize {
 #[derive(Clone)]
 pub struct SharedRadars {
     radars: Arc<RwLock<Radars>>,
+    /// Wakes the locator, which sleeps once it has found what it looks for.
+    locator_wake: Arc<tokio::sync::Notify>,
 }
 
 impl Default for SharedRadars {
@@ -1318,7 +1337,21 @@ impl SharedRadars {
                 arpa_tx: None,
                 tracker_command_tx: None,
             })),
+            locator_wake: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    /// Have the locator look again at what it should listen for, now and
+    /// not at its next tick. For a radar that was forgotten so that its next
+    /// beacon finds it anew. A call made while the locator is busy is kept
+    /// for when it next waits.
+    pub(crate) fn wake_locator(&self) {
+        self.locator_wake.notify_one();
+    }
+
+    /// Wait for [`Self::wake_locator`].
+    pub(crate) async fn locator_woken(&self) {
+        self.locator_wake.notified().await;
     }
 
     // A radar has been found
@@ -1351,6 +1384,12 @@ impl SharedRadars {
     /// while it waits for them to turn up again.
     pub fn known_radars(&self) -> Vec<KnownRadar> {
         self.radars.read().unwrap().persistent_data.known_radars()
+    }
+
+    /// Whether settings are saved for the radar with this key: it was seen
+    /// before under it.
+    pub(crate) fn has_saved_settings(&self, key: &str) -> bool {
+        self.radars.read().unwrap().persistent_data.has_radar(key)
     }
 
     /// What this run does with radar settings, for the status endpoint and
@@ -1985,12 +2024,17 @@ impl SharedRadars {
 
     /// Request all radars to switch to transmit mode
     /// This sends a Power=Transmit control update to each radar's control handler
+    ///
+    /// The second range of a radar with one transmitter is left as it is: it
+    /// stands by whenever the radar runs a single range, and asking it to
+    /// transmit would switch the radar to dual range every time.
     pub fn request_transmit_all(&self) {
         let radars = self.radars.read().unwrap();
         for (key, info) in radars.info.iter() {
             // Check if radar is in standby (can be switched to transmit)
             if let Some(status) = info.controls.get_status()
                 && status == Power::Standby
+                && !info.shares_transmitter
             {
                 log::info!("Requesting transmit mode for radar '{}'", key);
                 let control_value = ControlValue::new(

@@ -246,6 +246,11 @@ impl Persistence {
         }
     }
 
+    /// Whether the settings file has a radar with this key.
+    pub(crate) fn has_radar(&self, key: &str) -> bool {
+        self.config.radars.contains_key(key)
+    }
+
     /// Every radar in the settings file, whether or not it is on the air now.
     pub(crate) fn known_radars(&self) -> Vec<KnownRadar> {
         let mut known: Vec<KnownRadar> = self

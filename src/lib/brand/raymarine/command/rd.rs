@@ -38,11 +38,45 @@ const GAIN: [u8; 2] = [0x01, 0x83];
 /// `CDigitalRadarMsgSetGain`@0x1cc5678 0x18301.
 const HD_GAIN: [u8; 2] = [0x09, 0x83];
 
-fn standard_command(cmd: &mut Vec<u8>, lead: &[u8], value: u8) {
+/// The message that turns 48 RPM on or off, the id and a u32: Axiom v4.09.167
+/// libSystemFunctions `CLNetRadarSource::Set48RPM`@0x1cc3ec0 sends
+/// `CDigitalRadarMsg48RPMEnable`, id 0x18406, in eight bytes.
+const SCAN_SPEED: [u8; 4] = [0x06, 0x84, 0x01, 0x00];
+
+/// Which of its two ranges an HD radar is to apply a command to, in the u32
+/// behind the message id of every command that sets something a range has
+/// of its own. Axiom v4.09.167 libSystemFunctions passes it to each of those
+/// as a `DIG_RADAR_MESSAGE_FLAGS_T` and takes 0 and 1 only. Range A is the
+/// long range and the only one of a radar with a single range, which is why
+/// every such command has always carried a 1 here; range B is the short
+/// range that dual range adds.
+pub(super) const CHANNEL_A: u8 = 1;
+pub(super) const CHANNEL_B: u8 = 0;
+
+/// The message that switches dual range on or off, the id and a u32: Axiom
+/// v4.09.167 libSystemFunctions `CDigitalRadarMsgDualRangeEnable`, id
+/// 0x18103. Taken from the plotter's software; no capture shows one sent.
+const DUAL_RANGE: [u8; 4] = [0x03, 0x81, 0x01, 0x00];
+
+pub(super) fn dual_range_frame(on: bool) -> [u8; 8] {
+    let mut frame = [0; 8];
+    frame[..4].copy_from_slice(&DUAL_RANGE);
+    frame[4] = on as u8;
+    frame
+}
+
+/// Whether `frame` switches dual range on or off, if it is that message.
+fn dual_range_of_frame(frame: &[u8]) -> Option<bool> {
+    [true, false]
+        .into_iter()
+        .find(|&on| frame == dual_range_frame(on))
+}
+
+fn standard_command(cmd: &mut Vec<u8>, lead: &[u8], channel: u8, value: u8) {
     cmd.extend_from_slice(&encode(&RdValueCommand {
         lead: [lead[0], lead[1]],
         _head: [
-            0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x00, channel, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
             0x00, 0x00, 0x00, 0x00,
         ],
         value,
@@ -50,11 +84,11 @@ fn standard_command(cmd: &mut Vec<u8>, lead: &[u8], value: u8) {
     }));
 }
 
-fn on_off_command(cmd: &mut Vec<u8>, lead: &[u8], on_off: u8) {
+fn on_off_command(cmd: &mut Vec<u8>, lead: &[u8], channel: u8, on_off: u8) {
     cmd.extend_from_slice(&encode(&RdOnOffCommand {
         lead: [lead[0], lead[1]],
         _head: [
-            0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x01, 0x00, channel, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         ],
         on_off,
         _tail: [0x00; 7],
@@ -83,7 +117,14 @@ pub async fn set_control(
     value: f64,
     controls: &SharedControls,
 ) -> Result<(), RadarError> {
-    let frames = control_frames(&command.info.ranges, command.hd, cv, value, controls)?;
+    let frames = control_frames(
+        &command.info.ranges,
+        command.hd,
+        command.channel,
+        cv,
+        value,
+        controls,
+    )?;
     if power_request_must_wake(cv, controls.get_status()) {
         super::super::send_wake_burst(&command.info.nic_addr, &super::super::rd_wake_packets())
             .await;
@@ -91,15 +132,23 @@ pub async fn set_control(
     for cmd in frames {
         log::info!("{}: Send command {:02X?}", command.info.key(), cmd);
         command.send(&cmd).await?;
+        if let Some(on) = dual_range_of_frame(&cmd) {
+            command.sent_dual_range = Some(on);
+        }
     }
 
     Ok(())
 }
 
 /// The datagrams that set `cv` on an RD radar, in the order they must be sent.
+///
+/// The radar has one transmitter for both ranges, so a power request for
+/// range B is one for dual range: on, and the radar transmitting, or off,
+/// which leaves range A as it is.
 fn control_frames(
     ranges: &Ranges,
     hd: bool,
+    channel: u8,
     cv: &ControlValue,
     value: f64,
     controls: &SharedControls,
@@ -114,11 +163,14 @@ fn control_frames(
 
     match cv.id {
         ControlId::Power => {
-            let value = match Power::from_value(&cv.as_value()?).unwrap_or(Power::Standby) {
-                Power::Transmit => 1,
-                _ => 0,
-            };
-            cmd.extend_from_slice(&[0x01, 0x80, 0x01, 0x00, value, 0x00, 0x00, 0x00]);
+            let transmit = matches!(Power::from_value(&cv.as_value()?), Ok(Power::Transmit));
+            if channel == CHANNEL_B {
+                frames.push(dual_range_frame(transmit).to_vec());
+                if !transmit {
+                    return Ok(frames);
+                }
+            }
+            cmd.extend_from_slice(&[0x01, 0x80, 0x01, 0x00, transmit as u8, 0, 0, 0]);
         }
 
         ControlId::Range => {
@@ -137,7 +189,7 @@ fn control_frames(
             };
             log::trace!("range {value} -> {index}");
             cmd.extend_from_slice(&[
-                0x01, 0x81, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00,
+                0x01, 0x81, 0x01, 0x00, channel, 0x00, 0x00, 0x00,
                 index, // Range at offset 8 (0 - 1/8, 1 - 1/4, 2 - 1/2, 3 - 3/4, 4 - 1, 5 - 1.5, 6 - 3...)
                 0x00, 0x00, 0x00,
             ]);
@@ -151,40 +203,60 @@ fn control_frames(
 
         ControlId::Gain => {
             let lead = if hd { HD_GAIN } else { GAIN };
-            on_off_command(&mut cmd, &lead, auto);
+            on_off_command(&mut cmd, &lead, channel, auto);
             if auto == 0 {
                 frames.push(std::mem::take(&mut cmd));
-                standard_command(&mut cmd, &lead, level_byte(controls, &cv.id, value));
+                standard_command(
+                    &mut cmd,
+                    &lead,
+                    channel,
+                    level_byte(controls, &cv.id, value),
+                );
             }
         }
         ControlId::Sea => {
-            on_off_command(&mut cmd, &[0x02, 0x83], auto);
+            on_off_command(&mut cmd, &[0x02, 0x83], channel, auto);
             if auto == 0 {
                 frames.push(std::mem::take(&mut cmd));
-                standard_command(&mut cmd, &[0x02, 0x83], level_byte(controls, &cv.id, value));
+                standard_command(
+                    &mut cmd,
+                    &[0x02, 0x83],
+                    channel,
+                    level_byte(controls, &cv.id, value),
+                );
             }
         }
         ControlId::Rain => {
-            on_off_command(&mut cmd, &[0x03, 0x83], enabled);
+            on_off_command(&mut cmd, &[0x03, 0x83], channel, enabled);
             if enabled == 1 {
                 frames.push(std::mem::take(&mut cmd));
-                standard_command(&mut cmd, &[0x03, 0x83], level_byte(controls, &cv.id, value));
+                standard_command(
+                    &mut cmd,
+                    &[0x03, 0x83],
+                    channel,
+                    level_byte(controls, &cv.id, value),
+                );
             }
         }
         ControlId::Ftc => {
-            on_off_command(&mut cmd, &[0x04, 0x83], enabled);
+            on_off_command(&mut cmd, &[0x04, 0x83], channel, enabled);
             if enabled == 1 {
                 frames.push(std::mem::take(&mut cmd));
-                standard_command(&mut cmd, &[0x04, 0x83], level_byte(controls, &cv.id, value));
+                standard_command(
+                    &mut cmd,
+                    &[0x04, 0x83],
+                    channel,
+                    level_byte(controls, &cv.id, value),
+                );
             }
         }
         ControlId::MainBangSuppression => {
-            on_off_command(&mut cmd, &[0x01, 0x82], value as u8);
+            on_off_command(&mut cmd, &[0x01, 0x82], channel, value as u8);
         }
         ControlId::TargetExpansion => {
             let level = value as u8;
             cmd.extend_from_slice(&[
-                0x06, 0x83, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00,
+                0x06, 0x83, 0x01, 0x00, channel, 0x00, 0x00, 0x00,
                 level, // Target expansion at offset 8: 0 - off, 1 - low, 2 - high
                 0x00, 0x00, 0x00,
             ]);
@@ -205,6 +277,11 @@ fn control_frames(
             ]);
         }
 
+        ControlId::ScanSpeed => {
+            cmd.extend_from_slice(&SCAN_SPEED);
+            cmd.extend_from_slice(&(value as u32).to_le_bytes());
+        }
+
         // Non-hardware settings
         _ => return Err(RadarError::CannotSetControlId(cv.id)),
     };
@@ -221,8 +298,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        RdOnOffCommand, RdValueCommand, control_frames, level_byte, on_off_command,
-        power_request_must_wake, standard_command,
+        CHANNEL_A, CHANNEL_B, RdOnOffCommand, RdValueCommand, control_frames, dual_range_frame,
+        level_byte, on_off_command, power_request_must_wake, standard_command,
     };
     use crate::Cli;
     use crate::brand::raymarine::BaseModel;
@@ -280,14 +357,14 @@ mod tests {
     #[test]
     fn rd_command_templates_put_their_payload_where_the_radar_reads_it() {
         let mut cmd = Vec::new();
-        standard_command(&mut cmd, &[0x01, 0x83], 0x42);
+        standard_command(&mut cmd, &[0x01, 0x83], CHANNEL_A, 0x42);
         assert_eq!(cmd.len(), 24);
         assert_eq!(cmd[0..2], [0x01, 0x83]);
         assert_eq!(cmd[20], 0x42, "a level sits at offset 20");
         assert_eq!(cmd[16], 0x00, "and not where an on/off flag goes");
 
         let mut cmd = Vec::new();
-        on_off_command(&mut cmd, &[0x01, 0x83], 1);
+        on_off_command(&mut cmd, &[0x01, 0x83], CHANNEL_A, 1);
         assert_eq!(cmd.len(), 24);
         assert_eq!(cmd[0..2], [0x01, 0x83]);
         assert_eq!(cmd[16], 0x01, "a flag sits at offset 16");
@@ -302,8 +379,15 @@ mod tests {
 
     fn frames(cv: ControlValue) -> Vec<Vec<u8>> {
         let value = cv.as_f64().unwrap_or(0.);
-        control_frames(&Ranges::empty(), false, &cv, value, &rd_controls())
-            .expect("the RD has a command for this control")
+        control_frames(
+            &Ranges::empty(),
+            false,
+            CHANNEL_A,
+            &cv,
+            value,
+            &rd_controls(),
+        )
+        .expect("the RD has a command for this control")
     }
 
     fn with_auto(id: ControlId, auto: bool) -> ControlValue {
@@ -343,7 +427,7 @@ mod tests {
         let cv = with_auto(ControlId::Gain, false);
 
         assert_eq!(
-            control_frames(&Ranges::empty(), true, &cv, 65., &controls).unwrap(),
+            control_frames(&Ranges::empty(), true, CHANNEL_A, &cv, 65., &controls).unwrap(),
             [
                 vec![
                     0x09, 0x83, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
@@ -419,7 +503,8 @@ mod tests {
             .map_wire_range(&ControlId::Gain, 42., 222.)
             .unwrap();
         let frames = |cv: ControlValue, value: f64| {
-            control_frames(&ranges, false, &cv, value, &controls).expect("the RD has this command")
+            control_frames(&ranges, false, CHANNEL_A, &cv, value, &controls)
+                .expect("the RD has this command")
         };
 
         let transmit = ControlValue::new(ControlId::Power, json!(Power::Transmit as i32));
@@ -456,6 +541,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn scan_speed_is_sent_as_the_48_rpm_switch() {
+        let fast = frames(ControlValue::new(ControlId::ScanSpeed, json!(1)));
+        assert_eq!(fast, [vec![0x06, 0x84, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00]]);
+        let normal = frames(ControlValue::new(ControlId::ScanSpeed, json!(0)));
+        assert_eq!(
+            normal,
+            [vec![0x06, 0x84, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]]
+        );
+    }
+
     /// The level is the list index, not scaled onto 0..255: level 1 used to
     /// go out as 3, and levels above that as values the radar rejects.
     #[test]
@@ -467,6 +563,105 @@ mod tests {
         assert_eq!(
             frames,
             [vec![0x07, 0x83, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00]]
+        );
+    }
+
+    // ----- dual range, as the plotter's software has it: never seen sent -----
+
+    /// The frames an HD radar gets for one of its ranges.
+    fn hd_frames(channel: u8, cv: ControlValue) -> Vec<Vec<u8>> {
+        let value = cv.as_f64().unwrap_or(0.);
+        let ranges = Ranges::new_by_distance(&[231, 463, 926, 1389]);
+        let controls = rd_controls();
+        controls.map_wire_range(&ControlId::Gain, 0., 100.).unwrap();
+        control_frames(&ranges, true, channel, &cv, value, &controls)
+            .expect("the RD has a command for this control")
+    }
+
+    fn range_b_frames(cv: ControlValue) -> Vec<Vec<u8>> {
+        hd_frames(CHANNEL_B, cv)
+    }
+
+    #[test]
+    fn dual_range_is_switched_with_its_own_message() {
+        assert_eq!(
+            dual_range_frame(true),
+            [0x03, 0x81, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(
+            dual_range_frame(false),
+            [0x03, 0x81, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]
+        );
+    }
+
+    /// Range B has no transmitter of its own. Starting it switches dual range
+    /// on and has the radar transmit; stopping it only switches dual range
+    /// off, so range A goes on as it was.
+    #[test]
+    fn power_on_range_b_switches_dual_range() {
+        let transmit = ControlValue::new(ControlId::Power, json!(Power::Transmit as i32));
+        assert_eq!(
+            range_b_frames(transmit),
+            [
+                vec![0x03, 0x81, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00],
+                vec![0x01, 0x80, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00],
+            ]
+        );
+        let standby = ControlValue::new(ControlId::Power, json!(Power::Standby as i32));
+        assert_eq!(
+            range_b_frames(standby),
+            [vec![0x03, 0x81, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]]
+        );
+    }
+
+    /// What a range has of its own is set with the range named in the u32
+    /// behind the message id: 1 for range A, as ever, and 0 for range B.
+    #[test]
+    fn a_command_names_the_range_it_is_for() {
+        let per_range = [
+            ControlValue::new(ControlId::Range, json!(1389)),
+            with_auto(ControlId::Gain, false),
+            with_auto(ControlId::Sea, false),
+            with_enabled(ControlId::Rain, true),
+            with_enabled(ControlId::Ftc, true),
+            ControlValue::new(ControlId::MainBangSuppression, json!(1)),
+            ControlValue::new(ControlId::TargetExpansion, json!(1)),
+        ];
+        for cv in per_range {
+            let id = cv.id;
+            let a = hd_frames(CHANNEL_A, cv.clone());
+            let b = range_b_frames(cv);
+            assert_eq!(a.len(), b.len(), "{id:?}");
+            for (a, b) in a.iter().zip(&b) {
+                assert_eq!(a[4..8], [CHANNEL_A, 0, 0, 0], "{id:?} on range A");
+                assert_eq!(b[4..8], [CHANNEL_B, 0, 0, 0], "{id:?} on range B");
+                assert_eq!(a[8..], b[8..], "{id:?} differs in the range alone");
+            }
+        }
+    }
+
+    #[test]
+    fn range_b_gets_its_range_and_gain_in_the_frames_of_range_a() {
+        assert_eq!(
+            range_b_frames(ControlValue::new(ControlId::Range, json!(1389))),
+            [vec![
+                0x01, 0x81, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+            ]]
+        );
+        let mut gain = with_auto(ControlId::Gain, false);
+        gain.value = Some(json!(65));
+        assert_eq!(
+            range_b_frames(gain),
+            [
+                vec![
+                    0x09, 0x83, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                ],
+                vec![
+                    0x09, 0x83, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00,
+                ],
+            ]
         );
     }
 }

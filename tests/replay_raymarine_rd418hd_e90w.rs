@@ -104,8 +104,12 @@ async fn replay_raymarine_rd418hd_e90w() {
                             && power == Some(Power::Transmit as i32 as f64)
                         {
                             // The key comes from the link_id in the 54-byte
-                            // identity beacon (0xb9402e20)
-                            assert_eq!(key, "ray2e20");
+                            // identity beacon (0xb9402e20). The "A" is for
+                            // the first of its two ranges: the radar was
+                            // held back until its features report told of
+                            // the dual range bit, and only then shown.
+                            assert_eq!(key, "ray2e20A");
+                            assert!(radars.get_by_key("ray2e20").is_none());
                             assert_eq!(info.brand, mayara::Brand::Raymarine);
                             // The radar's own settings, from the block of the
                             // range in use in the HD status report.
@@ -113,6 +117,10 @@ async fn replay_raymarine_rd418hd_e90w() {
                             assert_eq!((gain.value, gain.auto), (Some(65.), Some(false)));
                             let sea = info.controls.get(&ControlId::Sea).expect("sea");
                             assert_eq!((sea.value, sea.auto), (Some(10.), Some(false)));
+                            // Offered because the features report has the 48 RPM
+                            // bit, and on in this capture.
+                            let scan_speed = info.controls.get(&ControlId::ScanSpeed);
+                            assert_eq!(scan_speed.and_then(|c| c.value), Some(1.));
                             assert_eq!(info.serial_no.as_deref(), Some("7164511"));
                             assert_eq!(info.spokes_per_revolution, 2048);
                             assert_eq!(info.max_spoke_len, 1024);
@@ -131,6 +139,29 @@ async fn replay_raymarine_rd418hd_e90w() {
                             )
                             .await;
                             common::assert_spokes(&info, &spokes);
+
+                            // Range B is beside it. Dual range is off in this
+                            // capture: range B has its own settings from the
+                            // status report, all the spokes are range A's,
+                            // and range B stands by while the radar transmits.
+                            assert_eq!(info.dual.as_deref(), Some("A"));
+                            assert!(info.controls.user_name().ends_with(" A"));
+                            let b = radars.get_by_key("ray2e20B").expect("range B");
+                            assert_eq!(b.dual.as_deref(), Some("B"));
+                            assert_eq!(b.controls.model_name().as_deref(), Some("RD418HD"));
+                            assert_eq!(b.ranges.all.len(), info.ranges.all.len());
+                            let standby = Some(Power::Standby as i32 as f64);
+                            while b.controls.get(&ControlId::Power).and_then(|c| c.value) != standby
+                            {
+                                assert!(
+                                    tokio::time::Instant::now() < deadline,
+                                    "range B should stand by while dual range is off"
+                                );
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                            }
+                            let gain = b.controls.get(&ControlId::Gain).expect("gain");
+                            assert!(gain.value.is_some(), "range B reads its own block");
+                            assert!(b.controls.get(&ControlId::ScanSpeed).is_none());
 
                             break;
                         }

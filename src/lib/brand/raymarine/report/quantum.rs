@@ -349,7 +349,7 @@ pub(super) fn process_status_report(receiver: &mut RaymarineReportReceiver, data
     // already, so its reports go on being processed while it waits; only its
     // control set waits (#775).
     if !receiver.capabilities_settled {
-        if receiver.hold_for_features() {
+        if receiver.hold_for_features(true) {
             if receiver.common.info.ranges.is_empty() {
                 return;
             }

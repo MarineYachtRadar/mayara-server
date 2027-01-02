@@ -26,6 +26,14 @@ pub(crate) struct Command {
     /// Whether this is an HD radar, which keeps the gain a user sets in
     /// another message than the other RD radars.
     pub(super) hd: bool,
+    /// Which of an HD radar's two ranges this sender commands.
+    channel: u8,
+    /// The dual range command that went out since this was last taken, on or
+    /// off. A request that fails after it still changed the radar.
+    pub(super) sent_dual_range: Option<bool>,
+    /// How many more datagrams go out before sending fails.
+    #[cfg(test)]
+    pub(super) fails_after: Option<usize>,
 }
 
 impl Command {
@@ -37,7 +45,27 @@ impl Command {
             sock: None,
             unicast_mode: unicast,
             hd: false,
+            channel: rd::CHANNEL_A,
+            sent_dual_range: None,
+            #[cfg(test)]
+            fails_after: None,
         }
+    }
+
+    /// The sender for the second range of a dual range HD radar.
+    pub(crate) fn new_range_b(info: RadarInfo, unicast: bool) -> Self {
+        Command {
+            hd: true,
+            channel: rd::CHANNEL_B,
+            ..Command::new(info, BaseModel::RD, unicast)
+        }
+    }
+
+    /// Switch an HD radar between one range and two.
+    pub(crate) async fn set_dual_range(&mut self, on: bool) -> Result<(), RadarError> {
+        let frame = rd::dual_range_frame(on);
+        log::info!("{}: Send command {:02X?}", self.key, frame);
+        self.send(&frame).await
     }
 
     /// Use a caller-provided, already-connected socket for sending instead
@@ -94,6 +122,13 @@ impl Command {
     }
 
     pub async fn send(&mut self, message: &[u8]) -> Result<(), RadarError> {
+        #[cfg(test)]
+        if let Some(left) = &mut self.fails_after {
+            if *left == 0 {
+                return Err(RadarError::Io(std::io::Error::other("made to fail")));
+            }
+            *left -= 1;
+        }
         if self.sock.is_none() {
             if self.unicast_mode {
                 // Unicast topology, shared socket not yet available: drop the
