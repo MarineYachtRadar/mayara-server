@@ -338,11 +338,17 @@ mayara-server --nmea0183 -n udp:0.0.0.0:10110</code></pre>
       <h2 id="dual-range">Dual range</h2>
       <p>
         An HD radar that can run two ranges at once, such as an RD418HD, is
-        listed as two radars: the radar itself, which is its long range, and
-        a second one with a <strong>B</strong> to its name for the short
-        range. Transmit on the second switches dual range on, standby
-        switches it off again. Each has its own range, gain, sea and rain
-        clutter; what the radar has once, such as its bearing alignment, is set on the first.
+        listed as two radars, with an <strong>A</strong> and a
+        <strong>B</strong> to its name: A is its long range, and B the short
+        one. Transmit on B switches dual range on, standby switches it off
+        again. Each has its own range, gain, sea and rain clutter; what the
+        radar has once, such as its bearing alignment, is set on A. On a
+        radar that restricts its two ranges, B cannot be set to a longer
+        range than A, nor A to a shorter one than B, while both run.
+      </p>
+      <p>
+        An HD radar is listed a moment after it is found, once it has told
+        whether it has a second range.
       </p>
       <p>
         This is built from how Raymarine's chartplotters drive the radar and

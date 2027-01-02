@@ -104,8 +104,12 @@ async fn replay_raymarine_rd418hd_e90w() {
                             && power == Some(Power::Transmit as i32 as f64)
                         {
                             // The key comes from the link_id in the 54-byte
-                            // identity beacon (0xb9402e20)
-                            assert_eq!(key, "ray2e20");
+                            // identity beacon (0xb9402e20). The "A" is for
+                            // the first of its two ranges: the radar was
+                            // held back until its features report told of
+                            // the dual range bit, and only then shown.
+                            assert_eq!(key, "ray2e20A");
+                            assert!(radars.get_by_key("ray2e20").is_none());
                             assert_eq!(info.brand, mayara::Brand::Raymarine);
                             // The radar's own settings, from the block of the
                             // range in use in the HD status report.
@@ -136,13 +140,12 @@ async fn replay_raymarine_rd418hd_e90w() {
                             .await;
                             common::assert_spokes(&info, &spokes);
 
-                            // The features report has the dual range bit too,
-                            // so the radar has a second range beside the one
-                            // it had. It is off in this capture: range B has
-                            // its own settings from the status report, all
-                            // the spokes are range A's, and range B stands by
-                            // while the radar transmits.
-                            assert!(info.dual.is_none());
+                            // Range B is beside it. Dual range is off in this
+                            // capture: range B has its own settings from the
+                            // status report, all the spokes are range A's,
+                            // and range B stands by while the radar transmits.
+                            assert_eq!(info.dual.as_deref(), Some("A"));
+                            assert!(info.controls.user_name().ends_with(" A"));
                             let b = radars.get_by_key("ray2e20B").expect("range B");
                             assert_eq!(b.dual.as_deref(), Some("B"));
                             assert_eq!(b.controls.model_name().as_deref(), Some("RD418HD"));

@@ -11,7 +11,7 @@ use crate::brand::CommandSender;
 use crate::brand::raymarine::RaymarineModel;
 use crate::network;
 use crate::radar::range::Ranges;
-use crate::radar::settings::{ControlId, ControlUpdate, ControlValue};
+use crate::radar::settings::{ControlError, ControlId, ControlUpdate, ControlValue};
 use crate::radar::{
     BYTE_LOOKUP_LENGTH, CommandOutcome, CommonRadar, Legend, Power, RadarError, RadarInfo,
     SharedRadars, requested_power,
@@ -21,7 +21,7 @@ use crate::replay::RadarSocket;
 // use super::command::Command;
 use super::command::Command;
 use super::protocol::{MSG_QUANTUM_MODE, MSG_QUANTUM_TARGET_STATUS, QUANTUM_TARGET_STATUS_LENGTH};
-use super::{BaseModel, ExternalControllerWitness, settings};
+use super::{BaseModel, DualRangeRadars, ExternalControllerWitness, settings};
 
 mod quantum;
 mod rd;
@@ -46,9 +46,9 @@ const WAKE_INTERVAL: Duration = Duration::from_secs(3);
 const OBSERVATION_WINDOW: Duration = Duration::from_secs(5);
 const EXTERNAL_QUIET_WINDOW: Duration = Duration::from_secs(60);
 
-/// How many Quantum status reports to let past while waiting for the 0x280007
-/// features report before showing the radar anyway. They arrive about once a
-/// second.
+/// How many status reports of a Quantum or an HD radar to let past while
+/// waiting for its features report (0x280007, 0x010007) before showing the
+/// radar anyway. They arrive about once a second.
 const MAX_STATUS_REPORTS_WITHOUT_FEATURES: u8 = 3;
 
 /// How long to wait for the features report regardless of how many status
@@ -62,16 +62,17 @@ const RD_FEATURES_REPORT_LENGTH: usize = 8;
 /// Whether a radar's ranges — and so the radar itself — should be withheld for
 /// now, waiting on the features report.
 ///
-/// Only a Quantum waits at all, and only until either enough status reports or
-/// enough time has passed: no radar may become undiscoverable over a report we
-/// only assume it sends.
+/// Only a radar whose features decide how it is shown waits at all, a Quantum
+/// for its controls and an HD radar for whether it has two ranges, and only
+/// until either enough status reports or enough time has passed: no radar may
+/// become undiscoverable over a report we only assume it sends.
 fn should_hold_for_features(
-    base_model: BaseModel,
+    waits_for_features: bool,
     features_seen: bool,
     status_reports_without_features: u8,
     waited: Duration,
 ) -> bool {
-    base_model == BaseModel::Quantum
+    waits_for_features
         && !features_seen
         && status_reports_without_features <= MAX_STATUS_REPORTS_WITHOUT_FEATURES
         && waited < MAX_WAIT_FOR_FEATURES
@@ -183,6 +184,11 @@ impl FeatureFlags {
     pub(crate) fn is_quantum(&self) -> bool {
         self.has_flag(super::protocol::FEATURE_QUANTUM)
     }
+    /// Whether the two ranges of a dual range radar may be set freely. If
+    /// not, the short range may not pass the long one.
+    pub(crate) fn has_no_dual_range_restrictions(&self) -> bool {
+        self.has_flag(super::protocol::FEATURE_NO_DUAL_RANGE_RESTRICTIONS)
+    }
     pub(crate) fn is_dual_range_scanner(&self) -> bool {
         self.has_flag(super::protocol::FEATURE_DUAL_RANGE_SCANNER)
     }
@@ -243,19 +249,21 @@ impl FeatureFlags {
 /// Built from what the plotters' software does (research/raymarine/
 /// dual-range.md). No capture shows a radar in dual range and none has been
 /// run in it by mayara.
-struct RangeB {
-    common: CommonRadar,
-    command_sender: Option<Command>,
-    range_meters: u32,
+pub(super) struct RangeB {
+    pub(super) common: CommonRadar,
+    pub(super) command_sender: Option<Command>,
+    pub(super) range_meters: u32,
 }
 
 pub(crate) struct RaymarineReportReceiver {
     common: CommonRadar,
     args: Cli,
     radars: SharedRadars,
-    range_b: Option<RangeB>,
-    /// Range B could not be registered, and is not asked for again.
-    range_b_refused: bool,
+    pub(super) range_b: Option<RangeB>,
+    dual_range_radars: Arc<DualRangeRadars>,
+    /// The radar was forgotten, to be found again with two ranges, and this
+    /// receiver has nothing left to do.
+    pub(super) found_anew: bool,
     /// Whether the radar reports that it runs two ranges.
     dual_range: bool,
     /// Whether mayara switched the radar to dual range, and so has to switch
@@ -331,6 +339,7 @@ impl RaymarineReportReceiver {
         radars: SharedRadars,
         base_model: BaseModel,
         external_seen: Arc<ExternalControllerWitness>,
+        dual_range_radars: Arc<DualRangeRadars>,
     ) -> RaymarineReportReceiver {
         let key = info.key();
 
@@ -400,7 +409,8 @@ impl RaymarineReportReceiver {
             args: args.clone(),
             radars,
             range_b: None,
-            range_b_refused: false,
+            dual_range_radars,
+            found_anew: false,
             dual_range: false,
             dual_range_is_ours: false,
             unicast_mode,
@@ -565,6 +575,9 @@ impl RaymarineReportReceiver {
                                 log::error!("{}: {}", self.common.key, e);
                             }
                             buf.clear();
+                            if self.found_anew {
+                                return Err(RadarError::Shutdown);
+                            }
                             if rd::add_range_b(self)
                                 && let Some(range_b) = &self.range_b
                             {
@@ -593,7 +606,51 @@ impl RaymarineReportReceiver {
         }
     }
 
+    /// Whether the short range may not pass the long one right now. Until
+    /// the radar has said it has no such restriction, it has.
+    fn dual_range_is_restricted(&self) -> bool {
+        !(self.features_seen && self.features.has_no_dual_range_restrictions())
+    }
+
+    /// Tell the client that its range request is refused, if it is one that
+    /// would take the short range past the long one. Returns whether it was.
+    async fn refuse_range_request(&self, range_b: bool, request: &ControlUpdate) -> bool {
+        let cv = &request.control_value;
+        let Some(b) = &self.range_b else {
+            return false;
+        };
+        if cv.id != ControlId::Range || !self.dual_range || !self.dual_range_is_restricted() {
+            return false;
+        }
+        let Ok(value) = cv.as_f64() else {
+            return false;
+        };
+        let requested = range_request_meters(&self.common.info.ranges, value);
+        let other = if range_b {
+            self.range_meters
+        } else {
+            b.range_meters
+        };
+        let Some(e) = dual_range_refusal(range_b, requested, other) else {
+            return false;
+        };
+        let common = if range_b { &b.common } else { &self.common };
+        log::info!("{}: range request refused: {}", common.key, e);
+        if let Err(e) = common
+            .info
+            .controls
+            .send_error_to_client(request.reply_tx.clone(), cv, &e.into())
+            .await
+        {
+            log::warn!("{}: cannot tell the client: {}", common.key, e);
+        }
+        true
+    }
+
     async fn process_range_a_request(&mut self, request: ControlUpdate) {
+        if self.refuse_range_request(false, &request).await {
+            return;
+        }
         let power = requested_power(&request.control_value);
         let outcome = self.handle_control_update(request).await;
         if matches!(outcome, Ok(CommandOutcome::Done))
@@ -604,10 +661,33 @@ impl RaymarineReportReceiver {
     }
 
     async fn process_range_b_request(&mut self, request: ControlUpdate) {
+        if self.refuse_range_request(true, &request).await {
+            return;
+        }
+        let restricted = self.dual_range_is_restricted();
+        let range_a = self.range_meters;
         let Some(range_b) = &mut self.range_b else {
             return;
         };
         let power = requested_power(&request.control_value);
+        // A plotter leaves the ranges as they are when it switches dual range
+        // on. Range B is brought within range A first here, so that the
+        // radar is never asked for two ranges it may not combine.
+        if power == Some(Power::Transmit)
+            && !self.dual_range
+            && restricted
+            && range_a > 0
+            && range_b.range_meters > range_a
+            && let Some(sender) = &mut range_b.command_sender
+        {
+            let within = ControlValue::new(ControlId::Range, serde_json::json!(range_a));
+            if let Err(e) = sender
+                .set_control(&within, &range_b.common.info.controls)
+                .await
+            {
+                log::warn!("{}: range request failed: {}", range_b.common.key, e);
+            }
+        }
         let outcome = range_b
             .common
             .process_control_update(request, &mut range_b.command_sender)
@@ -1006,8 +1086,33 @@ impl RaymarineReportReceiver {
             flags,
         );
         settings::offer_scan_speed_control(&mut self.common.info.controls, features.has_48_rpm());
+        if self.capabilities_settled
+            && features.is_dual_range_scanner()
+            && self.common.info.dual.is_none()
+        {
+            log::warn!(
+                "{}: features report arrived after the radar was shown; it has a \
+                 second range, which is offered only once mayara is restarted",
+                self.common.key,
+            );
+        }
         self.features = features;
         self.features_seen = true;
+    }
+
+    /// Forget this radar, so that its next beacon finds it as one with two
+    /// ranges. Only while it is held back: nobody has been shown it yet.
+    pub(super) fn find_anew_with_two_ranges(&mut self) {
+        let Some(hardware_id) = self.common.info.hardware_id.as_deref() else {
+            return;
+        };
+        log::info!(
+            "{}: radar has two ranges, locating it anew as such",
+            self.common.key
+        );
+        self.dual_range_radars.note(hardware_id);
+        self.radars.remove(&self.common.key);
+        self.found_anew = true;
     }
 
     /// Whether to keep this radar out of sight a little longer.
@@ -1018,11 +1123,15 @@ impl RaymarineReportReceiver {
     /// before its features. Holding back costs at most one status report, since
     /// those repeat about once a second and carry the ranges every time.
     ///
-    /// Two radars never wait. An RD is one: its features report, 0x010007,
-    /// only adds to it, a control or a second range. Nor does a Quantum that simply stays quiet: no radar may
-    /// become undiscoverable over a report we only assume it sends, which is
-    /// the failure both #701 and #713 were about.
-    fn hold_for_features(&mut self) -> bool {
+    /// An HD radar is held back the same way for its 0x010007: whether it
+    /// has a second range decides the key it is known by, which cannot change
+    /// once it is shown. The other RD radars never wait, as their features
+    /// report only adds a control. Nor does a radar that simply stays quiet:
+    /// no radar may become undiscoverable over a report we only assume it
+    /// sends, which is the failure both #701 and #713 were about.
+    ///
+    /// `waits` is whether this radar is one that waits for its features.
+    fn hold_for_features(&mut self, waits: bool) -> bool {
         self.status_reports_without_features =
             self.status_reports_without_features.saturating_add(1);
 
@@ -1032,15 +1141,15 @@ impl RaymarineReportReceiver {
             .elapsed();
 
         let hold = should_hold_for_features(
-            self.base_model,
+            waits,
             self.features_seen,
             self.status_reports_without_features,
             waited,
         );
-        if !hold && !self.features_seen && self.base_model == BaseModel::Quantum {
+        if !hold && !self.features_seen && waits {
             log::warn!(
-                "{}: no 0x280007 features report after {} status reports and {:?}; \
-                 showing the radar with capabilities from its part number instead",
+                "{}: no features report after {} status reports and {:?}; \
+                 showing the radar with what is known without it",
                 self.common.key,
                 self.status_reports_without_features,
                 waited,
@@ -1075,6 +1184,52 @@ fn dual_range_is_ours_after_request(ours: bool, dual_range: bool, power: Option<
         Some(Power::Transmit) => ours || !dual_range,
         Some(_) => false,
         None => ours,
+    }
+}
+
+/// The range a range request asks for, read as the command sender reads it:
+/// a number below the count of ranges is the index of one, and any other is
+/// a distance, for which the first range that reaches it is taken.
+fn range_request_meters(ranges: &Ranges, value: f64) -> u32 {
+    let value = value as i32;
+    let meters = if value >= 0 && (value as usize) < ranges.len() {
+        ranges.get_distance(value as usize)
+    } else {
+        ranges
+            .all
+            .iter()
+            .map(|r| r.distance())
+            .find(|&d| d >= value)
+            .unwrap_or_else(|| ranges.all.last().map_or(0, |r| r.distance()))
+    };
+    meters.max(0) as u32
+}
+
+/// Why a range request on a dual range radar with range restrictions is
+/// refused, if it is: range B, the short range, may reach range A but not
+/// pass it. `other` is the range of the range that is not being set.
+///
+/// A plotter refuses the step that would break this and moves neither range
+/// (Axiom LightHouse v4.09.167 libSystemFunctions
+/// `CRadarProxy::IncreaseRange`@0x1e3bccc and `DecreaseRange`@0x1e3bf74: the
+/// short range steps out, and the long range steps in, only while the short
+/// range index is below the long one).
+fn dual_range_refusal(range_b: bool, requested: u32, other: u32) -> Option<ControlError> {
+    if other == 0 {
+        return None;
+    }
+    match range_b {
+        true if requested > other => Some(ControlError::TooHigh(
+            ControlId::Range,
+            requested as f64,
+            other as f64,
+        )),
+        false if requested < other => Some(ControlError::TooLow(
+            ControlId::Range,
+            requested as f64,
+            other as f64,
+        )),
+        _ => None,
     }
 }
 
@@ -1234,6 +1389,7 @@ mod tests {
             SharedRadars::new(),
             base_model,
             Arc::new(ExternalControllerWitness::default()),
+            Arc::new(super::super::DualRangeRadars::default()),
         )
     }
 
@@ -1793,46 +1949,93 @@ mod tests {
         assert!(has_doppler(&receiver));
     }
 
+    // ----- the ranges of a dual range radar with range restrictions -----
+
+    /// Range B, the short range, may reach range A but not pass it, and
+    /// range A may come down to range B but not below. The request that
+    /// would break this is refused, and the other range is left alone.
+    #[test]
+    fn the_short_range_may_reach_the_long_range_but_not_pass_it() {
+        use super::dual_range_refusal as refusal;
+        use crate::radar::settings::ControlError;
+
+        const A: bool = false;
+        const B: bool = true;
+
+        assert!(refusal(B, 926, 1852).is_none(), "below");
+        assert!(refusal(B, 1852, 1852).is_none(), "equal");
+        assert!(matches!(
+            refusal(B, 2778, 1852),
+            Some(ControlError::TooHigh(ControlId::Range, ..))
+        ));
+
+        assert!(refusal(A, 2778, 1852).is_none(), "above");
+        assert!(refusal(A, 1852, 1852).is_none(), "equal");
+        assert!(matches!(
+            refusal(A, 926, 1852),
+            Some(ControlError::TooLow(ControlId::Range, ..))
+        ));
+
+        // A range not reported yet restricts nothing
+        assert!(refusal(B, 2778, 0).is_none());
+    }
+
+    /// A range request names a range by its index or by a distance.
+    #[test]
+    fn a_range_request_is_read_as_the_command_sender_reads_it() {
+        use super::range_request_meters as meters;
+        use crate::radar::range::{Range, Ranges};
+
+        let ranges = Ranges::new(vec![
+            Range::new(231, 0),
+            Range::new(463, 1),
+            Range::new(926, 2),
+            Range::new(1852, 3),
+        ]);
+        assert_eq!(meters(&ranges, 2.), 926, "an index");
+        assert_eq!(meters(&ranges, 926.), 926, "a distance");
+        assert_eq!(meters(&ranges, 1000.), 1852, "the first range to reach it");
+        assert_eq!(meters(&ranges, 99999.), 1852, "the longest at most");
+    }
+
     // ----- holding a radar back until it says what it can do -----
 
-    /// A radar is visible to clients once it has ranges, so a Quantum waits for
-    /// its features report before getting any — but never for ever, and an RD
-    /// never waits at all.
+    /// A radar is visible to clients once it has ranges, so a Quantum or an
+    /// HD radar waits for its features report before getting any — but never
+    /// for ever, and the other RD radars never wait at all.
     #[test]
-    fn only_a_quantum_waits_for_its_features_report_and_not_indefinitely() {
-        use super::{MAX_STATUS_REPORTS_WITHOUT_FEATURES as MAX, should_hold_for_features};
-        use crate::brand::raymarine::BaseModel;
-
+    fn a_radar_waits_for_its_features_report_only_if_they_matter_and_not_indefinitely() {
         use super::MAX_WAIT_FOR_FEATURES;
+        use super::{MAX_STATUS_REPORTS_WITHOUT_FEATURES as MAX, should_hold_for_features};
         use std::time::Duration;
         const SOON: Duration = Duration::ZERO;
 
-        // A Quantum that has not reported yet is held back...
+        // A radar that waits and has not reported yet is held back...
         for n in 1..=MAX {
             assert!(
-                should_hold_for_features(BaseModel::Quantum, false, n, SOON),
+                should_hold_for_features(true, false, n, SOON),
                 "status report {n} of {MAX} should still wait"
             );
         }
         // ...but only so long: an unobserved variant must not become
         // undiscoverable over a report we only assume it sends.
         assert!(
-            !should_hold_for_features(BaseModel::Quantum, false, MAX + 1, SOON),
+            !should_hold_for_features(true, false, MAX + 1, SOON),
             "past the report limit the radar is shown anyway"
         );
         // Nor may a radar whose reports trickle in wait for ever, so the
         // deadline releases it however few reports have arrived.
         assert!(
-            !should_hold_for_features(BaseModel::Quantum, false, 1, MAX_WAIT_FOR_FEATURES),
+            !should_hold_for_features(true, false, 1, MAX_WAIT_FOR_FEATURES),
             "past the deadline the radar is shown however few reports came"
         );
 
         // Once the report is in there is nothing to wait for.
-        assert!(!should_hold_for_features(BaseModel::Quantum, true, 1, SOON));
+        assert!(!should_hold_for_features(true, true, 1, SOON));
 
-        // An RD has no features report at all and would wait for ever.
+        // A radar whose features only add a control is never held back.
         for n in 1..=MAX + 1 {
-            assert!(!should_hold_for_features(BaseModel::RD, false, n, SOON));
+            assert!(!should_hold_for_features(false, false, n, SOON));
         }
     }
 

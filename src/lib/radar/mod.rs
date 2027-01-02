@@ -669,6 +669,17 @@ fn radar_key(
     key
 }
 
+/// The key a radar with this hardware id, and this range of a dual range
+/// radar, gets: for asking about a radar before there is a `RadarInfo` of it.
+pub(crate) fn radar_key_of(
+    brand: Brand,
+    hardware_id: Option<&str>,
+    dual: Option<&str>,
+    addr: &SocketAddrV4,
+) -> String {
+    radar_key(brand.to_prefix(), None, hardware_id, dual, addr)
+}
+
 /// The key a radar has when nothing identifies it but its address.
 ///
 /// Used to find settings saved before the radar had a hardware identity.
@@ -1351,6 +1362,12 @@ impl SharedRadars {
     /// while it waits for them to turn up again.
     pub fn known_radars(&self) -> Vec<KnownRadar> {
         self.radars.read().unwrap().persistent_data.known_radars()
+    }
+
+    /// Whether settings are saved for the radar with this key: it was seen
+    /// before under it.
+    pub(crate) fn has_saved_settings(&self, key: &str) -> bool {
+        self.radars.read().unwrap().persistent_data.has_radar(key)
     }
 
     /// What this run does with radar settings, for the status endpoint and
