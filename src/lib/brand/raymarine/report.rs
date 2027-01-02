@@ -11,9 +11,10 @@ use crate::brand::CommandSender;
 use crate::brand::raymarine::RaymarineModel;
 use crate::network;
 use crate::radar::range::Ranges;
-use crate::radar::settings::{ControlId, ControlValue};
+use crate::radar::settings::{ControlId, ControlUpdate, ControlValue};
 use crate::radar::{
-    BYTE_LOOKUP_LENGTH, CommonRadar, Legend, Power, RadarError, RadarInfo, SharedRadars,
+    BYTE_LOOKUP_LENGTH, CommandOutcome, CommonRadar, Legend, Power, RadarError, RadarInfo,
+    SharedRadars,
 };
 use crate::replay::RadarSocket;
 
@@ -519,9 +520,7 @@ impl RaymarineReportReceiver {
                     match r {
                         Err(_) => {},
                         Ok(cv) => {
-                            self.note_power_request(&cv.control_value);
-                            self.note_sea_clutter_curve_request(&cv.control_value);
-                            let _ = self.common.process_control_update(cv, &mut self.command_sender).await;
+                            self.handle_control_update(cv).await;
                         },
                     }
                 }
@@ -563,6 +562,20 @@ impl RaymarineReportReceiver {
                 self.common.key
             );
             let _ = cs.send(&super::protocol::SET_TRANSMIT_QUANTUM).await;
+        }
+    }
+
+    async fn handle_control_update(&mut self, cv: ControlUpdate) {
+        let id = cv.control_value.id;
+        self.note_power_request(&cv.control_value);
+        self.note_sea_clutter_curve_request(&cv.control_value);
+        let outcome = self
+            .common
+            .process_control_update(cv, &mut self.command_sender)
+            .await;
+        // The client was told that it failed, so it must not happen later
+        if id == ControlId::SeaClutterCurve && !matches!(outcome, Ok(CommandOutcome::Done)) {
+            self.pending_sea_clutter_curve = None;
         }
     }
 
@@ -1290,7 +1303,14 @@ mod tests {
     #[tokio::test]
     async fn a_sea_clutter_curve_asked_for_in_standby_is_sent_on_transmit() {
         let (mut receiver, radar) = commanded_quantum().await;
-        ask(&mut receiver, ControlId::SeaClutterCurve, 1);
+        let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(1);
+        receiver
+            .handle_control_update(super::ControlUpdate {
+                reply_tx,
+                control_value: super::ControlValue::new(ControlId::SeaClutterCurve, 1.into()),
+            })
+            .await;
+        received(&radar).expect("sent at once as well, which the radar ignores");
 
         let standby = curve_status_report(false, 2);
         receiver.process_report(&standby).await.unwrap();
@@ -1319,6 +1339,29 @@ mod tests {
         ask(&mut receiver, ControlId::SeaClutterCurve, 1);
         receiver.process_report(&transmits).await.unwrap();
 
+        assert_eq!(shown_curve(&receiver), Some(2.));
+        assert_eq!(received(&radar), None);
+    }
+
+    /// Whoever asked got an error, so the curve must not change later on.
+    #[tokio::test]
+    async fn a_refused_sea_clutter_curve_is_not_held() {
+        let (mut receiver, radar) = commanded_quantum().await;
+        let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel(1);
+        let sender = receiver.command_sender.take();
+        receiver
+            .handle_control_update(super::ControlUpdate {
+                reply_tx,
+                control_value: super::ControlValue::new(ControlId::SeaClutterCurve, 1.into()),
+            })
+            .await;
+        assert!(reply_rx.try_recv().unwrap().error.is_some());
+
+        receiver.command_sender = sender;
+        receiver
+            .process_report(&curve_status_report(true, 2))
+            .await
+            .unwrap();
         assert_eq!(shown_curve(&receiver), Some(2.));
         assert_eq!(received(&radar), None);
     }
