@@ -68,6 +68,17 @@ impl RaymarineModel {
         }
     }
 
+    /// The row of a Cyclone of this name.
+    fn cyclone(name: &'static str) -> (BaseModel, bool, usize, bool, &'static str) {
+        (
+            BaseModel::Quantum,
+            true,
+            protocol::CYCLONE_MAX_SPOKE_LEN,
+            true,
+            name,
+        )
+    }
+
     fn try_into(model: &str) -> Option<Self> {
         let (model, hd, max_spoke_len, doppler, name) = match model {
             // All "E" strings derived from the raymarine.app.box.com EU declaration of conformity documents
@@ -93,22 +104,20 @@ impl RaymarineModel {
                 true,
                 "Quantum Q24D",
             ),
-            // Cyclone and Cyclone Pro models, untested, assume works as Quantum
-            // Probably supports higher resulution though...
-            "E70620" => (
-                BaseModel::Quantum,
-                true,
-                protocol::QUANTUM_MAX_SPOKE_LEN,
-                true,
-                "Cyclone",
-            ),
-            "E70621" => (
-                BaseModel::Quantum,
-                true,
-                protocol::QUANTUM_MAX_SPOKE_LEN,
-                true,
-                "Cyclone Pro",
-            ),
+            // The Cyclone pedestals, which the radar is with any of its
+            // antennas. None has been seen: the part numbers and what each is
+            // are the unit types 0x7d to 0x86 in the product table of Axiom
+            // v4.09.167 libSystemFunctions. Doppler is taken to be on all.
+            "E70620" => Self::cyclone("Cyclone"),
+            "E70621" => Self::cyclone("Cyclone Pro"),
+            "E70622" => Self::cyclone("Cyclone Ultra"),
+            "E70623" => Self::cyclone("Cyclone with camera"),
+            "E70624" => Self::cyclone("Cyclone Pro with camera"),
+            "E70625" => Self::cyclone("Cyclone Ultra with camera"),
+            "E70626" => Self::cyclone("Cyclone Ultra KH"),
+            "E70627" => Self::cyclone("Cyclone Ultra KH with camera"),
+            "E70632" => Self::cyclone("Cyclone Pro KH"),
+            "E70633" => Self::cyclone("Cyclone Pro KH with camera"),
             // Magnum, untested, assume works as RD
             "E70484" => (
                 BaseModel::RD,
@@ -253,6 +262,9 @@ type LinkId = u32;
 struct RadarState {
     model_name: Option<String>,
     model: BaseModel,
+    /// A Cyclone by its identity beacon, which has a finer picture than the
+    /// other radars of the Quantum family.
+    cyclone: bool,
 }
 
 /// Witness for "another controller is on the beacon group right now".
@@ -293,23 +305,45 @@ struct RaymarineLocator {
     dual_range: Arc<DualRangeRadars>,
 }
 
-/// The HD radars that said they have a second range, by hardware id.
+/// The HD radars and Cyclones that said they have a second range, by
+/// hardware id.
 ///
 /// A radar is found by its beacon, and a beacon does not tell. The radar's
 /// receiver learns it from the features report while it holds the radar back,
 /// notes it here and forgets the radar. The next beacon, about a second
 /// later, then registers the radar as range A, to which the receiver adds
 /// range B.
+///
+/// A Cyclone whose beacon gave the unit type of a Quantum is noted the same
+/// way, as its picture is sized where the radar is found: its next beacon
+/// then registers it with the picture of a Cyclone.
 #[derive(Default)]
-pub(crate) struct DualRangeRadars(Mutex<HashSet<String>>);
+pub(crate) struct DualRangeRadars {
+    two_ranges: Mutex<HashSet<String>>,
+    cyclones: Mutex<HashSet<String>>,
+}
 
 impl DualRangeRadars {
     pub(crate) fn note(&self, hardware_id: &str) {
-        self.0.lock().unwrap().insert(hardware_id.to_string());
+        self.two_ranges
+            .lock()
+            .unwrap()
+            .insert(hardware_id.to_string());
     }
 
-    fn contains(&self, hardware_id: &str) -> bool {
-        self.0.lock().unwrap().contains(hardware_id)
+    pub(crate) fn contains(&self, hardware_id: &str) -> bool {
+        self.two_ranges.lock().unwrap().contains(hardware_id)
+    }
+
+    pub(crate) fn note_cyclone(&self, hardware_id: &str) {
+        self.cyclones
+            .lock()
+            .unwrap()
+            .insert(hardware_id.to_string());
+    }
+
+    pub(crate) fn is_cyclone(&self, hardware_id: &str) -> bool {
+        self.cyclones.lock().unwrap().contains(hardware_id)
     }
 }
 
@@ -436,6 +470,19 @@ impl RaymarineLocator {
                     log::trace!("{}: data {:?}", from, data);
 
                     let model = info.model;
+                    // The beacons' link_id is the radar's own hardware
+                    // identity: stable across reboots, unique per unit, and
+                    // independent of the address it is reachable on. Its low
+                    // half identifies the unit and its high half the role
+                    // (0xd680 radar, 0xcbc0 the W3 bridge in the same
+                    // housing), so the tail of the formatted value is what
+                    // distinguishes one radar from another.
+                    let hardware_id = format!("{:08x}", link_id);
+                    // A Cyclone by the unit type in its beacon, or one that
+                    // said so itself after it was found as a Quantum.
+                    let cyclone = info.cyclone
+                        || (model == BaseModel::Quantum
+                            && self.dual_range.is_cyclone(&hardware_id));
                     let subtype = data.subtype;
 
                     match model {
@@ -469,6 +516,10 @@ impl RaymarineLocator {
                     let doppler = false; // Improved later when model is known better
 
                     let (spokes_per_revolution, max_spoke_len) = match model {
+                        BaseModel::Quantum if cyclone => (
+                            protocol::CYCLONE_SPOKES_PER_REVOLUTION as usize,
+                            protocol::CYCLONE_MAX_SPOKE_LEN,
+                        ),
                         BaseModel::Quantum => (
                             protocol::QUANTUM_SPOKES_PER_REVOLUTION as usize,
                             protocol::QUANTUM_MAX_SPOKE_LEN,
@@ -508,19 +559,10 @@ impl RaymarineLocator {
                         beacon_report
                     };
 
-                    // The beacons' link_id is the radar's own hardware
-                    // identity: stable across reboots, unique per unit, and
-                    // independent of the address it is reachable on. Its low
-                    // half identifies the unit and its high half the role
-                    // (0xd680 radar, 0xcbc0 the W3 bridge in the same
-                    // housing), so the tail of the formatted value is what
-                    // distinguishes one radar from another.
-                    let hardware_id = format!("{:08x}", link_id);
-
                     // Range A of a radar that has said it has two ranges.
                     // That it has is remembered for this run, and from one
                     // run to the next by the settings saved for its range A.
-                    let dual = (model == BaseModel::RD).then_some("A").filter(|a| {
+                    let dual = Some("A").filter(|a| {
                         self.dual_range.contains(&hardware_id)
                             || radars.has_saved_settings(&crate::radar::radar_key_of(
                                 Brand::Raymarine,
@@ -545,11 +587,21 @@ impl RaymarineLocator {
                         report_addr,
                         report_addr,
                         radar_send,
-                        |id, tx| settings::new(id, tx, &self.args, info.model),
+                        |id, tx| {
+                            if cyclone {
+                                settings::new_cyclone(id, tx, &self.args)
+                            } else {
+                                settings::new(id, tx, &self.args, info.model)
+                            }
+                        },
                         doppler,
-                        false,
+                        // A Cyclone's turn may have fewer spokes than the
+                        // angles its picture is given
+                        cyclone,
                     );
-                    if model == BaseModel::Quantum {
+                    // A Cyclone's own picture is as fine as the grid a
+                    // Quantum's is resampled onto.
+                    if model == BaseModel::Quantum && !cyclone {
                         location_info.set_picture(protocol::QUANTUM_PICTURE);
                     }
                     // Before the link_id identified it, a Raymarine was keyed
@@ -619,6 +671,7 @@ impl RaymarineLocator {
                                 RadarState {
                                     model_name: model_name.clone(),
                                     model,
+                                    cyclone: protocol::beacon56::is_cyclone(s),
                                 },
                             )
                             .is_none()
@@ -671,6 +724,7 @@ impl RaymarineLocator {
                                 RadarState {
                                     model_name: model_name.clone(),
                                     model,
+                                    cyclone: false,
                                 },
                             )
                             .is_none()
@@ -728,13 +782,13 @@ impl RaymarineLocator {
     }
 
     /// Whether this is a radar that its receiver forgot in this run, for its
-    /// next beacon to find it with two ranges. Not one that is known to have
+    /// next beacon to find it with two ranges or as a Cyclone. Not one that is known to have
     /// two ranges from the settings saved for it alone: that can be another
     /// radar than the one the locator had found.
     fn forgot_to_find_anew(&self, info: &RadarInfo) -> bool {
-        info.hardware_id
-            .as_deref()
-            .is_some_and(|hardware_id| self.dual_range.contains(hardware_id))
+        info.hardware_id.as_deref().is_some_and(|hardware_id| {
+            self.dual_range.contains(hardware_id) || self.dual_range.is_cyclone(hardware_id)
+        })
     }
 
     fn found(
@@ -1681,12 +1735,145 @@ mod tests {
             ("E70344", "Quantum Q24W", false),
             ("E70498", "Quantum Q24D", true),
             ("E70620", "Cyclone", true),
+            ("E70621", "Cyclone Pro", true),
+            ("E70622", "Cyclone Ultra", true),
+            ("E70623", "Cyclone with camera", true),
+            ("E70624", "Cyclone Pro with camera", true),
+            ("E70625", "Cyclone Ultra with camera", true),
+            ("E70626", "Cyclone Ultra KH", true),
+            ("E70627", "Cyclone Ultra KH with camera", true),
+            ("E70632", "Cyclone Pro KH", true),
+            ("E70633", "Cyclone Pro KH with camera", true),
             ("E92142", "RD418HD", false),
         ] {
             let model = RaymarineModel::try_into(part)
                 .unwrap_or_else(|| panic!("{part} must be a known part number"));
             assert_eq!(model.name, model_name, "{part} name");
             assert_eq!(model.doppler, doppler, "{part} Doppler capability");
+        }
+    }
+
+    /// Every Cyclone pedestal the plotter's product table has is known, with
+    /// the room its spokes need; the part numbers between them, which that
+    /// table does not have, are not taken for radars.
+    #[test]
+    fn every_cyclone_pedestal_is_known() {
+        for part in [
+            "E70620", "E70621", "E70622", "E70623", "E70624", "E70625", "E70626", "E70627",
+            "E70632", "E70633",
+        ] {
+            let model = RaymarineModel::try_into(part)
+                .unwrap_or_else(|| panic!("{part} must be a known part number"));
+            assert_eq!(model.model, BaseModel::Quantum, "{part}");
+            assert!(model.name.starts_with("Cyclone"), "{part}");
+            assert_eq!(
+                model.max_spoke_len,
+                protocol::CYCLONE_MAX_SPOKE_LEN,
+                "{part}"
+            );
+        }
+        for part in ["E70619", "E70628", "E70629", "E70630", "E70631", "E70634"] {
+            assert!(RaymarineModel::try_into(part).is_none(), "{part}");
+        }
+        for (part, max_spoke_len) in [("E70210", 252), ("E70344", 252), ("E70498", 252)] {
+            let model = RaymarineModel::try_into(part).unwrap();
+            assert_eq!(model.max_spoke_len, max_spoke_len, "{part}");
+        }
+    }
+
+    /// A Cyclone, known by the unit type in its identity beacon, is given a
+    /// picture of its own size, sent as the radar gives it. A Quantum keeps
+    /// its 250 spokes of 252 samples, resampled for clients.
+    #[test]
+    fn a_cyclone_is_located_with_a_finer_picture_than_a_quantum() {
+        use crate::radar::settings::ControlId;
+
+        // The beacons of a Quantum from MarineYachtRadar/mayara-server#701;
+        // those of the Cyclones differ in the unit type alone, which no
+        // capture shows.
+        const BEACON_56: [u8; 56] = [
+            0x01, 0x00, 0x00, 0x00, 0x4C, 0x00, 0x00, 0x00, 0x37, 0x39, 0x82, 0xCB, 0xA2, 0x00,
+            0x00, 0x00, 0x9B, 0x00, 0xA8, 0xC0, 0x51, 0x75, 0x61, 0x6E, 0x74, 0x75, 0x6D, 0x52,
+            0x61, 0x64, 0x61, 0x72, 0x00, 0x00, 0x00, 0x00, 0xA5, 0xA5, 0xA5, 0xA5, 0xE4, 0x7F,
+            0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0xA5, 0xA5, 0xA5, 0xA5, 0x02, 0x00, 0x00, 0x00,
+        ];
+        const BEACON_36: [u8; 36] = [
+            0x00, 0x00, 0x00, 0x00, 0x37, 0x39, 0x82, 0xCB, 0x28, 0x00, 0x00, 0x00, 0x03, 0x00,
+            0x64, 0x00, 0x06, 0x08, 0x10, 0x00, 0x01, 0x9B, 0x01, 0xE8, 0x0E, 0x0A, 0x0A, 0x00,
+            0x42, 0x07, 0x12, 0xC6, 0x0F, 0x0A, 0x00, 0x00,
+        ];
+        const SRC: Ipv4Addr = Ipv4Addr::new(198, 18, 7, 66);
+
+        let locate = |subtype: u32| {
+            let args = Cli::parse_from(["mayara-server"]);
+            let mut locator = RaymarineLocator::new(args);
+            let mut identity = BEACON_56;
+            identity[4..8].copy_from_slice(&subtype.to_le_bytes());
+            locator.process_beacon_56_report(&identity, &SRC).unwrap();
+            let (info, model) = locator
+                .process_beacon_36_report(&BEACON_36, &SRC, &SRC, &SharedRadars::new())
+                .unwrap()
+                .expect("radar should be created");
+            assert_eq!(model, BaseModel::Quantum);
+            info
+        };
+
+        for subtype in protocol::beacon56::CYCLONE_FIRST..=protocol::beacon56::CYCLONE_LAST {
+            let info = locate(subtype);
+            assert_eq!(info.spokes_per_revolution, 2048, "{subtype:#x}");
+            assert_eq!(info.max_spoke_len, 1024, "{subtype:#x}");
+            assert_eq!(info.picture_spokes(), 2048, "{subtype:#x}");
+            assert_eq!(info.picture_spoke_len(), 1024, "{subtype:#x}");
+            assert!(!info.has_picture(), "{subtype:#x}");
+            // Its turn may have half the spokes, which a client fills in
+            assert!(info.sparse_spokes, "{subtype:#x}");
+            assert!(info.controls.get(&ControlId::SpokeProcessing).is_some());
+            assert!(info.controls.get(&ControlId::ImageResolution).is_none());
+        }
+
+        // A Cyclone that gave the unit type of a Quantum, and said what it
+        // is after it was found: its receiver noted it and forgot it, and
+        // the next beacon finds it as a Cyclone.
+        {
+            let args = Cli::parse_from(["mayara-server"]);
+            let mut locator = RaymarineLocator::new(args);
+            locator.process_beacon_56_report(&BEACON_56, &SRC).unwrap();
+            let radars = SharedRadars::new();
+            let (info, _) = locator
+                .process_beacon_36_report(&BEACON_36, &SRC, &SRC, &radars)
+                .unwrap()
+                .expect("radar should be created");
+            assert_eq!(info.spokes_per_revolution, 250);
+            assert!(!locator.forgot_to_find_anew(&info));
+
+            locator
+                .dual_range
+                .note_cyclone(info.hardware_id.as_deref().unwrap());
+            let (info, model) = locator
+                .process_beacon_36_report(&BEACON_36, &SRC, &SRC, &radars)
+                .unwrap()
+                .expect("radar should be created");
+            assert_eq!(model, BaseModel::Quantum);
+            assert!(locator.forgot_to_find_anew(&info));
+            assert_eq!(info.spokes_per_revolution, 2048);
+            assert_eq!(info.max_spoke_len, 1024);
+            assert!(!info.has_picture());
+            assert!(info.sparse_spokes);
+            assert_eq!(info.dual, None, "that it has two ranges is another matter");
+            assert!(info.controls.get(&ControlId::ImageResolution).is_none());
+        }
+
+        for subtype in [
+            protocol::beacon56::QUANTUM,
+            protocol::beacon56::QUANTUM_ALT,
+            protocol::beacon56::QUANTUM_WIFI,
+        ] {
+            let info = locate(subtype);
+            assert_eq!(info.spokes_per_revolution, 250, "{subtype:#x}");
+            assert_eq!(info.max_spoke_len, 252, "{subtype:#x}");
+            assert!(info.has_picture(), "{subtype:#x}");
+            assert_eq!(info.picture_spokes(), 2000, "{subtype:#x}");
+            assert!(info.controls.get(&ControlId::ImageResolution).is_some());
         }
     }
 
@@ -1997,6 +2184,19 @@ mod tests {
             .expect("0x4c identity beacon must register its link_id");
         assert_eq!(state.model_name.as_deref(), Some("QuantumRadar"));
         assert_eq!(state.model, BaseModel::Quantum);
+
+        // Found as a radar with one range, until its receiver has learnt
+        // from the features report that it is a Cyclone with two. The next
+        // beacon then finds range A.
+        assert_eq!(info.dual, None);
+        let key = info.key();
+        locator.dual_range.note("cb823937");
+        let (info, _) = locator
+            .process_beacon_36_report(&BEACON_36, &SRC, &SRC, radars)
+            .unwrap()
+            .expect("radar should be created");
+        assert_eq!(info.dual.as_deref(), Some("A"));
+        assert_eq!(info.key(), format!("{key}A"));
     }
 
     #[test]

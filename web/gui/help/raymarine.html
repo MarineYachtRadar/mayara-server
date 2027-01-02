@@ -304,11 +304,38 @@ mayara-server --nmea0183 -n udp:0.0.0.0:10110</code></pre>
             <tr><td>Quantum Q24W (WiFi)</td><td>No</td></tr>
             <tr><td>Quantum Q24D</td><td>Yes</td></tr>
             <tr><td>Quantum 2 Q24D</td><td>Yes</td></tr>
-            <tr><td>Cyclone</td><td>Yes</td></tr>
-            <tr><td>Cyclone Pro</td><td>Yes</td></tr>
+            <tr><td>Cyclone, Cyclone Pro, Cyclone Ultra</td><td>Yes</td></tr>
           </tbody>
         </table>
       </div>
+
+      <h3 id="cyclone">Cyclone</h3>
+      <p>
+        The Quantums have been run with Mayara; a Cyclone has not. Mayara has
+        never seen a Cyclone or a capture of one, and everything it does with
+        one is built from the software of a Raymarine chartplotter:
+      </p>
+      <ul>
+        <li>finding the radar and telling which Cyclone it is, with or without a camera;</li>
+        <li>its status: power, range, mode, gain, colour gain, sea and rain clutter, interference rejection;</li>
+        <li>its three modes, Harbor, Offshore and Bird;</li>
+        <li>its picture, which is finer than a Quantum's: the chartplotter's own simulator has 1024 spokes a turn with 926 samples each, where a Quantum has 250 spokes of up to 252. Mayara takes up to 2048 spokes of 1024 samples, as the radar says it sends, and passes them on as they are;</li>
+        <li><a href="#dual-range">dual range</a>.</li>
+      </ul>
+      <p>
+        A Cyclone is told from a Quantum by the unit type it announces. One
+        that announces another type than the ten Mayara knows is recognised
+        a moment later, by what it reports about itself, and is then found
+        once more as a Cyclone: it may appear, go and come back within a few
+        seconds of starting.
+      </p>
+      <p>
+        Still to be confirmed on a radar is all of the above, and Doppler.
+        Beam sharpening, close target expansion and bird mode sensitivity are
+        not offered. If you have a Cyclone, a
+        <a href="https://github.com/MarineYachtRadar/mayara-server/blob/main/docs/capturing-traffic.md">capture</a>
+        is very welcome.
+      </p>
 
       <p>
         Only the <strong>Q24W</strong> was WiFi-only, and it is discontinued.
@@ -346,24 +373,27 @@ mayara-server --nmea0183 -n udp:0.0.0.0:10110</code></pre>
 
       <h2 id="dual-range">Dual range</h2>
       <p>
-        An HD radar that can run two ranges at once, such as an RD418HD, is
-        listed as two radars, with an <strong>A</strong> and a
-        <strong>B</strong> to its name: A is its long range, and B the short
-        one. Transmit on B switches dual range on, standby switches it off
-        again. Each has its own range, gain, sea and rain clutter; what the
-        radar has once, such as its bearing alignment, is set on A. On a
-        radar that restricts its two ranges, B cannot be set to a longer
-        range than A, nor A to a shorter one than B, while both run.
+        An HD radar that can run two ranges at once, such as an RD418HD, and
+        a Cyclone that can, is listed as two radars, with an
+        <strong>A</strong> and a <strong>B</strong> to its name: A is its long
+        range, and B the short one. Transmit on B switches dual range on,
+        standby switches it off again. Each has its own range, gain, sea and
+        rain clutter, and on a Cyclone its own mode and interference
+        rejection; what the radar has once, such as its bearing alignment, is
+        set on A. On a radar that restricts its two ranges, B cannot be set to
+        a longer range than A, nor A to a shorter one than B, while both run.
       </p>
       <p>
-        An HD radar is listed a moment after it is found, once it has told
-        whether it has a second range.
+        Such a radar is listed a moment after it is found, once it has told
+        whether it has a second range. The Quantum and Quantum 2 have a single
+        range.
       </p>
       <p>
         This is built from how Raymarine's chartplotters drive the radar and
-        has not been tried on a radar yet. If you have one, a
-        <a href="https://github.com/MarineYachtRadar/mayara-server/blob/main/docs/capturing-traffic.md">capture</a> with dual range
-        on is welcome.
+        has not been tried on a radar yet; of a Cyclone Mayara has never seen
+        any traffic at all. If you have one of these radars, a
+        <a href="https://github.com/MarineYachtRadar/mayara-server/blob/main/docs/capturing-traffic.md">capture</a>,
+        best with dual range on, is welcome.
       </p>
 
       <h2>Troubleshooting</h2>
