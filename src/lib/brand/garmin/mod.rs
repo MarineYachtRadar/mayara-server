@@ -686,6 +686,9 @@ impl GarminLocator {
             info_b.controls.set_model_name(name_b);
             info_b.controls.set_user_name(user_b);
             info_b.set_ranges(ranges);
+            // Range B transmits only in dual range, so `--transmit` must not
+            // start it: that would switch the radar to dual range.
+            info_b.shares_transmitter = true;
             Some(info_b)
         } else {
             None

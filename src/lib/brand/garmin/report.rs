@@ -2335,6 +2335,7 @@ mod tests {
     struct DualRangeRadar {
         receiver: GarminReportReceiver,
         radar: std::net::UdpSocket,
+        radars: SharedRadars,
     }
 
     impl DualRangeRadar {
@@ -2374,10 +2375,18 @@ mod tests {
                     false,
                 )
             };
-            let (a, b) = (range("A"), range("B"));
+            let (a, mut b) = (range("A"), range("B"));
+            // As the locator registers the two
+            b.shares_transmitter = true;
+            let a = radars.add(a).unwrap();
+            let b = radars.add(b).unwrap();
             let mut receiver = GarminReportReceiver::new(&args, a, radars.clone());
-            receiver.set_range_b(&args, b, radars);
-            let mut this = DualRangeRadar { receiver, radar };
+            receiver.set_range_b(&args, b, radars.clone());
+            let mut this = DualRangeRadar {
+                receiver,
+                radar,
+                radars,
+            };
             this.reports(STATE_STANDBY, false);
             this
         }
@@ -2464,6 +2473,29 @@ mod tests {
 
         let sent = fantom.asks(DUAL_RANGE_B, Power::Standby).await;
         assert_eq!(sent, [STANDBY, SINGLE]);
+    }
+
+    /// `--transmit` has every radar in standby asked to transmit. Range B
+    /// stands by whenever the radar runs a single range, and asking it to
+    /// transmit would switch the radar to dual range, which nobody asked.
+    #[tokio::test]
+    async fn range_b_is_not_started_by_the_transmit_option() {
+        let mut fantom = DualRangeRadar::new();
+        assert_eq!(fantom.shown(), [Some(Power::Standby); 2]);
+        fantom.radars.request_transmit_all();
+        let a = &mut fantom.receiver.common;
+        assert!(a.control_update_rx.try_recv().is_ok());
+        let b = fantom.receiver.common_b.as_mut().unwrap();
+        assert!(b.control_update_rx.try_recv().is_err());
+
+        fantom.reports(STATE_TRANSMIT, false);
+        assert_eq!(
+            fantom.shown(),
+            [Some(Power::Transmit), Some(Power::Standby)]
+        );
+        fantom.radars.request_transmit_all();
+        let b = fantom.receiver.common_b.as_mut().unwrap();
+        assert!(b.control_update_rx.try_recv().is_err());
     }
 
     /// Range A keeps transmitting when Range B stops, whether A was started
