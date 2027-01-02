@@ -166,6 +166,31 @@ jobs:
       env:
         MAYARA_REQUIRE_RECORDINGS: "1"
 
+  # Each release is also built for 32-bit MIPS, which lacks things the other
+  # targets have, 64-bit atomics among them, so it is built here before a
+  # release needs it. Not on pull requests: it takes a nightly compiler, and a
+  # bad nightly must not hold one up. Keep the build in step with release.yml.
+  mipsel:
+    name: Build mipsel-unknown-linux-musl
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+    - uses: dtolnay/rust-toolchain@nightly
+      with:
+        components: rust-src
+    - uses: swatinem/rust-cache@v2
+      with:
+        key: mipsel-unknown-linux-musl
+    - name: Install Cross
+      run: cargo install cross
+    - name: Build
+      run: cross build -Z build-std=std,panic_abort --release --target mipsel-unknown-linux-musl
+
   # Not on pull requests: GitHub often has no macOS runner to give, and the
   # job then sits for a quarter of an hour before it is cancelled. main still
   # gets built, and a release builds its own macOS binary.
