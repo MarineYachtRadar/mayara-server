@@ -320,6 +320,8 @@ impl OnwaReportReceiver {
         if let Some(command) = self.command_sender.as_mut() {
             command.set_ranges_offered(needed);
         }
+        // A client keeps the list it was given when it first saw the radar
+        self.common.info.controls.announce_controls();
     }
 
     fn process_reply(&mut self, data: &[u8]) {
@@ -353,16 +355,27 @@ impl OnwaReportReceiver {
 
 #[cfg(test)]
 mod tests {
+    use tokio::sync::broadcast;
+
     use super::*;
+    use crate::stream::SignalKDelta;
 
     fn receiver() -> OnwaReportReceiver {
+        receiver_with_client().0
+    }
+
+    /// A receiver, and what a client connected to it gets.
+    fn receiver_with_client() -> (OnwaReportReceiver, broadcast::Receiver<SignalKDelta>) {
         use clap::Parser;
         let args = Cli::parse_from(["mayara-server", "--replay"]);
+        let mut client = None;
         let mut info = crate::radar::ui_strings::radar_info(crate::Brand::Onwa, &args, |id, tx| {
+            client = Some(tx.subscribe());
             super::super::settings::new(id, tx, &args)
         });
         info.set_ranges(Ranges::new_by_distance(&RANGES[..RANGES_ALWAYS_OFFERED]));
-        OnwaReportReceiver::new(&args, SharedRadars::new(), info)
+        let receiver = OnwaReportReceiver::new(&args, SharedRadars::new(), info);
+        (receiver, client.unwrap())
     }
 
     /// The range shown and the longest one offered, in metres.
@@ -399,6 +412,23 @@ mod tests {
             ranges(&receiver),
             (Some(RANGES[3] as f64), Some(RANGES[16]))
         );
+    }
+
+    /// A GUI that is open when the chartplotter selects 64 NM has no such range
+    /// yet, and would step from there to the shortest one.
+    #[test]
+    fn a_connected_client_is_told_of_a_longer_range() {
+        use crate::radar::settings::announced_definitions;
+
+        let (mut receiver, mut client) = receiver_with_client();
+        receiver.process_reply(b"#ACMD,$RDACK,$TXRNG,16*\r\n");
+        let announced = announced_definitions(&mut client);
+        let offered = announced["range"]["validValues"].as_array().unwrap();
+        assert_eq!(
+            offered.last().unwrap().as_f64(),
+            ranges(&receiver).1.map(f64::from)
+        );
+        assert_eq!(offered.len(), 17);
     }
 
     /// A chartplotter's zoom mode spreads the selected range over twice as
