@@ -262,6 +262,9 @@ pub(crate) struct RaymarineReportReceiver {
     args: Cli,
     radars: SharedRadars,
     pub(super) range_b: Option<RangeB>,
+    /// What the last status report of an HD radar told of range B, and the
+    /// state the radar was in.
+    range_b_report: Option<(rd::Settings, Power)>,
     dual_range_radars: Arc<DualRangeRadars>,
     /// The radar was forgotten, to be found again with two ranges, and this
     /// receiver has nothing left to do.
@@ -420,6 +423,7 @@ impl RaymarineReportReceiver {
             range_b: None,
             dual_range_radars,
             found_anew: false,
+            range_b_report: None,
             asked_dual_range: None,
             asked_range_meters: None,
             dual_range: false,
