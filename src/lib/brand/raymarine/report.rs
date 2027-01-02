@@ -959,12 +959,18 @@ impl RaymarineReportReceiver {
         cv: ControlUpdate,
     ) -> Result<CommandOutcome, RadarError> {
         let id = cv.control_value.id;
+        let pending_transmit = (self.pending_transmit, self.pending_transmit_of_range_b);
         self.note_power_request(&cv.control_value);
         self.note_sea_clutter_curve_request(&cv.control_value);
         let outcome = self
             .common
             .process_control_update(cv, &mut self.command_sender)
             .await;
+        // A power request that was refused changes nothing in what is still
+        // to be sent, whichever range asked for that
+        if id == ControlId::Power && !matches!(outcome, Ok(CommandOutcome::Done)) {
+            (self.pending_transmit, self.pending_transmit_of_range_b) = pending_transmit;
+        }
         // The client was told that it failed, so it must not happen later
         if id == ControlId::SeaClutterCurve && !matches!(outcome, Ok(CommandOutcome::Done)) {
             self.pending_sea_clutter_curve = None;

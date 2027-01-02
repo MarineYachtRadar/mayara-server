@@ -2369,6 +2369,47 @@ mod tests {
         assert_eq!(commands_sent(&radar), [TRANSMIT.to_vec()]);
     }
 
+    /// A transmit of range A that could not be sent changes nothing in what
+    /// is still to be sent: the start of range B stays its own, to take back.
+    #[tokio::test]
+    async fn a_refused_transmit_of_range_a_leaves_the_start_of_range_b_its_own() {
+        let (mut receiver, radar) = commanded_cyclone(false).await;
+        receiver
+            .common
+            .set_value(&ControlId::Power, Power::Off as i32 as f64);
+        assert!(!ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+
+        receiver.command_sender.as_mut().unwrap().fails_after = Some(0);
+        assert!(ask(&mut receiver, false, ControlId::Power, TRANSMIT_POWER).await);
+        assert!(receiver.pending_transmit, "the start of range B stands");
+        receiver.command_sender.as_mut().unwrap().fails_after = None;
+
+        assert!(!ask(&mut receiver, true, ControlId::Power, STANDBY_POWER).await);
+        assert!(!receiver.pending_transmit, "and is taken back");
+        commands_sent(&radar);
+        receiver.process_report(&standby_report()).await.unwrap();
+        assert!(commands_sent(&radar).is_empty());
+
+        // Nor does a refused one of range A leave a transmit to be sent,
+        // or a refused standby take one back
+        let (mut receiver, radar) = commanded_cyclone(false).await;
+        receiver
+            .common
+            .set_value(&ControlId::Power, Power::Off as i32 as f64);
+        receiver.command_sender.as_mut().unwrap().fails_after = Some(0);
+        assert!(ask(&mut receiver, false, ControlId::Power, TRANSMIT_POWER).await);
+        assert!(!receiver.pending_transmit);
+        receiver.command_sender.as_mut().unwrap().fails_after = None;
+        assert!(!ask(&mut receiver, false, ControlId::Power, TRANSMIT_POWER).await);
+        receiver.command_sender.as_mut().unwrap().fails_after = Some(0);
+        assert!(ask(&mut receiver, false, ControlId::Power, STANDBY_POWER).await);
+        assert!(receiver.pending_transmit);
+        receiver.command_sender.as_mut().unwrap().fails_after = None;
+        commands_sent(&radar);
+        receiver.process_report(&standby_report()).await.unwrap();
+        assert_eq!(commands_sent(&radar), [TRANSMIT.to_vec()]);
+    }
+
     /// A radar found as a Quantum, by the unit type in its beacon, with the
     /// 250 spokes to a turn of one.
     fn found_as_quantum(hardware_id: Option<&str>) -> RaymarineReportReceiver {
