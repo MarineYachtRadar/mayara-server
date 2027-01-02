@@ -335,6 +335,15 @@ mayara-server --nmea0183 -n udp:0.0.0.0:10110</code></pre>
       </div>
       <p>RD-series radars are wired Ethernet only.</p>
 
+      <h2 id="scan-speed">Scan speed</h2>
+      <p>
+        An HD radar that says it can turn at 48 RPM gets a
+        <strong>Scan speed</strong> control with Normal and Fast. Reading the
+        speed back is tested against recordings of an RD418HD; setting it is
+        built from how Raymarine's chartplotters do it and has not been tried
+        on a radar yet.
+      </p>
+
       <h2 id="dual-range">Dual range</h2>
       <p>
         An HD radar that can run two ranges at once, such as an RD418HD, is
