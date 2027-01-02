@@ -521,8 +521,13 @@ pub struct RadarInfo {
     doppler_levels: u8,                  // Intensity sub-levels per direction (0, 1, or 4)
     has_rain_class: bool,                // Radar classifies rain on the wire (Furuno NXT)
     pub dual_range: bool,                // Is it dual range capable?
-    pub sparse_spokes: bool,             // Does it produce fewer spokes than spokes_per_revolution?
-    pub stationary: bool,                // Is radar stationary (shore-based)?
+    /// Whether this is the second range of a radar that has one transmitter
+    /// for both: it transmits only while the radar runs two ranges, so
+    /// asking it to transmit switches the radar to dual range. That is for a
+    /// user to ask, not for `--transmit`.
+    pub shares_transmitter: bool,
+    pub sparse_spokes: bool, // Does it produce fewer spokes than spokes_per_revolution?
+    pub stationary: bool,    // Is radar stationary (shore-based)?
     static_background: StaticBackgroundLayout,
     rotation_timestamp: Instant,
 
@@ -815,6 +820,7 @@ impl RadarInfo {
             doppler_levels,
             has_rain_class,
             dual_range: false,
+            shares_transmitter: false,
             sparse_spokes,
             picture: None,
             stationary: args.stationary,
@@ -2018,12 +2024,17 @@ impl SharedRadars {
 
     /// Request all radars to switch to transmit mode
     /// This sends a Power=Transmit control update to each radar's control handler
+    ///
+    /// The second range of a radar with one transmitter is left as it is: it
+    /// stands by whenever the radar runs a single range, and asking it to
+    /// transmit would switch the radar to dual range every time.
     pub fn request_transmit_all(&self) {
         let radars = self.radars.read().unwrap();
         for (key, info) in radars.info.iter() {
             // Check if radar is in standby (can be switched to transmit)
             if let Some(status) = info.controls.get_status()
                 && status == Power::Standby
+                && !info.shares_transmitter
             {
                 log::info!("Requesting transmit mode for radar '{}'", key);
                 let control_value = ControlValue::new(

@@ -794,6 +794,7 @@ pub(super) fn add_range_b(receiver: &mut RaymarineReportReceiver) -> bool {
     info.legacy_addr = a.legacy_addr;
     info.serial_no = a.serial_no.clone();
     info.dual_range = true;
+    info.shares_transmitter = true;
     info.controls
         .set_string(&ControlId::UserName, info.key())
         .unwrap();
@@ -1796,6 +1797,36 @@ mod tests {
         let b = broadcast(&mut rx_b);
         assert!(b.len() > 100, "{}", b.len());
         assert!(b.iter().all(|&(_, range)| range == 2 * 231));
+    }
+
+    /// `--transmit` has every radar in standby asked to transmit. Range B
+    /// stands by whenever the radar runs a single range, and asking it to
+    /// transmit would switch the radar to dual range, which nobody asked.
+    #[tokio::test]
+    async fn range_b_is_not_started_by_the_transmit_option() {
+        let mut receiver = dual_range_rd418hd().await;
+        let radars = receiver.radars.clone();
+        radars.add(receiver.common.info.clone()).unwrap();
+        let mut standby = status_report(false);
+        standby[124] = 0;
+        receiver.process_report(&standby).await.unwrap();
+        let power = |common: &crate::radar::CommonRadar| common.info.controls.get_status();
+        assert_eq!(power(&receiver.common), Some(Power::Standby));
+
+        radars.request_transmit_all();
+        assert!(receiver.common.control_update_rx.try_recv().is_ok());
+        let range_b = receiver.range_b.as_mut().unwrap();
+        assert!(range_b.common.control_update_rx.try_recv().is_err());
+
+        receiver
+            .process_report(&status_report(false))
+            .await
+            .unwrap();
+        let range_b = receiver.range_b.as_mut().unwrap();
+        assert_eq!(power(&range_b.common), Some(Power::Standby));
+        radars.request_transmit_all();
+        assert!(range_b.common.control_update_rx.try_recv().is_err());
+        assert!(receiver.common.control_update_rx.try_recv().is_err());
     }
 
     const DUAL_RANGE_ON: [u8; 8] = [0x03, 0x81, 0x01, 0x00, 1, 0, 0, 0];
