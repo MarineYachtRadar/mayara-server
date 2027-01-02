@@ -36,6 +36,11 @@ pub(crate) fn new(
     new_numeric(ControlId::Gain, 0., 100.).build(&mut controls);
     new_auto(ControlId::Sea, 0., 100., HAS_AUTO_NOT_ADJUSTABLE).build(&mut controls);
     new_numeric(ControlId::Rain, 0., 100.).build(&mut controls);
+    // The manual level is a voltage; Seiwa's slider has the same ends
+    new_auto(ControlId::Tune, 5., 30., HAS_AUTO_NOT_ADJUSTABLE)
+        .wire_scale_factor(100., true)
+        .wire_units(Units::Volts)
+        .build(&mut controls);
     new_list(
         ControlId::InterferenceRejection,
         &["Off", "Low", "Medium", "High"],

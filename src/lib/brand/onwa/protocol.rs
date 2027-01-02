@@ -184,6 +184,16 @@ pub(crate) fn rain_command(percent: f64) -> Vec<u8> {
     clutter_command("ACRAI", percent)
 }
 
+/// Whether the radar tunes itself.
+pub(crate) fn tune_auto_command(auto: bool) -> Vec<u8> {
+    command("TUNMD", if auto { "0" } else { "1" })
+}
+
+/// The tuning voltage, which goes out in hundredths of a volt.
+pub(crate) fn manual_tune_command(volts: f64) -> Vec<u8> {
+    command("MANTU", &format!("{:.0}", volts * 100.))
+}
+
 pub(crate) fn power_commands(transmit: bool) -> [Vec<u8>; 2] {
     let on_off = if transmit { "ON" } else { "OFF" };
     [command("TXMIT", on_off), command("ANTSW", on_off)]
@@ -233,6 +243,7 @@ const GAINS_PREFIX: &[u8] = b"#ACMD,$GAINS,";
 
 const RDANT_MAC: usize = 20;
 const RDANT_NETMASK: usize = 26;
+const RDANT_MANUAL_TUNE: usize = 38;
 const RDANT_SECTOR_START: usize = 40;
 const RDANT_SECTOR_WIDTH: usize = 42;
 const RDANT_SECTOR_ON: usize = 44;
@@ -240,6 +251,7 @@ const RDANT_RANGE: usize = 45;
 const RDANT_ECHO_STRETCH: usize = 48;
 const RDANT_INTERFERENCE: usize = 49;
 const RDANT_NOISE: usize = 50;
+const RDANT_TUNE_MANUAL: usize = 51;
 const RDANT_SAMPLING_RANGE: usize = 52;
 const RDANT_SWEEP_TIMING: usize = 56;
 const RDANT_TRANSMIT: usize = 58;
@@ -269,6 +281,9 @@ pub(crate) struct State {
     pub(crate) transmit: bool,
     pub(crate) zoom: bool,
     pub(crate) sea_auto: bool,
+    pub(crate) tune_auto: bool,
+    /// Hundredths of a volt.
+    pub(crate) manual_tune: u16,
 }
 
 pub(crate) fn parse_state(data: &[u8]) -> Option<State> {
@@ -300,6 +315,8 @@ pub(crate) fn parse_state(data: &[u8]) -> Option<State> {
         transmit: b[RDANT_TRANSMIT] != 0,
         zoom: b[RDANT_ZOOM] != 0,
         sea_auto: b[RDANT_SEA_AUTO] != 0,
+        tune_auto: b[RDANT_TUNE_MANUAL] == 0,
+        manual_tune: u16_at(RDANT_MANUAL_TUNE),
     })
 }
 
@@ -402,6 +419,8 @@ mod tests {
         assert!(state.transmit);
         assert!(!state.zoom);
         assert!(!state.sea_auto);
+        assert!(state.tune_auto);
+        assert_eq!(state.manual_tune, 1215);
 
         // A KRA-1009 set this byte, and no other, on `$SETZM,1*`
         let mut zoomed = rdant();

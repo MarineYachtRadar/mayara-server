@@ -146,6 +146,8 @@ mod tests {
             transmit: false,
             zoom: false,
             sea_auto: false,
+            tune_auto: true,
+            manual_tune: 0,
         }
     }
 

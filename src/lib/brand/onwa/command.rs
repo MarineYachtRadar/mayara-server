@@ -108,6 +108,15 @@ impl CommandSender for Command {
                 }
                 self.send(&sea_command(cv.as_f64()?)).await
             }
+            ControlId::Tune => {
+                if let Some(auto) = cv.auto {
+                    self.send(&tune_auto_command(auto)).await?;
+                    if auto || cv.value.is_none() {
+                        return Ok(());
+                    }
+                }
+                self.send(&manual_tune_command(cv.as_f64()?)).await
+            }
             ControlId::Rain => self.send(&rain_command(cv.as_f64()?)).await,
             ControlId::InterferenceRejection => {
                 self.send(&command("IRLVL", &cv.as_i32()?.to_string()))
@@ -206,5 +215,21 @@ mod tests {
     async fn weak_echoes_is_the_radars_sampling_range() {
         let cv = ControlValue::new(ControlId::WeakEchoes, json!(2));
         assert_eq!(sent(cv).await, ["$SDRNG,2*"]);
+    }
+
+    #[tokio::test]
+    async fn tuning_goes_to_automatic_and_back() {
+        let tune = |value: Option<f64>, auto: Option<bool>| {
+            let mut cv = ControlValue::new(ControlId::Tune, json!(0));
+            cv.value = value.map(|v| json!(v));
+            cv.auto = auto;
+            cv
+        };
+        assert_eq!(sent(tune(None, Some(true))).await, ["$TUNMD,0*"]);
+        assert_eq!(sent(tune(None, Some(false))).await, ["$TUNMD,1*"]);
+        assert_eq!(
+            sent(tune(Some(12.15), Some(false))).await,
+            ["$TUNMD,1*", "$MANTU,1215*"]
+        );
     }
 }

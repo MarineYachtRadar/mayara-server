@@ -269,6 +269,11 @@ impl OnwaReportReceiver {
             None,
         );
         let _ = controls.set(&ControlId::DisplayTiming, state.sweep_timing as f64, None);
+        let _ = controls.set(
+            &ControlId::Tune,
+            state.manual_tune as f64,
+            Some(state.tune_auto),
+        );
         let _ = controls.set(&ControlId::WeakEchoes, state.sampling_range as f64, None);
         // Its level is in the gains report
         let _ = controls.set_auto_state(&ControlId::Sea, state.sea_auto);
@@ -418,6 +423,24 @@ mod tests {
         assert_eq!(echo_at(&mut receiver, 12, 321), halfway);
         receiver.process_reply(b"#ACMD,$RDACK,$SETZM,0*\r\n");
         assert_eq!(echo_at(&mut receiver, 13, 160), halfway);
+    }
+
+    /// The level a KRA-1009 came with, 12.15 V, must not be read as 12: it
+    /// would be put back as 12 by whoever restores it.
+    #[test]
+    fn the_tune_level_keeps_its_hundredths() {
+        let args = <Cli as clap::Parser>::parse_from(["mayara-server"]);
+        let controls = super::super::settings::controls_for_every_model(&args).remove(0);
+        for hundredths in [500., 1215., 3000.] {
+            controls
+                .set(&ControlId::Tune, hundredths, Some(true))
+                .unwrap();
+            let volts = controls.get(&ControlId::Tune).unwrap().value.unwrap();
+            assert_eq!(
+                manual_tune_command(volts),
+                format!("$MANTU,{hundredths}*\r\n").into_bytes()
+            );
+        }
     }
 
     #[test]
