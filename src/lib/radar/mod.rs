@@ -1309,6 +1309,8 @@ fn distinguishing_suffix_len(keys: &[&str]) -> usize {
 #[derive(Clone)]
 pub struct SharedRadars {
     radars: Arc<RwLock<Radars>>,
+    /// Wakes the locator, which sleeps once it has found what it looks for.
+    locator_wake: Arc<tokio::sync::Notify>,
 }
 
 impl Default for SharedRadars {
@@ -1329,7 +1331,21 @@ impl SharedRadars {
                 arpa_tx: None,
                 tracker_command_tx: None,
             })),
+            locator_wake: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    /// Have the locator look again at what it should listen for, now and
+    /// not at its next tick. For a radar that was forgotten so that its next
+    /// beacon finds it anew. A call made while the locator is busy is kept
+    /// for when it next waits.
+    pub(crate) fn wake_locator(&self) {
+        self.locator_wake.notify_one();
+    }
+
+    /// Wait for [`Self::wake_locator`].
+    pub(crate) async fn locator_woken(&self) {
+        self.locator_wake.notified().await;
     }
 
     // A radar has been found

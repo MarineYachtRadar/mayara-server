@@ -1195,6 +1195,8 @@ impl RaymarineReportReceiver {
         );
         self.dual_range_radars.note(hardware_id);
         self.radars.remove(&self.common.key);
+        // The locator may have stopped listening when it found this radar
+        self.radars.wake_locator();
         self.found_anew = true;
     }
 

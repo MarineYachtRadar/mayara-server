@@ -160,6 +160,9 @@ struct InterfaceState {
 enum ResultType {
     Locator(LocatorSocket, SocketAddrV4, Vec<u8>),
     InterfaceRequest(mpsc::Sender<InterfaceApi>),
+    /// A radar asked for the locator to look again; see
+    /// [`SharedRadars::wake_locator`].
+    Woken,
 }
 
 pub(crate) struct Locator {
@@ -264,6 +267,7 @@ impl Locator {
 
             // Spawn a task to listen for interface list requests from the clients
             spawn_interface_request_handler(&mut set, &tx_interface_request);
+            spawn_wake(&mut set, radars);
 
             while let Some(join_result) = set.join_next().await {
                 match join_result {
@@ -309,6 +313,12 @@ impl Locator {
 
                                 // Respawn this task
                                 spawn_interface_request_handler(&mut set, &tx_interface_request);
+                            }
+                            Ok(ResultType::Woken) => {
+                                if radars.listen_for(&self.args) != listen_for {
+                                    break; // Restart the loop with the locators now wanted
+                                }
+                                spawn_wake(&mut set, radars);
                             }
                             Err(e) => {
                                 match e {
@@ -723,6 +733,18 @@ fn spawn_interface_request_handler(
             Ok(Some(reply_channel)) => Ok(ResultType::InterfaceRequest(reply_channel)),
             _ => Err(RadarError::Shutdown),
         }
+    });
+}
+
+/// Wait for a radar to ask the locator to look again.
+fn spawn_wake(
+    set: &mut JoinSet<std::result::Result<ResultType, RadarError>>,
+    radars: &SharedRadars,
+) {
+    let radars = radars.clone();
+    set.spawn(async move {
+        radars.locator_woken().await;
+        Ok(ResultType::Woken)
     });
 }
 

@@ -1540,6 +1540,10 @@ mod tests {
             .unwrap();
         assert!(receiver.common.info.ranges.is_empty(), "held back");
         assert!(!receiver.found_anew);
+        let radars = receiver.radars.clone();
+        let locator_woken =
+            || tokio::time::timeout(std::time::Duration::ZERO, radars.locator_woken());
+        assert!(locator_woken().await.is_err());
 
         receiver
             .process_report(&rd_features_report(RD418HD_FEATURES))
@@ -1550,6 +1554,8 @@ mod tests {
             .await
             .unwrap();
         assert!(receiver.found_anew);
+        // The locator stops listening once it has found a radar
+        assert!(locator_woken().await.is_ok(), "to hear the next beacon");
         assert!(receiver.common.info.ranges.is_empty(), "never shown");
         assert!(!add_range_b(&mut receiver));
     }
