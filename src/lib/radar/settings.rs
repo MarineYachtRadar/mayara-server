@@ -2260,6 +2260,24 @@ impl SharedControls {
             .unwrap_or(0)
     }
 
+    /// The bearing alignment in degrees, clockwise, of a radar that mayara
+    /// aligns; `None` for one that turns its own picture, or cannot be aligned.
+    pub(crate) fn mayara_bearing_alignment(&self) -> Option<f64> {
+        let locked = self.controls.read().unwrap();
+        locked
+            .controls
+            .get(&ControlId::BearingAlignment)
+            .filter(|c| c.item.applied_by_mayara)
+            .map(|c| c.value.unwrap_or(0.).to_degrees())
+    }
+
+    /// No-op for a radar that mayara does not align.
+    pub(crate) fn set_mayara_bearing_alignment(&self, degrees: f64) {
+        if self.mayara_bearing_alignment().is_some() {
+            let _ = self.set(&ControlId::BearingAlignment, degrees, None);
+        }
+    }
+
     /// No-op on a brand that does not offer the control.
     pub(crate) fn set_auto_standby(&self, value: i32) {
         let mut locked = self.controls.write().unwrap();
@@ -3117,6 +3135,14 @@ impl ControlBuilder {
         }
         self.control.item.default_value = Some(value);
         self.control.value = Some(value);
+        self
+    }
+
+    /// The step in the units given by `wire_units`, which comes after it, for a
+    /// control with no scale on the wire.
+    pub(crate) fn step(mut self, step: f64) -> Self {
+        self.control.item.step_value = Some(step);
+
         self
     }
 

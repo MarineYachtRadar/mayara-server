@@ -222,8 +222,16 @@ impl OnwaReportReceiver {
         // The radar knows no heading; the spoke takes the navigation heading.
         self.common.new_spoke_message();
         self.common
-            .add_spoke(range as u32, spoke.angle, None, pixels);
+            .add_spoke(range as u32, self.angle_from_bow(spoke.angle), None, pixels);
         self.common.send_spoke_message();
+    }
+
+    /// The bearing from the bow of an angle the radar gives, both in tenths of
+    /// a degree. The radar cannot be told how it is mounted, so mayara turns
+    /// its picture and its dead sector.
+    fn angle_from_bow(&self, angle: u16) -> u16 {
+        let alignment = self.common.info.controls.mayara_bearing_alignment();
+        (angle + tenths(alignment.unwrap_or(0.))) % SPOKES as u16
     }
 
     fn process_state(&mut self, data: &[u8]) {
@@ -280,8 +288,8 @@ impl OnwaReportReceiver {
         let (start, end) = state.dead_sector;
         self.common.set_sector(
             &ControlId::NoTransmitSector1,
-            start as f64,
-            end as f64,
+            self.angle_from_bow(start) as f64,
+            self.angle_from_bow(end) as f64,
             Some(state.dead_sector_on),
         );
     }
@@ -441,6 +449,76 @@ mod tests {
                 format!("$MANTU,{hundredths}*\r\n").into_bytes()
             );
         }
+    }
+
+    /// A receiver whose radar stands this far clockwise of the bow.
+    fn aligned_receiver(degrees: f64) -> OnwaReportReceiver {
+        let receiver = receiver();
+        let controls = &receiver.common.info.controls;
+        controls.set_mayara_bearing_alignment(degrees);
+        receiver
+    }
+
+    #[test]
+    fn the_alignment_turns_an_angle_clockwise() {
+        for (degrees, angle, from_bow) in [
+            (0., 450, 450),
+            (24.5, 450, 695),
+            (24.5, 3500, 145),
+            (-24.5, 450, 205),
+            (-24.5, 100, 3455),
+            (180., 1800, 0),
+        ] {
+            let receiver = aligned_receiver(degrees);
+            assert_eq!(
+                receiver.angle_from_bow(angle),
+                from_bow,
+                "{angle} at {degrees}°"
+            );
+        }
+    }
+
+    /// The picture and the dead sector turn together, so the sector stays over
+    /// the echoes it hides.
+    #[test]
+    fn the_picture_and_the_dead_sector_turn_by_the_alignment() {
+        use crate::protos::RadarMessage::RadarMessage;
+        use protobuf::Message;
+
+        const SPOKE_BYTES: usize = 1000;
+        let mut receiver = aligned_receiver(-10.);
+        receiver.common.set_spoke_batch_threshold(0);
+        let mut picture = receiver.common.info.message_tx.subscribe();
+        receiver.process_reply(b"#ACMD,$RDACK,$TXRNG,3*\r\n");
+        let mut spoke = vec![7; SPOKE_BYTES];
+        spoke[..2].copy_from_slice(&450u16.to_le_bytes());
+
+        receiver.process_spoke(&spoke);
+        receiver.apply_state(&State {
+            mac: [0; 6],
+            netmask: std::net::Ipv4Addr::UNSPECIFIED,
+            dead_sector: (50, 1808),
+            dead_sector_on: true,
+            range_index: 3,
+            echo_stretch: 0,
+            interference_rejection: 0,
+            noise_rejection: 0,
+            sweep_timing: 0,
+            sampling_range: 0,
+            zoom: false,
+            sea_auto: false,
+            tune_auto: true,
+            manual_tune: 1215,
+            transmit: true,
+        });
+
+        let message = RadarMessage::parse_from_bytes(&picture.try_recv().unwrap()).unwrap();
+        assert_eq!(message.spokes[0].angle, 350);
+        let controls = &receiver.common.info.controls;
+        let sector = controls.get(&ControlId::NoTransmitSector1).unwrap();
+        let degrees = |v: Option<f64>| (v.unwrap().to_degrees() * 10.).round() / 10.;
+        assert_eq!(degrees(sector.value), -5.);
+        assert_eq!(degrees(sector.end_value), 170.8);
     }
 
     #[test]

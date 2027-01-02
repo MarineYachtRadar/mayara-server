@@ -140,7 +140,11 @@ impl CommandSender for Command {
             }
             ControlId::NoTransmitSector1 => {
                 if let (Ok(start), Ok(end)) = (cv.as_f64(), cv.end_as_f64()) {
-                    self.send(&dead_sector_command(start, end)).await?;
+                    // The radar counts from its own front, which the
+                    // alignment puts that much clockwise of the bow
+                    let alignment = controls.mayara_bearing_alignment().unwrap_or(0.);
+                    let sector = dead_sector_command(start - alignment, end - alignment);
+                    self.send(&sector).await?;
                 }
                 match cv.enabled {
                     Some(enabled) => {
@@ -166,10 +170,16 @@ mod tests {
 
     /// What the radar is sent for a control, one datagram to a string.
     async fn sent(cv: ControlValue) -> Vec<String> {
+        sent_when_aligned(cv, 0.).await
+    }
+
+    /// [`sent`], by a radar that stands this far clockwise of the bow.
+    async fn sent_when_aligned(cv: ControlValue, degrees: f64) -> Vec<String> {
         let args = Cli::parse_from(["mayara-server", "--replay"]);
         let info = crate::radar::ui_strings::radar_info(crate::Brand::Onwa, &args, |id, tx| {
             settings::new(id, tx, &args)
         });
+        info.controls.set_mayara_bearing_alignment(degrees);
         let radar = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         socket.connect(radar.local_addr().unwrap()).await.unwrap();
@@ -231,5 +241,14 @@ mod tests {
             sent(tune(Some(12.15), Some(false))).await,
             ["$TUNMD,1*", "$MANTU,1215*"]
         );
+    }
+
+    /// The sector asked for is from the bow, the radar's from its own front.
+    #[tokio::test]
+    async fn the_dead_sector_is_sent_as_the_radar_is_mounted() {
+        let mut cv = ControlValue::new(ControlId::NoTransmitSector1, json!(-5));
+        cv.end_value = Some(170.8);
+        assert_eq!(sent(cv.clone()).await, ["$DEAZN,3550,1758*"]);
+        assert_eq!(sent_when_aligned(cv, -10.).await, ["$DEAZN,50,1758*"]);
     }
 }

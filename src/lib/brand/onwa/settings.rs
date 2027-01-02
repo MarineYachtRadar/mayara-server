@@ -55,6 +55,14 @@ pub(crate) fn new(
     // shows the most weak echoes and 2 the fewest
     new_list(ControlId::WeakEchoes, &["Most", "Some", "Fewest"]).build(&mut controls);
 
+    // The radar has no setting for it
+    new_numeric(ControlId::BearingAlignment, -180., 180.)
+        .default_value(0.)
+        .step(0.1)
+        .wire_units(Units::Degrees)
+        .applied_by_mayara()
+        .build(&mut controls);
+
     // The radar's "dead sector": tenths of a degree on the wire
     new_sector(ControlId::NoTransmitSector1, -180., 180.)
         .wire_scale_factor(10., true)

@@ -220,7 +220,8 @@ pub(crate) fn dead_sector_command(start_deg: f64, end_deg: f64) -> Vec<u8> {
     command("DEAZN", &format!("{},{}", start, width))
 }
 
-fn tenths(degrees: f64) -> u16 {
+/// An angle in tenths of a degree, within one turn.
+pub(crate) fn tenths(degrees: f64) -> u16 {
     ((degrees * 10.).round() as i32).rem_euclid(SPOKES as i32) as u16
 }
 
