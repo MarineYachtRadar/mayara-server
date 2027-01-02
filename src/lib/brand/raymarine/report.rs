@@ -1280,37 +1280,39 @@ fn dual_range_is_ours_after_request(ours: bool, dual_range: bool, on: bool) -> b
     on && (ours || !dual_range)
 }
 
-/// Something mayara asked the radar for, which the radar has not reported
-/// yet. The radar tells its state about once a second, and a report can be
-/// one from before the command, so a report that says otherwise is not
-/// believed at once. It is once the radar keeps saying so: a command can be
-/// lost, and the radar has the last word on what it does.
+/// Something mayara asked the radar for a moment ago. The radar tells its
+/// state about once a second, and the next reports can be from before the
+/// command, or from between two commands, so for a few reports the radar is
+/// taken to be in the state that was asked for, whatever they say. That
+/// goes for a report that agrees as well: it may be an old one, with one
+/// that disagrees still to come. After that the radar has the last word: a
+/// command can be lost, and a plotter can ask for something else.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Asked<T> {
     pub(super) value: T,
-    /// How many more reports may say otherwise before they are believed.
-    contradictions_left: u8,
+    /// How many more reports this stands for.
+    reports_left: u8,
 }
 
-/// How many status reports may contradict what mayara asked for.
-const CONTRADICTIONS_BEFORE_BELIEVED: u8 = 3;
+/// How many status reports what mayara asked for is held against.
+const REPORTS_HELD: u8 = 3;
 
 impl<T> Asked<T> {
     pub(super) fn new(value: T) -> Self {
         Asked {
             value,
-            contradictions_left: CONTRADICTIONS_BEFORE_BELIEVED,
+            reports_left: REPORTS_HELD,
         }
     }
 }
 
 /// Take the radar's report of something that may have been asked for.
-/// Returns what to take it to be: what was asked, until the radar reports
-/// that, or has said otherwise for long enough.
-pub(super) fn settle<T: Copy + PartialEq>(asked: &mut Option<Asked<T>>, reported: T) -> T {
+/// Returns what to take it to be: what was asked, for the first few reports
+/// after that, and what the radar reports from then on.
+pub(super) fn settle<T: Copy>(asked: &mut Option<Asked<T>>, reported: T) -> T {
     match asked {
-        Some(pending) if pending.value != reported && pending.contradictions_left > 0 => {
-            pending.contradictions_left -= 1;
+        Some(pending) if pending.reports_left > 0 => {
+            pending.reports_left -= 1;
             pending.value
         }
         _ => {

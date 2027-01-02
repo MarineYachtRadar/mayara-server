@@ -2094,13 +2094,39 @@ mod tests {
         receiver.process_report(&status_report(true)).await.unwrap();
         assert!(ask(&mut receiver, false, ControlId::Range, a - 2).await);
 
-        // Nor does the report that it took it: range B is there now
+        // Nor do the reports that it took it: range B is there now
         let mut report = status_report(true);
         report[HD_RANGE_B_OFFSET] = (a - 1) as u8;
-        receiver.process_report(&report).await.unwrap();
+        for _ in 0..4 {
+            receiver.process_report(&report).await.unwrap();
+        }
         let range_b = receiver.range_b.as_ref().unwrap();
-        assert_eq!(range_b.asked_range_meters, None, "confirmed");
+        assert_eq!(range_b.asked_range_meters, None, "the radar's word now");
         assert!(ask(&mut receiver, false, ControlId::Range, a - 2).await);
+        assert!(commands_sent(&radar).is_empty());
+    }
+
+    /// Two requests for one range, the second back to where it was. A
+    /// report from before them agrees with the second, and one from
+    /// between them tells of the first: neither undoes the second.
+    #[tokio::test]
+    async fn a_report_from_between_two_range_requests_does_not_undo_the_second() {
+        let (mut receiver, radar) = commanded_dual_range(true).await;
+        receiver.process_report(&status_report(true)).await.unwrap();
+        let a = range_a_index(&receiver);
+        assert!(!ask(&mut receiver, false, ControlId::Range, a + 1).await);
+        assert!(!ask(&mut receiver, false, ControlId::Range, a).await);
+        commands_sent(&radar);
+
+        receiver.process_report(&status_report(true)).await.unwrap();
+        let mut between = status_report(true);
+        between[HD_RANGE_A_OFFSET] = (a + 1) as u8;
+        receiver.process_report(&between).await.unwrap();
+
+        assert!(
+            ask(&mut receiver, true, ControlId::Range, a + 1).await,
+            "range A was last asked to be shorter than that"
+        );
         assert!(commands_sent(&radar).is_empty());
     }
 
