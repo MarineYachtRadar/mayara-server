@@ -253,6 +253,8 @@ pub(super) struct RangeB {
     pub(super) common: CommonRadar,
     pub(super) command_sender: Option<Command>,
     pub(super) range_meters: u32,
+    /// The range that was asked for since the radar last reported its own.
+    pub(super) asked_range_meters: Option<u32>,
 }
 
 pub(crate) struct RaymarineReportReceiver {
@@ -270,6 +272,14 @@ pub(crate) struct RaymarineReportReceiver {
     /// it back when range A stops. A plotter's dual range is left alone,
     /// unless a client stops range B itself.
     dual_range_is_ours: bool,
+    /// How many more status reports may still say dual range after mayara
+    /// switched it off, before that is believed. The radar reports about
+    /// once a second, and a report can be one from before the command.
+    single_range_awaited: u8,
+    /// The range that was asked for range A since the radar last reported
+    /// its own. The order of the two ranges is checked against what was
+    /// asked, so that a second request cannot pass on an old report.
+    pub(super) asked_range_meters: Option<u32>,
     unicast_mode: bool,
     report_socket: Option<RadarSocket>,
     // When the radar streams unicast back to the command source port (MFD
@@ -411,6 +421,8 @@ impl RaymarineReportReceiver {
             range_b: None,
             dual_range_radars,
             found_anew: false,
+            single_range_awaited: 0,
+            asked_range_meters: None,
             dual_range: false,
             dual_range_is_ours: false,
             unicast_mode,
@@ -627,9 +639,9 @@ impl RaymarineReportReceiver {
         };
         let requested = range_request_meters(&self.common.info.ranges, value);
         let other = if range_b {
-            self.range_meters
+            self.range_a_meters()
         } else {
-            b.range_meters
+            b.meters()
         };
         let Some(e) = dual_range_refusal(range_b, requested, other) else {
             return false;
@@ -647,15 +659,35 @@ impl RaymarineReportReceiver {
         true
     }
 
+    /// The range of range A as far as mayara knows: the one it asked for
+    /// last, or else the one the radar reported.
+    fn range_a_meters(&self) -> u32 {
+        self.asked_range_meters.unwrap_or(self.range_meters)
+    }
+
+    /// The range a range request asks for, if it is one.
+    fn asked_range(&self, cv: &ControlValue) -> Option<u32> {
+        if cv.id != ControlId::Range {
+            return None;
+        }
+        let value = cv.as_f64().ok()?;
+        Some(range_request_meters(&self.common.info.ranges, value))
+    }
+
     async fn process_range_a_request(&mut self, request: ControlUpdate) {
         if self.refuse_range_request(false, &request).await {
             return;
         }
         let power = requested_power(&request.control_value);
+        let asked_range = self.asked_range(&request.control_value);
         let outcome = self.handle_control_update(request).await;
-        if matches!(outcome, Ok(CommandOutcome::Done))
-            && power.is_some_and(|p| p != Power::Transmit)
-        {
+        if !matches!(outcome, Ok(CommandOutcome::Done)) {
+            return;
+        }
+        if asked_range.is_some() {
+            self.asked_range_meters = asked_range;
+        }
+        if power.is_some_and(|p| p != Power::Transmit) {
             self.end_our_dual_range().await;
         }
     }
@@ -665,36 +697,75 @@ impl RaymarineReportReceiver {
             return;
         }
         let restricted = self.dual_range_is_restricted();
-        let range_a = self.range_meters;
+        let range_a = self.range_a_meters();
+        let asked_range = self.asked_range(&request.control_value);
         let Some(range_b) = &mut self.range_b else {
             return;
         };
         let power = requested_power(&request.control_value);
         // A plotter leaves the ranges as they are when it switches dual range
         // on. Range B is brought within range A first here, so that the
-        // radar is never asked for two ranges it may not combine.
+        // radar is never asked for two ranges it may not combine. If that
+        // fails, dual range stays off.
         if power == Some(Power::Transmit)
             && !self.dual_range
             && restricted
             && range_a > 0
-            && range_b.range_meters > range_a
+            && range_b.meters() > range_a
             && let Some(sender) = &mut range_b.command_sender
         {
             let within = ControlValue::new(ControlId::Range, serde_json::json!(range_a));
-            if let Err(e) = sender
-                .set_control(&within, &range_b.common.info.controls)
-                .await
-            {
+            let controls = &range_b.common.info.controls;
+            if let Err(e) = sender.set_control(&within, controls).await {
                 log::warn!("{}: range request failed: {}", range_b.common.key, e);
+                if let Err(e) = controls
+                    .send_error_to_client(request.reply_tx.clone(), &request.control_value, &e)
+                    .await
+                {
+                    log::warn!("{}: cannot tell the client: {}", range_b.common.key, e);
+                }
+                return;
             }
+            range_b.asked_range_meters = Some(range_a);
         }
         let outcome = range_b
             .common
             .process_control_update(request, &mut range_b.command_sender)
             .await;
-        if matches!(outcome, Ok(CommandOutcome::Done)) {
-            self.dual_range_is_ours =
-                dual_range_is_ours_after_request(self.dual_range_is_ours, self.dual_range, power);
+        // Even of a request that failed, the dual range command may have
+        // gone out: it is the first of the two that start range B.
+        let sent = range_b
+            .command_sender
+            .as_mut()
+            .and_then(|sender| sender.sent_dual_range.take());
+        if matches!(outcome, Ok(CommandOutcome::Done)) && asked_range.is_some() {
+            range_b.asked_range_meters = asked_range;
+        }
+        self.note_dual_range_request(sent);
+    }
+
+    /// The radar was sent a dual range command for range B, on or off.
+    /// Starting range B makes the dual range ours unless the radar ran two
+    /// ranges already, for a plotter; stopping range B ended it.
+    fn note_dual_range_request(&mut self, sent: Option<bool>) {
+        let Some(on) = sent else {
+            return;
+        };
+        self.dual_range_is_ours =
+            dual_range_is_ours_after_request(self.dual_range_is_ours, self.dual_range, on);
+        self.note_requested_single_range(!on);
+    }
+
+    /// Mayara asked the radar for a single range, or for two again. Until
+    /// the radar says otherwise it is taken to run what was asked, so that
+    /// a range B started again right away is ours, and is kept within
+    /// range A.
+    fn note_requested_single_range(&mut self, single: bool) {
+        if single {
+            self.dual_range = false;
+            self.single_range_awaited = SINGLE_RANGE_REPORTS;
+        } else {
+            self.single_range_awaited = 0;
         }
     }
 
@@ -707,16 +778,28 @@ impl RaymarineReportReceiver {
             return;
         };
         match sender.set_dual_range(false).await {
-            Ok(()) => self.dual_range_is_ours = false,
+            Ok(()) => {
+                self.dual_range_is_ours = false;
+                self.note_requested_single_range(true);
+            }
             Err(e) => log::warn!("{}: single range request failed: {}", self.common.key, e),
         }
     }
 
     /// The radar reported whether it runs two ranges. A dual range that
     /// ended is nobody's any more.
+    ///
+    /// A report of dual range shortly after mayara switched it off may be
+    /// one from before that command; it is believed once it keeps coming.
     fn note_dual_range(&mut self, dual_range: bool) {
-        if self.dual_range && !dual_range {
-            self.dual_range_is_ours = false;
+        if !dual_range {
+            self.single_range_awaited = 0;
+            if self.dual_range {
+                self.dual_range_is_ours = false;
+            }
+        } else if self.single_range_awaited > 0 {
+            self.single_range_awaited -= 1;
+            return;
         }
         self.dual_range = dual_range;
     }
@@ -1179,11 +1262,18 @@ async fn range_b_request(
 /// Whether the radar's dual range is mayara's to end, after a power request
 /// for range B reached the radar. Starting range B makes it ours unless the
 /// radar ran two ranges already, for a plotter; stopping range B ended it.
-fn dual_range_is_ours_after_request(ours: bool, dual_range: bool, power: Option<Power>) -> bool {
-    match power {
-        Some(Power::Transmit) => ours || !dual_range,
-        Some(_) => false,
-        None => ours,
+fn dual_range_is_ours_after_request(ours: bool, dual_range: bool, on: bool) -> bool {
+    on && (ours || !dual_range)
+}
+
+/// How many status reports may contradict a single range mayara asked for.
+const SINGLE_RANGE_REPORTS: u8 = 3;
+
+impl RangeB {
+    /// The range of range B as far as mayara knows: the one it asked for
+    /// last, or else the one the radar reported.
+    pub(super) fn meters(&self) -> u32 {
+        self.asked_range_meters.unwrap_or(self.range_meters)
     }
 }
 
@@ -1411,12 +1501,10 @@ mod tests {
     fn a_dual_range_started_for_range_b_is_ours_to_end() {
         use super::dual_range_is_ours_after_request as after;
 
-        assert!(after(false, false, Some(Power::Transmit)));
-        assert!(!after(false, true, Some(Power::Transmit)), "a plotter's");
-        assert!(after(true, true, Some(Power::Transmit)), "still ours");
-        assert!(!after(true, true, Some(Power::Standby)), "ended by us");
-        assert!(after(true, true, None), "not a power request");
-        assert!(!after(false, true, None));
+        assert!(after(false, false, true));
+        assert!(!after(false, true, true), "a plotter's");
+        assert!(after(true, true, true), "still ours");
+        assert!(!after(true, true, false), "ended by us");
     }
 
     /// An HD radar advertises no limits for its levels and takes the gain in a

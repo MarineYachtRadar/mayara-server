@@ -65,6 +65,13 @@ pub(super) fn dual_range_frame(on: bool) -> [u8; 8] {
     frame
 }
 
+/// Whether `frame` switches dual range on or off, if it is that message.
+fn dual_range_of_frame(frame: &[u8]) -> Option<bool> {
+    [true, false]
+        .into_iter()
+        .find(|&on| frame == dual_range_frame(on))
+}
+
 fn standard_command(cmd: &mut Vec<u8>, lead: &[u8], channel: u8, value: u8) {
     cmd.extend_from_slice(&encode(&RdValueCommand {
         lead: [lead[0], lead[1]],
@@ -125,6 +132,9 @@ pub async fn set_control(
     for cmd in frames {
         log::info!("{}: Send command {:02X?}", command.info.key(), cmd);
         command.send(&cmd).await?;
+        if let Some(on) = dual_range_of_frame(&cmd) {
+            command.sent_dual_range = Some(on);
+        }
     }
 
     Ok(())

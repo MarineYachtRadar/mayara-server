@@ -28,6 +28,12 @@ pub(crate) struct Command {
     pub(super) hd: bool,
     /// Which of an HD radar's two ranges this sender commands.
     channel: u8,
+    /// The dual range command that went out since this was last taken, on or
+    /// off. A request that fails after it still changed the radar.
+    pub(super) sent_dual_range: Option<bool>,
+    /// How many more datagrams go out before sending fails.
+    #[cfg(test)]
+    pub(super) fails_after: Option<usize>,
 }
 
 impl Command {
@@ -40,6 +46,9 @@ impl Command {
             unicast_mode: unicast,
             hd: false,
             channel: rd::CHANNEL_A,
+            sent_dual_range: None,
+            #[cfg(test)]
+            fails_after: None,
         }
     }
 
@@ -113,6 +122,13 @@ impl Command {
     }
 
     pub async fn send(&mut self, message: &[u8]) -> Result<(), RadarError> {
+        #[cfg(test)]
+        if let Some(left) = &mut self.fails_after {
+            if *left == 0 {
+                return Err(RadarError::Io(std::io::Error::other("made to fail")));
+            }
+            *left -= 1;
+        }
         if self.sock.is_none() {
             if self.unicast_mode {
                 // Unicast topology, shared socket not yet available: drop the
