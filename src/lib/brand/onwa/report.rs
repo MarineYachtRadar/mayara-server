@@ -26,6 +26,8 @@ pub(crate) struct OnwaReportReceiver {
     command_sender: Option<Command>,
     /// From the latest state report or range echo; spokes do not say.
     range_index: Option<u8>,
+    /// A chartplotter's zoom mode, which a spoke does not tell either.
+    zoom: bool,
     prev_angle: Option<u16>,
     warmup: Warmup,
 }
@@ -104,6 +106,7 @@ impl OnwaReportReceiver {
             common,
             command_sender,
             range_index: None,
+            zoom: false,
             prev_angle: None,
             warmup: Warmup::default(),
         }
@@ -189,7 +192,7 @@ impl OnwaReportReceiver {
     }
 
     fn process_spoke(&mut self, data: &[u8]) {
-        let Some(spoke) = parse_spoke(data) else {
+        let Some(spoke) = parse_spoke(data, self.zoom) else {
             return;
         };
         let Some(range) = self.range_index.and_then(range_meters) else {
@@ -207,7 +210,14 @@ impl OnwaReportReceiver {
         }
         self.prev_angle = Some(spoke.angle);
 
-        let pixels = spoke.samples.iter().map(|p| p >> 1).collect();
+        // The strongest of the samples that make one pixel, so that a small
+        // echo stays
+        let samples_per_pixel = if self.zoom { ZOOM_SAMPLES } else { 1 };
+        let pixels = spoke
+            .samples
+            .chunks(samples_per_pixel)
+            .map(|samples| samples.iter().max().unwrap_or(&0) >> 1)
+            .collect();
 
         // The radar knows no heading; the spoke takes the navigation heading.
         self.common.new_spoke_message();
@@ -231,6 +241,7 @@ impl OnwaReportReceiver {
 
     fn apply_state(&mut self, state: &State) {
         self.set_range(state.range_index);
+        self.zoom = state.zoom;
         let remaining = self.warmup.on_report(state.transmit, Instant::now());
         self.common.set_value_enabled(
             &ControlId::WarmupTime,
@@ -304,6 +315,9 @@ impl OnwaReportReceiver {
                 if let Some(index) = acked_range(args) {
                     self.set_range(index);
                 }
+                if let Some(zoom) = acked_zoom(args) {
+                    self.zoom = zoom;
+                }
             }
             "RDREST" => {
                 log::info!("{}: radar powered up, warming up", self.common.key);
@@ -369,6 +383,38 @@ mod tests {
             ranges(&receiver),
             (Some(RANGES[3] as f64), Some(RANGES[16]))
         );
+    }
+
+    /// A chartplotter's zoom mode spreads the selected range over twice as
+    /// many samples. An echo halfway the range stays halfway the picture.
+    #[test]
+    fn an_echo_keeps_its_distance_when_a_chartplotter_zooms() {
+        use crate::protos::RadarMessage::RadarMessage;
+        use protobuf::Message;
+
+        const SPOKE_BYTES: usize = 1000;
+        const HEADER: usize = 4;
+        let mut receiver = receiver();
+        receiver.common.set_spoke_batch_threshold(0);
+        let mut picture = receiver.common.info.message_tx.subscribe();
+        receiver.process_reply(b"#ACMD,$RDACK,$TXRNG,3*\r\n");
+        let mut echo_at = |receiver: &mut OnwaReportReceiver, angle: u16, sample: usize| {
+            let mut spoke = vec![0; SPOKE_BYTES];
+            spoke[..2].copy_from_slice(&angle.to_le_bytes());
+            spoke[HEADER + sample] = 200;
+            receiver.process_spoke(&spoke);
+            let message = RadarMessage::parse_from_bytes(&picture.try_recv().unwrap()).unwrap();
+            let data = &message.spokes[0].data;
+            (data.len(), data.iter().position(|&p| p > 0))
+        };
+
+        let halfway = (SPOKE_LEN, Some(160));
+        assert_eq!(echo_at(&mut receiver, 10, 160), halfway);
+        receiver.process_reply(b"#ACMD,$RDACK,$SETZM,1*\r\n");
+        assert_eq!(echo_at(&mut receiver, 11, 320), halfway);
+        assert_eq!(echo_at(&mut receiver, 12, 321), halfway);
+        receiver.process_reply(b"#ACMD,$RDACK,$SETZM,0*\r\n");
+        assert_eq!(echo_at(&mut receiver, 13, 160), halfway);
     }
 
     #[test]

@@ -65,7 +65,12 @@ pub(crate) struct Spoke<'a> {
     pub(crate) samples: &'a [u8],
 }
 
-pub(crate) fn parse_spoke(data: &[u8]) -> Option<Spoke<'_>> {
+/// How many samples go into one of the picture while the radar zooms: a
+/// chartplotter's zoom mode has it sample the selected range twice as finely.
+pub(crate) const ZOOM_SAMPLES: usize = 2;
+
+/// A spoke, with the samples of the selected range.
+pub(crate) fn parse_spoke(data: &[u8], zoom: bool) -> Option<Spoke<'_>> {
     if data.len() != SPOKE_HEADER_LEN + WIRE_SAMPLES {
         return None;
     }
@@ -73,9 +78,14 @@ pub(crate) fn parse_spoke(data: &[u8]) -> Option<Spoke<'_>> {
     if angle as usize >= SPOKES {
         return None;
     }
+    let len = if zoom {
+        SPOKE_LEN * ZOOM_SAMPLES
+    } else {
+        SPOKE_LEN
+    };
     Some(Spoke {
         angle,
-        samples: &data[SPOKE_HEADER_LEN..SPOKE_HEADER_LEN + SPOKE_LEN],
+        samples: &data[SPOKE_HEADER_LEN..SPOKE_HEADER_LEN + len],
     })
 }
 
@@ -227,7 +237,8 @@ const RDANT_INTERFERENCE: usize = 49;
 const RDANT_NOISE: usize = 50;
 const RDANT_SWEEP_TIMING: usize = 56;
 const RDANT_TRANSMIT: usize = 58;
-const RDANT_LEN: usize = 60;
+const RDANT_ZOOM: usize = 61;
+const RDANT_LEN: usize = 62;
 
 const GAINS_RAIN: usize = 0;
 const GAINS_SEA: usize = 2;
@@ -248,6 +259,7 @@ pub(crate) struct State {
     pub(crate) noise_rejection: u8,
     pub(crate) sweep_timing: u16,
     pub(crate) transmit: bool,
+    pub(crate) zoom: bool,
 }
 
 pub(crate) fn parse_state(data: &[u8]) -> Option<State> {
@@ -276,6 +288,7 @@ pub(crate) fn parse_state(data: &[u8]) -> Option<State> {
         noise_rejection: b[RDANT_NOISE],
         sweep_timing: u16_at(RDANT_SWEEP_TIMING),
         transmit: b[RDANT_TRANSMIT] != 0,
+        zoom: b[RDANT_ZOOM] != 0,
     })
 }
 
@@ -320,6 +333,11 @@ pub(crate) fn parse_reply(data: &[u8]) -> Option<(&str, &str)> {
 /// next state report.
 pub(crate) fn acked_range(args: &str) -> Option<u8> {
     args.strip_prefix("$TXRNG,")?.parse().ok()
+}
+
+/// Whether the radar zooms, from an echoed `$SETZM`.
+pub(crate) fn acked_zoom(args: &str) -> Option<bool> {
+    args.strip_prefix("$SETZM,").map(|zoom| zoom != "0")
 }
 
 const DEVICE_PREFIX: &[u8] = b"$ONWA,DEV,RD,SPU,";
@@ -370,6 +388,12 @@ mod tests {
         assert_eq!(state.noise_rejection, 0);
         assert_eq!(state.sweep_timing, 35);
         assert!(state.transmit);
+        assert!(!state.zoom);
+
+        // A KRA-1009 set this byte, and no other, on `$SETZM,1*`
+        let mut zoomed = rdant();
+        zoomed[RDANT_PREFIX.len() + RDANT_ZOOM] = 1;
+        assert!(parse_state(&zoomed).unwrap().zoom);
     }
 
     #[test]
@@ -444,13 +468,14 @@ mod tests {
     fn spoke_angle_and_samples() {
         let mut p = vec![0x1e, 0x04, 0xb4, 0x70];
         p.extend_from_slice(&[7; WIRE_SAMPLES]);
-        let spoke = parse_spoke(&p).unwrap();
+        let spoke = parse_spoke(&p, false).unwrap();
         assert_eq!(spoke.angle, 1054);
         assert_eq!(spoke.samples.len(), 320, "the selected range only");
+        assert_eq!(parse_spoke(&p, true).unwrap().samples.len(), 640);
 
         p[1] = 0x0e; // angle 3614 is past a full turn
-        assert!(parse_spoke(&p).is_none());
-        assert!(parse_spoke(&p[..100]).is_none());
+        assert!(parse_spoke(&p, false).is_none());
+        assert!(parse_spoke(&p[..100], false).is_none());
     }
 
     #[test]
@@ -466,6 +491,9 @@ mod tests {
         assert_eq!(parse_reply(b"#AACK\0"), None);
         assert_eq!(acked_range("$TXRNG,11"), Some(11));
         assert_eq!(acked_range("$ESLVL,1"), None);
+        assert_eq!(acked_zoom("$SETZM,1"), Some(true));
+        assert_eq!(acked_zoom("$SETZM,0"), Some(false));
+        assert_eq!(acked_zoom("$ESLVL,1"), None);
     }
 
     #[test]
