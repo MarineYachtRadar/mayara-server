@@ -25,6 +25,7 @@ fn test_args() -> Cli {
         tls_cert: None,
         tls_key: None,
         parent: None,
+        share: false,
         interface: None,
         brand: Some(mayara::Brand::Raymarine),
         targets: mayara::TargetMode::None,

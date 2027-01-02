@@ -102,6 +102,12 @@ pub struct Cli {
     #[arg(long, value_name = "PID")]
     pub parent: Option<u32>,
 
+    /// With --parent, let other computers and tablets use this mayara too:
+    /// the web server listens on the whole network and is advertised on mDNS.
+    /// Without --parent it always does.
+    #[arg(long)]
+    pub share: bool,
+
     /// Limit radar location to a single interface
     #[arg(short, long)]
     pub interface: Option<String>,

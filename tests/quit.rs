@@ -15,10 +15,13 @@ const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 ///
 /// `--parent` with our own pid keeps the server on the loopback interface and
 /// off mDNS, so a test run neither exposes a port to the network nor
-/// advertises itself, and orphans die with the test process.
-fn start_server() -> (Child, u16) {
+/// advertises itself, and orphans die with the test process. Only `--share`
+/// in `extra_args` opens the port to the network; `--no-mdns` with it still
+/// keeps the server from advertising itself.
+fn start_server(extra_args: &[&str]) -> (Child, u16) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_mayara-server"))
         .args(["--port", "0", "--parent", &std::process::id().to_string()])
+        .args(extra_args)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -31,8 +34,8 @@ fn start_server() -> (Child, u16) {
     std::thread::spawn(move || {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
             if let Some(addr) = line.split("web server on ").nth(1)
-                && let Some(port) = addr.split(':').nth(1)
-                && let Some(port) = port.split_whitespace().next()
+                && let Some(port) = addr.split_whitespace().next()
+                && let Some(port) = port.rsplit(':').next()
                 && let Ok(port) = port.parse::<u16>()
             {
                 let _ = tx.send(port);
@@ -61,7 +64,18 @@ fn wait_for_exit(child: &mut Child, timeout: Duration) -> Option<std::process::E
 
 #[tokio::test]
 async fn quit_stops_the_whole_process() {
-    let (mut child, port) = start_server();
+    check_quit(&[]).await;
+}
+
+/// A chart plotter asks on 127.0.0.1, which a server that listens on the
+/// whole network sees as an IPv6 address.
+#[tokio::test]
+async fn the_plotter_stops_a_server_it_shares() {
+    check_quit(&["--share", "--no-mdns"]).await;
+}
+
+async fn check_quit(extra_args: &[&str]) {
+    let (mut child, port) = start_server(extra_args);
 
     let response = reqwest::get(format!("http://127.0.0.1:{}/quit", port))
         .await

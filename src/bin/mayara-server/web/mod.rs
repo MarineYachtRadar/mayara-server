@@ -1,10 +1,11 @@
 use axum::{
     Json, Router, debug_handler,
-    extract::{Path, State},
+    extract::{ConnectInfo, Path, State, connect_info::Connected},
     response::{IntoResponse, Redirect, Response},
     routing::get,
+    serve::IncomingStream,
 };
-use http::Uri;
+use http::{StatusCode, Uri};
 use log::{debug, trace};
 use miette::Result;
 use rust_embed::RustEmbed;
@@ -61,6 +62,30 @@ pub enum WebError {
     Tls(#[from] rustls::Error),
     #[error("No private key found in {0}")]
     NoPrivateKey(String),
+}
+
+/// The address a request comes from.
+#[derive(Clone, Copy)]
+struct Client(SocketAddr);
+
+impl Client {
+    /// Whether it runs on this computer. The IPv6 socket sees an IPv4 client
+    /// as `::ffff:127.0.0.1`.
+    fn is_local(&self) -> bool {
+        self.0.ip().to_canonical().is_loopback()
+    }
+}
+
+impl Connected<IncomingStream<'_, TcpListener>> for Client {
+    fn connect_info(stream: IncomingStream<'_, TcpListener>) -> Self {
+        Client(*stream.remote_addr())
+    }
+}
+
+impl Connected<IncomingStream<'_, TlsListener>> for Client {
+    fn connect_info(stream: IncomingStream<'_, TlsListener>) -> Self {
+        Client(*stream.remote_addr())
+    }
 }
 
 struct TlsListener {
@@ -154,11 +179,11 @@ impl Web {
     pub async fn run(self, subsys: &mut SubsystemHandle) -> Result<(), WebError> {
         let port = self.args.port;
         // `--parent` means we serve one local chart plotter, so the web server
-        // stays on the loopback interface. IPv4 loopback rather than IPv6:
+        // stays on the loopback interface unless asked to share. IPv4 loopback rather than IPv6:
         // clients asking for `localhost` fall back from ::1 to 127.0.0.1 on
         // their own, and a v6 socket cannot answer a v4 client.
-        let embedded = self.args.parent.is_some();
-        let (domain, addr) = if embedded {
+        let local_only = self.args.parent.is_some() && !self.args.share;
+        let (domain, addr) = if local_only {
             (
                 socket2::Domain::IPV4,
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
@@ -172,7 +197,7 @@ impl Web {
         let socket =
             socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))
                 .map_err(WebError::Io)?;
-        if !embedded {
+        if !local_only {
             socket.set_only_v6(false).map_err(WebError::Io)?;
         }
         socket.set_reuse_address(true).map_err(WebError::Io)?;
@@ -190,11 +215,11 @@ impl Web {
         // Announce the bound port, not the requested one: `--port 0` asks the
         // kernel for a free port, and clients need the one we actually got.
         // Discovery is a convenience, so a failure here must not stop the web
-        // server. Nothing to announce when embedded: the server is not
+        // server. Nothing to announce when local only: the server is not
         // reachable from the network at all.
         let bound_addr = listener.local_addr().map_err(WebError::Io)?;
         let bound_port = bound_addr.port();
-        let _advertiser = if embedded || self.args.no_mdns {
+        let _advertiser = if local_only || self.args.no_mdns {
             None
         } else {
             let hostname = self
@@ -252,7 +277,7 @@ impl Web {
         let shutdown = async move { _ = shutdown_rx.recv().await };
 
         if let Some(acceptor) = tls_acceptor {
-            let app = router.into_make_service();
+            let app = router.into_make_service_with_connect_info::<Client>();
             log::info!(
                 "Starting HTTPS web server on {} (pid {})",
                 bound_addr,
@@ -271,7 +296,7 @@ impl Web {
                 }
             }
         } else {
-            let app = router.into_make_service();
+            let app = router.into_make_service_with_connect_info::<Client>();
             log::info!(
                 "Starting HTTP web server on {} (pid {})",
                 bound_addr,
@@ -411,9 +436,25 @@ pub(crate) fn derive_public_base(
     (host, http_scheme, ws_scheme)
 }
 
-async fn quit_handler(State(state): State<Web>) -> &'static str {
+/// A server that a chart plotter started and shares is the plotter's to stop,
+/// not that of the others who use it.
+fn may_quit(args: &Cli, client: Client) -> bool {
+    args.parent.is_none() || client.is_local()
+}
+
+async fn quit_handler(
+    State(state): State<Web>,
+    ConnectInfo(client): ConnectInfo<Client>,
+) -> Response {
+    if !may_quit(&state.args, client) {
+        return (
+            StatusCode::FORBIDDEN,
+            "Only the computer that mayara runs on may stop it\n",
+        )
+            .into_response();
+    }
     let _ = state.shutdown_tx.send(());
-    "bye\n"
+    "bye\n".into_response()
 }
 
 async fn endpoints(State(state): State<Web>, headers: hyper::header::HeaderMap) -> Response {
@@ -557,6 +598,29 @@ mod tests {
 
     fn test_file(name: &str) -> std::path::PathBuf {
         Path::new(TEST_DATA).join(name)
+    }
+
+    /// The others on the network may use a shared mayara, but only the chart
+    /// plotter's own computer may stop it. Without a plotter anyone may.
+    #[test]
+    fn a_shared_server_is_stopped_from_its_own_computer_only() {
+        use clap::Parser;
+
+        let client = |ip: &str| Client(SocketAddr::new(ip.parse().unwrap(), 40000));
+        let shared = Cli::parse_from(["mayara-server", "--parent", "42", "--share"]);
+        let alone = Cli::parse_from(["mayara-server"]);
+        for (ip, local) in [
+            ("127.0.0.1", true),
+            ("::ffff:127.0.0.1", true),
+            ("::1", true),
+            ("192.168.1.20", false),
+            ("::ffff:192.168.1.20", false),
+            ("fe80::1", false),
+        ] {
+            assert_eq!(client(ip).is_local(), local, "{ip}");
+            assert_eq!(may_quit(&shared, client(ip)), local, "{ip}");
+            assert!(may_quit(&alone, client(ip)), "{ip}");
+        }
     }
 
     #[test]

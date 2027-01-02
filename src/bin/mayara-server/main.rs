@@ -96,8 +96,13 @@ async fn main() -> Result<()> {
     }
     if let Some(pid) = args.parent {
         warn!("Child process mode activated, this does the following:");
-        warn!(" * The web server listens on localhost only");
-        warn!(" * The web server is not advertised on mDNS");
+        if args.share {
+            warn!(" * The web server can be reached from the network");
+            warn!(" * Only this computer can stop Mayara or send it navigation");
+        } else {
+            warn!(" * The web server listens on localhost only");
+            warn!(" * The web server is not advertised on mDNS");
+        }
         warn!(" * Mayara stops as soon as process {} is gone", pid);
         warn!(" * Navigation and AIS sent by it are used while no other source gives them");
         mayara::navdata::enable_parent_feed();
