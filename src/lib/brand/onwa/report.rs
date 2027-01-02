@@ -8,6 +8,7 @@ use super::command::Command;
 use super::protocol::*;
 use crate::Cli;
 use crate::network::{SocketType, create_udp_listen};
+use crate::radar::range::Ranges;
 use crate::radar::settings::ControlId;
 use crate::radar::{CommonRadar, Power, RadarError, RadarInfo, SharedRadars};
 use crate::replay::RadarSocket;
@@ -271,12 +272,27 @@ impl OnwaReportReceiver {
             log::debug!("{}: unknown range index {}", self.common.key, index);
             return;
         };
+        self.offer_ranges_up_to(index);
         self.range_index = Some(index);
         let _ = self
             .common
             .info
             .controls
             .set(&ControlId::Range, meters as f64, None);
+    }
+
+    /// A radar that is on a range beyond the usual ones has that range and
+    /// the shorter ones, so clients may choose them from now on.
+    fn offer_ranges_up_to(&mut self, index: u8) {
+        let needed = index as usize + 1;
+        if needed <= self.common.info.ranges.len() {
+            return;
+        }
+        self.common
+            .set_ranges(Ranges::new_by_distance(&RANGES[..needed]));
+        if let Some(command) = self.command_sender.as_mut() {
+            command.set_ranges_offered(needed);
+        }
     }
 
     fn process_reply(&mut self, data: &[u8]) {
@@ -308,6 +324,52 @@ impl OnwaReportReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn receiver() -> OnwaReportReceiver {
+        use clap::Parser;
+        let args = Cli::parse_from(["mayara-server", "--replay"]);
+        let mut info = crate::radar::ui_strings::radar_info(crate::Brand::Onwa, &args, |id, tx| {
+            super::super::settings::new(id, tx, &args)
+        });
+        info.set_ranges(Ranges::new_by_distance(&RANGES[..RANGES_ALWAYS_OFFERED]));
+        OnwaReportReceiver::new(&args, SharedRadars::new(), info)
+    }
+
+    /// The range shown and the longest one offered, in metres.
+    fn ranges(receiver: &OnwaReportReceiver) -> (Option<f64>, Option<i32>) {
+        let range = receiver
+            .common
+            .info
+            .controls
+            .get(&ControlId::Range)
+            .unwrap();
+        let longest = range.item().valid_values.as_ref().unwrap().last().copied();
+        (range.value, longest)
+    }
+
+    /// A KRA-1009 ends at 36 NM, a larger radar at up to 72, and nothing but
+    /// the range it is on tells them apart.
+    #[test]
+    fn a_longer_range_is_offered_once_the_radar_is_on_it() {
+        let mut receiver = receiver();
+        receiver.process_reply(b"#ACMD,$RDACK,$TXRNG,14*\r\n");
+        assert_eq!(
+            ranges(&receiver),
+            (Some(RANGES[14] as f64), Some(RANGES[14]))
+        );
+
+        receiver.process_reply(b"#ACMD,$RDACK,$TXRNG,16*\r\n");
+        assert_eq!(
+            ranges(&receiver),
+            (Some(RANGES[16] as f64), Some(RANGES[16]))
+        );
+
+        receiver.process_reply(b"#ACMD,$RDACK,$TXRNG,3*\r\n");
+        assert_eq!(
+            ranges(&receiver),
+            (Some(RANGES[3] as f64), Some(RANGES[16]))
+        );
+    }
 
     #[test]
     fn first_contact_in_standby_counts_down() {

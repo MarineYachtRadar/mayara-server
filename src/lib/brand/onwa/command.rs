@@ -14,6 +14,9 @@ pub(crate) struct Command {
     nic_addr: Ipv4Addr,
     socket: Option<UdpSocket>,
     timer: u32,
+    /// How many of [`RANGES`] the radar is known to have, as clients can
+    /// choose from.
+    ranges_offered: usize,
 }
 
 impl Command {
@@ -24,7 +27,12 @@ impl Command {
             nic_addr: info.nic_addr,
             socket: None,
             timer: 0,
+            ranges_offered: info.ranges.len(),
         }
+    }
+
+    pub(crate) fn set_ranges_offered(&mut self, offered: usize) {
+        self.ranges_offered = offered;
     }
 
     async fn send(&mut self, packet: &[u8]) -> Result<(), RadarError> {
@@ -84,8 +92,8 @@ impl CommandSender for Command {
                 let current = controls
                     .get(&ControlId::Range)
                     .and_then(|c| c.value)
-                    .map_or(0, |m| range_index_for(m as i32));
-                let wanted = range_index_for(cv.as_i32()?);
+                    .map_or(0, |m| range_index_for(m as i32, self.ranges_offered));
+                let wanted = range_index_for(cv.as_i32()?, self.ranges_offered);
                 self.send_all(&range_commands(current, wanted)).await
             }
             ControlId::Gain => self.send(&gain_command(cv.as_f64()?)).await,

@@ -83,8 +83,10 @@ pub(crate) fn parse_spoke(data: &[u8]) -> Option<Spoke<'_>> {
 // Ranges
 // =============================================================================
 
-/// The radar's range index, in metres of the K-ASTRAL range menu.
-pub(crate) const RANGES: [i32; 15] = [
+/// The radar's range index, in metres. The K-ASTRAL range menu for a KRA-1009
+/// has the first [`RANGES_ALWAYS_OFFERED`]; the others are for larger radars,
+/// as Seiwa's plotter numbers them.
+pub(crate) const RANGES: [i32; 18] = [
     NM / 8,
     NM / 4,
     NM / 2,
@@ -100,13 +102,22 @@ pub(crate) const RANGES: [i32; 15] = [
     NM * 16,
     NM * 24,
     NM * 36,
+    NM * 48,
+    NM * 64,
+    NM * 72,
 ];
 
-/// The pulse the chartplotter selects for each range index.
-const PULSES: [u8; 15] = [0, 0, 1, 2, 2, 2, 2, 4, 4, 5, 5, 5, 5, 5, 5];
+/// How many of [`RANGES`] every radar has. No report says how far a radar
+/// reaches, so a longer range is offered only once the radar has been on it.
+pub(crate) const RANGES_ALWAYS_OFFERED: usize = 15;
 
-pub(crate) fn range_index_for(meters: i32) -> u8 {
-    RANGES
+/// The pulse the chartplotter selects for each range index. Those of the
+/// ranges beyond 36 NM have not been seen; they get the longest pulse too.
+const PULSES: [u8; RANGES.len()] = [0, 0, 1, 2, 2, 2, 2, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5];
+
+/// The index of the range nearest to `meters`, of the first `offered` ranges.
+pub(crate) fn range_index_for(meters: i32, offered: usize) -> u8 {
+    RANGES[..offered]
         .iter()
         .enumerate()
         .min_by_key(|(_, r)| (**r - meters).abs())
@@ -406,12 +417,20 @@ mod tests {
 
     #[test]
     fn range_index_is_the_nearest_menu_range() {
-        assert_eq!(range_index_for(NM / 8), 0);
-        assert_eq!(range_index_for(1400), 3);
-        assert_eq!(range_index_for(NM * 36), 14);
-        assert_eq!(range_index_for(NM * 100), 14);
+        let usual = RANGES_ALWAYS_OFFERED;
+        assert_eq!(range_index_for(NM / 8, usual), 0);
+        assert_eq!(range_index_for(1400, usual), 3);
+        assert_eq!(range_index_for(NM * 36, usual), 14);
+        assert_eq!(
+            range_index_for(NM * 100, usual),
+            14,
+            "a KRA-1009 ends at 36"
+        );
+        assert_eq!(range_index_for(NM * 100, RANGES.len()), 17);
         assert_eq!(range_meters(3), Some(1389));
-        assert_eq!(range_meters(15), None);
+        assert_eq!(range_meters(15), Some(NM * 48));
+        assert_eq!(range_meters(17), Some(NM * 72));
+        assert_eq!(range_meters(18), None);
     }
 
     /// The chartplotter sent `$DEAZN,450,1358*` for a 45°–180.8° sector.

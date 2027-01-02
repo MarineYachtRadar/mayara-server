@@ -19,8 +19,8 @@ mod settings;
 pub(crate) use settings::controls_for_every_model;
 
 use protocol::{
-    BEACON_ADDRESS, COMMAND_PORT, PIXEL_VALUES, RANGES, SPOKE_ADDRESS, SPOKE_LEN, SPOKES,
-    STATE_ADDRESS, State, parse_state,
+    BEACON_ADDRESS, COMMAND_PORT, PIXEL_VALUES, RANGES, RANGES_ALWAYS_OFFERED, SPOKE_ADDRESS,
+    SPOKE_LEN, SPOKES, STATE_ADDRESS, State, parse_state,
 };
 
 #[derive(Clone)]
@@ -83,7 +83,7 @@ impl OnwaLocator {
             // Longer ranges send a spoke every two or three tenths of a degree
             true,
         );
-        info.set_ranges(Ranges::new_by_distance(&RANGES));
+        info.set_ranges(Ranges::new_by_distance(&RANGES[..RANGES_ALWAYS_OFFERED]));
         info.controls.set_user_name(info.key());
 
         if let Some(info) = radars.add(info) {
