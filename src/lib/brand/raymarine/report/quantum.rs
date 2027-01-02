@@ -410,10 +410,11 @@ pub(super) fn process_status_report(receiver: &mut RaymarineReportReceiver, data
     } else {
         log::warn!("{}: Unknown mode {}", receiver.common.key, report.mode);
     }
-    receiver.common.set_value(
-        &ControlId::SeaClutterCurve,
-        (report.sea_clutter_curve + 1) as f64,
-    );
+    let reported_curve = (report.sea_clutter_curve + 1) as f64;
+    let curve = receiver.pending_sea_clutter_curve.unwrap_or(reported_curve);
+    receiver
+        .common
+        .set_value(&ControlId::SeaClutterCurve, curve);
     receiver
         .common
         .set_value(&ControlId::TargetExpansion, report.target_expansion as f64);
