@@ -142,6 +142,7 @@ pub enum ControlId {
     RangeUnits,
     MainBangSuppression,
     SeaClutterCurve,
+    WeakEchoes,
     DisplayTiming,
     NoTransmitSector1,
     NoTransmitSector2,
@@ -299,6 +300,7 @@ impl ControlId {
             | ControlId::Ftc
             | ControlId::MainBangSuppression
             | ControlId::SeaClutterCurve
+            | ControlId::WeakEchoes
             | ControlId::DisplayTiming
             | ControlId::SpokeProcessing
             | ControlId::DopplerSpeedThreshold
@@ -381,6 +383,7 @@ impl ControlId {
             ControlId::RangeUnits => "Which unit system to use for range values",
             ControlId::MainBangSuppression => "Main bang suppression",
             ControlId::SeaClutterCurve => "Sea clutter curve",
+            ControlId::WeakEchoes => "How many of the weak echoes are shown",
             ControlId::DisplayTiming => "Display timing",
             ControlId::NoTransmitSector1 => "First no-transmit sector",
             ControlId::NoTransmitSector2 => "Second no-transmit sector",
@@ -494,6 +497,7 @@ impl ControlId {
             ControlId::ScanSpeed => "Scan speed",
             ControlId::Sea => "Sea clutter",
             ControlId::SeaClutterCurve => "Sea clutter curve",
+            ControlId::WeakEchoes => "Weak echoes",
             ControlId::SeaState => "Sea state",
             ControlId::SerialNumber => "Serial Number",
             ControlId::SideLobeSuppression => "Side lobe suppression",
@@ -591,6 +595,7 @@ impl ControlId {
             ControlId::Ftc => ControlDestination::Command,
             ControlId::MainBangSuppression => ControlDestination::Command,
             ControlId::SeaClutterCurve => ControlDestination::Command,
+            ControlId::WeakEchoes => ControlDestination::Command,
             ControlId::NoTransmitSector1 => ControlDestination::Command,
             ControlId::NoTransmitSector2 => ControlDestination::Command,
             ControlId::NoTransmitSector3 => ControlDestination::Command,
@@ -2255,6 +2260,24 @@ impl SharedControls {
             .unwrap_or(0)
     }
 
+    /// The bearing alignment in degrees, clockwise, of a radar that mayara
+    /// aligns; `None` for one that turns its own picture, or cannot be aligned.
+    pub(crate) fn mayara_bearing_alignment(&self) -> Option<f64> {
+        let locked = self.controls.read().unwrap();
+        locked
+            .controls
+            .get(&ControlId::BearingAlignment)
+            .filter(|c| c.item.applied_by_mayara)
+            .map(|c| c.value.unwrap_or(0.).to_degrees())
+    }
+
+    /// No-op for a radar that mayara does not align.
+    pub(crate) fn set_mayara_bearing_alignment(&self, degrees: f64) {
+        if self.mayara_bearing_alignment().is_some() {
+            let _ = self.set(&ControlId::BearingAlignment, degrees, None);
+        }
+    }
+
     /// No-op on a brand that does not offer the control.
     pub(crate) fn set_auto_standby(&self, value: i32) {
         let mut locked = self.controls.write().unwrap();
@@ -3112,6 +3135,14 @@ impl ControlBuilder {
         }
         self.control.item.default_value = Some(value);
         self.control.value = Some(value);
+        self
+    }
+
+    /// The step in the units given by `wire_units`, which comes after it, for a
+    /// control with no scale on the wire.
+    pub(crate) fn step(mut self, step: f64) -> Self {
+        self.control.item.step_value = Some(step);
+
         self
     }
 

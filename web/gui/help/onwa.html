@@ -88,23 +88,27 @@
       <h2>Controls</h2>
       <p>
         The chartplotter and Mayara control the same radar, so a change made on
-        either shows up on both.
+        either shows up on both, except for the bearing alignment.
       </p>
       <ul>
         <li><strong>Power</strong> — standby or transmit</li>
-        <li><strong>Range</strong> — 1/8 nm to 36 nm, the chartplotter's range steps</li>
-        <li><strong>Gain</strong>, <strong>Sea clutter</strong>, <strong>Rain clutter</strong> — 0–100%</li>
+        <li><strong>Range</strong> — 1/8 nm to 36 nm, the chartplotter's range steps. A larger radar
+          also has 48, 64 and 72 nm: each is offered once the radar has been on it.</li>
+        <li><strong>Gain</strong>, <strong>Sea clutter</strong>, <strong>Rain clutter</strong> — 0–100%. Sea clutter can also be automatic</li>
+        <li><strong>Tune</strong> — automatic, or a tuning voltage of 5 to 30 V. The K-ASTRAL has tune sliders too, but sends the radar the same value whatever they are set to</li>
         <li><strong>Interference rejection</strong> — off, low, medium, high</li>
         <li><strong>Target expansion</strong> — the chartplotter's <em>echo stretch</em>: off, low, high</li>
         <li><strong>Noise rejection</strong> — off or on</li>
         <li><strong>Display timing</strong> — the chartplotter's <em>sweep timing</em>, 0–100</li>
+        <li><strong>Main bang suppression</strong> — blanks the bright blob in the centre: the number of pixels, 0–255 of the 320 from the centre to the edge. Echoes that close disappear too</li>
+        <li><strong>Weak echoes</strong> — most, some or fewest, called <em>sampling range</em> on some chartplotters. Fewest suits a river, most open water</li>
         <li><strong>No-transmit sector</strong> — the chartplotter's <em>dead sector</em></li>
+        <li>
+          <strong>Bearing alignment</strong> — for a radar that does not face the
+          bow exactly. The radar has no such setting, so Mayara turns the picture
+          itself. It changes nothing on the chartplotter, which has its own.
+        </li>
       </ul>
-      <p>
-        Manual tuning is not offered: the K-ASTRAL sends the same value whatever
-        the tune sliders are set to, so the radar's tuning range is not known.
-        The radar tunes itself whenever it starts transmitting.
-      </p>
 
       <h2>Troubleshooting</h2>
 

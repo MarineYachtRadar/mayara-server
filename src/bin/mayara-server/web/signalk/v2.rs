@@ -1532,6 +1532,8 @@ fn control_needs_persistence(id: ControlId) -> bool {
             | ControlId::ExclusionRect4
             | ControlId::UserName
             | ControlId::AutoStandby
+            // Kept by mayara for a radar that it aligns itself
+            | ControlId::BearingAlignment
     )
 }
 
@@ -2205,15 +2207,7 @@ async fn handle_control_request(
             }
 
             // Save persistence for controls that need it
-            if result.is_ok()
-                && matches!(
-                    control_value.id,
-                    ControlId::GuardZone1
-                        | ControlId::GuardZone2
-                        | ControlId::UserName
-                        | ControlId::AutoStandby
-                )
-            {
+            if result.is_ok() && control_needs_persistence(control_value.id) {
                 radars.save_persistence(&radar.key());
             }
 
@@ -2475,6 +2469,14 @@ mod tests {
 
     /// The status carries this server's clock, which stamps the spokes, so a
     /// client can tell how late spokes reach it.
+    /// Nothing but mayara's settings remembers the alignment of a radar that
+    /// has no such setting, so a client's change has to be saved at once.
+    #[test]
+    fn a_changed_alignment_is_saved() {
+        assert!(control_needs_persistence(ControlId::BearingAlignment));
+        assert!(!control_needs_persistence(ControlId::Gain));
+    }
+
     #[test]
     fn the_status_tells_the_server_time() {
         let before = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();

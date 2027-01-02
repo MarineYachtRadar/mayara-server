@@ -14,6 +14,9 @@ pub(crate) struct Command {
     nic_addr: Ipv4Addr,
     socket: Option<UdpSocket>,
     timer: u32,
+    /// How many of [`RANGES`] the radar is known to have, as clients can
+    /// choose from.
+    ranges_offered: usize,
 }
 
 impl Command {
@@ -24,7 +27,12 @@ impl Command {
             nic_addr: info.nic_addr,
             socket: None,
             timer: 0,
+            ranges_offered: info.ranges.len(),
         }
+    }
+
+    pub(crate) fn set_ranges_offered(&mut self, offered: usize) {
+        self.ranges_offered = offered;
     }
 
     async fn send(&mut self, packet: &[u8]) -> Result<(), RadarError> {
@@ -84,12 +92,31 @@ impl CommandSender for Command {
                 let current = controls
                     .get(&ControlId::Range)
                     .and_then(|c| c.value)
-                    .map_or(0, |m| range_index_for(m as i32));
-                let wanted = range_index_for(cv.as_i32()?);
+                    .map_or(0, |m| range_index_for(m as i32, self.ranges_offered));
+                let wanted = range_index_for(cv.as_i32()?, self.ranges_offered);
                 self.send_all(&range_commands(current, wanted)).await
             }
             ControlId::Gain => self.send(&gain_command(cv.as_f64()?)).await,
-            ControlId::Sea => self.send(&sea_command(cv.as_f64()?)).await,
+            ControlId::Sea => {
+                if let Some(auto) = cv.auto {
+                    self.send(&sea_auto_command(auto)).await?;
+                    // The auto toggle comes without a level, and in automatic
+                    // the level is the radar's own
+                    if auto || cv.value.is_none() {
+                        return Ok(());
+                    }
+                }
+                self.send(&sea_command(cv.as_f64()?)).await
+            }
+            ControlId::Tune => {
+                if let Some(auto) = cv.auto {
+                    self.send(&tune_auto_command(auto)).await?;
+                    if auto || cv.value.is_none() {
+                        return Ok(());
+                    }
+                }
+                self.send(&manual_tune_command(cv.as_f64()?)).await
+            }
             ControlId::Rain => self.send(&rain_command(cv.as_f64()?)).await,
             ControlId::InterferenceRejection => {
                 self.send(&command("IRLVL", &cv.as_i32()?.to_string()))
@@ -107,9 +134,21 @@ impl CommandSender for Command {
                 self.send(&command("SWPTM", &cv.as_i32()?.to_string()))
                     .await
             }
+            ControlId::MainBangSuppression => {
+                self.send(&command("MBSLV", &cv.as_i32()?.to_string()))
+                    .await
+            }
+            ControlId::WeakEchoes => {
+                self.send(&command("SDRNG", &cv.as_i32()?.to_string()))
+                    .await
+            }
             ControlId::NoTransmitSector1 => {
                 if let (Ok(start), Ok(end)) = (cv.as_f64(), cv.end_as_f64()) {
-                    self.send(&dead_sector_command(start, end)).await?;
+                    // The radar counts from its own front, which the
+                    // alignment puts that much clockwise of the bow
+                    let alignment = controls.mayara_bearing_alignment().unwrap_or(0.);
+                    let sector = dead_sector_command(start - alignment, end - alignment);
+                    self.send(&sector).await?;
                 }
                 match cv.enabled {
                     Some(enabled) => {
@@ -121,5 +160,105 @@ impl CommandSender for Command {
             }
             _ => Err(RadarError::CannotSetControlId(cv.id)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+    use serde_json::json;
+
+    use super::*;
+    use crate::Cli;
+    use crate::brand::onwa::settings;
+
+    /// What the radar is sent for a control, one datagram to a string.
+    async fn sent(cv: ControlValue) -> Vec<String> {
+        sent_when_aligned(cv, 0.).await
+    }
+
+    /// [`sent`], by a radar that stands this far clockwise of the bow.
+    async fn sent_when_aligned(cv: ControlValue, degrees: f64) -> Vec<String> {
+        let args = Cli::parse_from(["mayara-server", "--replay"]);
+        let info = crate::radar::ui_strings::radar_info(crate::Brand::Onwa, &args, |id, tx| {
+            settings::new(id, tx, &args)
+        });
+        info.controls.set_mayara_bearing_alignment(degrees);
+        let radar = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        socket.connect(radar.local_addr().unwrap()).await.unwrap();
+        let mut command = Command::new(&info);
+        command.socket = Some(socket);
+
+        command.set_control(&cv, &info.controls).await.unwrap();
+        // Marks the end, as datagrams over loopback keep their order
+        command.send(b"end").await.unwrap();
+
+        let mut lines = Vec::new();
+        let mut buf = [0; 256];
+        loop {
+            let len = radar.recv(&mut buf).await.unwrap();
+            if &buf[..len] == b"end" {
+                return lines;
+            }
+            lines.push(String::from_utf8_lossy(&buf[..len]).trim_end().to_string());
+        }
+    }
+
+    fn sea(value: Option<f64>, auto: Option<bool>) -> ControlValue {
+        let mut cv = ControlValue::new(ControlId::Sea, json!(0));
+        cv.value = value.map(|v| json!(v));
+        cv.auto = auto;
+        cv
+    }
+
+    /// The GUI's auto toggle comes without a level.
+    #[tokio::test]
+    async fn sea_clutter_goes_to_automatic_and_back() {
+        assert_eq!(sent(sea(None, Some(true))).await, ["$ACAUT,ON*"]);
+        assert_eq!(sent(sea(Some(1.), Some(true))).await, ["$ACAUT,ON*"]);
+        assert_eq!(sent(sea(None, Some(false))).await, ["$ACAUT,OFF*"]);
+        assert_eq!(
+            sent(sea(Some(1.), Some(false))).await,
+            ["$ACAUT,OFF*", "$ACSEA,1013**"]
+        );
+        assert_eq!(sent(sea(Some(1.), None)).await, ["$ACSEA,1013**"]);
+    }
+
+    #[tokio::test]
+    async fn weak_echoes_is_the_radars_sampling_range() {
+        let cv = ControlValue::new(ControlId::WeakEchoes, json!(2));
+        assert_eq!(sent(cv).await, ["$SDRNG,2*"]);
+    }
+
+    #[tokio::test]
+    async fn tuning_goes_to_automatic_and_back() {
+        let tune = |value: Option<f64>, auto: Option<bool>| {
+            let mut cv = ControlValue::new(ControlId::Tune, json!(0));
+            cv.value = value.map(|v| json!(v));
+            cv.auto = auto;
+            cv
+        };
+        assert_eq!(sent(tune(None, Some(true))).await, ["$TUNMD,0*"]);
+        assert_eq!(sent(tune(None, Some(false))).await, ["$TUNMD,1*"]);
+        assert_eq!(
+            sent(tune(Some(12.15), Some(false))).await,
+            ["$TUNMD,1*", "$MANTU,1215*"]
+        );
+    }
+
+    /// The sector asked for is from the bow, the radar's from its own front.
+    #[tokio::test]
+    async fn the_dead_sector_is_sent_as_the_radar_is_mounted() {
+        let mut cv = ControlValue::new(ControlId::NoTransmitSector1, json!(-5));
+        cv.end_value = Some(170.8);
+        assert_eq!(sent(cv.clone()).await, ["$DEAZN,3550,1758*"]);
+        assert_eq!(sent_when_aligned(cv, -10.).await, ["$DEAZN,50,1758*"]);
+    }
+
+    #[tokio::test]
+    async fn main_bang_suppression_goes_to_the_radar() {
+        let cv = ControlValue::new(ControlId::MainBangSuppression, json!(12));
+        assert_eq!(sent(cv).await, ["$MBSLV,12*"]);
     }
 }

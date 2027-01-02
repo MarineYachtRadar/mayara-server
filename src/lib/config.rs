@@ -73,6 +73,9 @@ pub(crate) struct Radar {
     pub range_units: i32, // 0 = Nautical, 1 = Metric, 2 = Mixed, 3 = Statute, 4 = Kiloyards
     #[serde(default = "default_auto_standby")]
     pub auto_standby: i32, // Index into the AutoStandby control's choices
+    /// Degrees clockwise, kept only for a radar that mayara aligns itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bearing_alignment: Option<f64>,
 
     // Data that is computed and not immediately known when starting
     pub model_name: Option<String>, // Descriptive model name (4G, HALO)
@@ -539,6 +542,11 @@ impl Persistence {
             radar.auto_standby = auto_standby;
             modified = true;
         }
+        let bearing_alignment = radar_info.controls.mayara_bearing_alignment();
+        if bearing_alignment.is_some() && radar.bearing_alignment != bearing_alignment {
+            radar.bearing_alignment = bearing_alignment;
+            modified = true;
+        }
         let ranges = Some(radar_info.ranges.all.iter().map(|r| r.distance()).collect());
         if radar.ranges != ranges {
             radar.ranges = ranges;
@@ -745,6 +753,9 @@ impl Persistence {
             }
             info.controls.set_range_units(p.range_units);
             info.controls.set_auto_standby(p.auto_standby);
+            if let Some(degrees) = p.bearing_alignment {
+                info.controls.set_mayara_bearing_alignment(degrees);
+            }
             if let Some(ranges) = &p.ranges
                 && !ranges.is_empty()
             {
@@ -1390,5 +1401,55 @@ mod tests {
         let json = serde_json::to_string(&radar).unwrap();
         let back: Radar = serde_json::from_str(&json).unwrap();
         assert_eq!(back.auto_standby, 3);
+    }
+
+    /// Mayara turns the picture of some radars itself, and then nothing else
+    /// remembers how the radar is mounted. Another keeps its own alignment.
+    #[test]
+    fn only_an_alignment_of_mayaras_own_is_saved() {
+        use crate::radar::settings::{ControlValue, new_numeric};
+        use crate::radar::units::Units;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = persistence_at(dir.path().join("settings.json"));
+        let found = |by_mayara: bool| {
+            let control = new_numeric(ControlId::BearingAlignment, -180., 180.)
+                .step(0.1)
+                .wire_units(Units::Degrees);
+            let mut info = found_radar();
+            info.controls.set_user_name("Bow".to_string());
+            info.controls.add(if by_mayara {
+                control.applied_by_mayara()
+            } else {
+                control
+            });
+            info
+        };
+        let set = |info: &RadarInfo| {
+            let _ = info.controls.set(&ControlId::BearingAlignment, -24.5, None);
+        };
+        let request = |info: &RadarInfo| {
+            let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(1);
+            let request = ControlValue {
+                units: Some(Units::Degrees),
+                ..ControlValue::new(ControlId::BearingAlignment, (-24.5).into())
+            };
+            info.controls
+                .process_client_request(request, reply_tx)
+                .unwrap();
+        };
+
+        let info = found(false);
+        set(&info);
+        p.store(&info);
+        assert_eq!(p.config.radars[&info.key()].bearing_alignment, None);
+
+        let info = found(true);
+        request(&info);
+        p.store(&info);
+        let mut again = found(true);
+        p.update_info_from_persistence(&mut again);
+        let degrees = again.controls.mayara_bearing_alignment().unwrap();
+        assert!((degrees + 24.5).abs() < 1e-9, "{degrees}");
     }
 }

@@ -449,6 +449,11 @@
       "id": "warmupTime",
       "name": "Warmup time",
       "description": "How long the radar still needs to warm up before transmitting"
+    },
+    {
+      "id": "weakEchoes",
+      "name": "Weak echoes",
+      "description": "How many of the weak echoes are shown"
     }
   ],
   "enums": [
@@ -752,6 +757,14 @@
       "labels": [
         "Relative",
         "True"
+      ]
+    },
+    {
+      "control": "weakEchoes",
+      "labels": [
+        "Fewest",
+        "Most",
+        "Some"
       ]
     }
   ]

@@ -190,7 +190,7 @@ from 1/8 NM to 48 NM.
 | Raymarine Quantum, Cyclone | to 48 NM | manual, auto | off, manual, auto | off, level; the level is kept while off | coarse: 250 spokes a turn; moving targets (Q24D, Cyclone) with MotionScope |
 | Raymarine RD, HD, Magnum, open array | to 48 NM | manual, auto | off, manual, auto | off, level; the level is kept while off | full; 16 levels from an analogue radome |
 | Koden | to 48 NM; MDS-51R to 36 NM | manual, auto | off, manual, auto | off, level | 8 levels of echo strength |
-| ONWA KRA-1009 | to 36 NM | manual only | off, level | off, level | full |
+| ONWA KRA-1009 | to 36 NM | manual only | off, manual, auto | off, level | full |
 | Built-in emulator | to 48 NM | manual, auto | off, manual, auto | off, level | 16 levels; moving targets with MotionScope |
 | Garmin | not emulated: the plotter shows a Garmin radar as it is | | | | |
 
@@ -356,7 +356,7 @@ Doppler.
 | Garmin HD | 1/8 NM to 24 NM | manual, auto | manual, auto | level | every echo equally strong: the radar sends one bit a sample |
 | Garmin xHD, Fantom | the radar's ranges, to 24 NM without Doppler | manual, auto | manual, auto | level | full; moving targets (Fantom) in the plotter's colours |
 | Koden | 1/8 NM to 24 NM | manual, auto | manual, auto | level | 8 levels of echo strength |
-| ONWA KRA-1009 | 1/8 NM to 24 NM | manual only | manual only | level | full |
+| ONWA KRA-1009 | 1/8 NM to 24 NM | manual only | manual, auto | level | full |
 | Built-in emulator | to 48 NM | manual, auto | manual, auto | level | full; moving targets in the plotter's colours |
 | Navico | not emulated: the plotter shows a Navico radar as it is | | | | |
 
@@ -484,7 +484,7 @@ gives the radar's nearest, and the picture has a Quantum's 250 spokes a turn.
 | Garmin HD | manual, auto | manual, auto | level; off is level 0 | every echo equally strong: the radar sends one bit a sample |
 | Garmin xHD, Fantom | manual, auto | manual, auto | level; off is level 0 | full; moving targets (Fantom) in the plotter's colours |
 | Koden | manual, auto | manual, auto | level; off is level 0 | 8 levels of echo strength |
-| ONWA KRA-1009 | manual only | manual only | level; off is level 0 | full |
+| ONWA KRA-1009 | manual only | manual, auto | level; off is level 0 | full |
 | Built-in emulator | manual, auto | manual, auto | level; off is level 0 | 16 levels; moving targets in the plotter's colours |
 | Raymarine | not emulated: the plotter shows a Raymarine radar as it is | | | |
 
@@ -639,7 +639,7 @@ display gives the radar's nearest.
 | Garmin HD | manual, auto | manual, auto | level | every echo equally strong: the radar sends one bit a sample |
 | Garmin xHD, Fantom | manual, auto | manual, auto | level | full; Target Analyzer (Fantom) |
 | Koden | manual, auto | manual, auto | level | 8 levels of echo strength |
-| ONWA KRA-1009 | manual only | manual only | level | full |
+| ONWA KRA-1009 | manual only | manual, auto | level | full |
 | Built-in emulator | manual, auto | manual, auto | level | 16 levels; Target Analyzer |
 | Furuno | not emulated: the display shows a Furuno radar as it is | | | |
 

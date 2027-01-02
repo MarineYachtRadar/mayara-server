@@ -65,7 +65,12 @@ pub(crate) struct Spoke<'a> {
     pub(crate) samples: &'a [u8],
 }
 
-pub(crate) fn parse_spoke(data: &[u8]) -> Option<Spoke<'_>> {
+/// How many samples go into one of the picture while the radar zooms: a
+/// chartplotter's zoom mode has it sample the selected range twice as finely.
+pub(crate) const ZOOM_SAMPLES: usize = 2;
+
+/// A spoke, with the samples of the selected range.
+pub(crate) fn parse_spoke(data: &[u8], zoom: bool) -> Option<Spoke<'_>> {
     if data.len() != SPOKE_HEADER_LEN + WIRE_SAMPLES {
         return None;
     }
@@ -73,9 +78,14 @@ pub(crate) fn parse_spoke(data: &[u8]) -> Option<Spoke<'_>> {
     if angle as usize >= SPOKES {
         return None;
     }
+    let len = if zoom {
+        SPOKE_LEN * ZOOM_SAMPLES
+    } else {
+        SPOKE_LEN
+    };
     Some(Spoke {
         angle,
-        samples: &data[SPOKE_HEADER_LEN..SPOKE_HEADER_LEN + SPOKE_LEN],
+        samples: &data[SPOKE_HEADER_LEN..SPOKE_HEADER_LEN + len],
     })
 }
 
@@ -83,8 +93,10 @@ pub(crate) fn parse_spoke(data: &[u8]) -> Option<Spoke<'_>> {
 // Ranges
 // =============================================================================
 
-/// The radar's range index, in metres of the K-ASTRAL range menu.
-pub(crate) const RANGES: [i32; 15] = [
+/// The radar's range index, in metres. The K-ASTRAL range menu for a KRA-1009
+/// has the first [`RANGES_ALWAYS_OFFERED`]; the others are for larger radars,
+/// as Seiwa's plotter numbers them.
+pub(crate) const RANGES: [i32; 18] = [
     NM / 8,
     NM / 4,
     NM / 2,
@@ -100,13 +112,22 @@ pub(crate) const RANGES: [i32; 15] = [
     NM * 16,
     NM * 24,
     NM * 36,
+    NM * 48,
+    NM * 64,
+    NM * 72,
 ];
 
-/// The pulse the chartplotter selects for each range index.
-const PULSES: [u8; 15] = [0, 0, 1, 2, 2, 2, 2, 4, 4, 5, 5, 5, 5, 5, 5];
+/// How many of [`RANGES`] every radar has. No report says how far a radar
+/// reaches, so a longer range is offered only once the radar has been on it.
+pub(crate) const RANGES_ALWAYS_OFFERED: usize = 15;
 
-pub(crate) fn range_index_for(meters: i32) -> u8 {
-    RANGES
+/// The pulse the chartplotter selects for each range index. Those of the
+/// ranges beyond 36 NM have not been seen; they get the longest pulse too.
+const PULSES: [u8; RANGES.len()] = [0, 0, 1, 2, 2, 2, 2, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5];
+
+/// The index of the range nearest to `meters`, of the first `offered` ranges.
+pub(crate) fn range_index_for(meters: i32, offered: usize) -> u8 {
+    RANGES[..offered]
         .iter()
         .enumerate()
         .min_by_key(|(_, r)| (**r - meters).abs())
@@ -154,8 +175,23 @@ pub(crate) fn sea_command(percent: f64) -> Vec<u8> {
     clutter_command("ACSEA", percent)
 }
 
+/// Whether the radar sets its sea clutter itself.
+pub(crate) fn sea_auto_command(auto: bool) -> Vec<u8> {
+    command("ACAUT", if auto { "ON" } else { "OFF" })
+}
+
 pub(crate) fn rain_command(percent: f64) -> Vec<u8> {
     clutter_command("ACRAI", percent)
+}
+
+/// Whether the radar tunes itself.
+pub(crate) fn tune_auto_command(auto: bool) -> Vec<u8> {
+    command("TUNMD", if auto { "0" } else { "1" })
+}
+
+/// The tuning voltage, which goes out in hundredths of a volt.
+pub(crate) fn manual_tune_command(volts: f64) -> Vec<u8> {
+    command("MANTU", &format!("{:.0}", volts * 100.))
 }
 
 pub(crate) fn power_commands(transmit: bool) -> [Vec<u8>; 2] {
@@ -184,7 +220,8 @@ pub(crate) fn dead_sector_command(start_deg: f64, end_deg: f64) -> Vec<u8> {
     command("DEAZN", &format!("{},{}", start, width))
 }
 
-fn tenths(degrees: f64) -> u16 {
+/// An angle in tenths of a degree, within one turn.
+pub(crate) fn tenths(degrees: f64) -> u16 {
     ((degrees * 10.).round() as i32).rem_euclid(SPOKES as i32) as u16
 }
 
@@ -207,6 +244,7 @@ const GAINS_PREFIX: &[u8] = b"#ACMD,$GAINS,";
 
 const RDANT_MAC: usize = 20;
 const RDANT_NETMASK: usize = 26;
+const RDANT_MANUAL_TUNE: usize = 38;
 const RDANT_SECTOR_START: usize = 40;
 const RDANT_SECTOR_WIDTH: usize = 42;
 const RDANT_SECTOR_ON: usize = 44;
@@ -214,9 +252,14 @@ const RDANT_RANGE: usize = 45;
 const RDANT_ECHO_STRETCH: usize = 48;
 const RDANT_INTERFERENCE: usize = 49;
 const RDANT_NOISE: usize = 50;
+const RDANT_TUNE_MANUAL: usize = 51;
+const RDANT_SAMPLING_RANGE: usize = 52;
+const RDANT_MAIN_BANG: usize = 53;
 const RDANT_SWEEP_TIMING: usize = 56;
 const RDANT_TRANSMIT: usize = 58;
-const RDANT_LEN: usize = 60;
+const RDANT_ZOOM: usize = 61;
+const RDANT_SEA_AUTO: usize = 62;
+const RDANT_LEN: usize = 63;
 
 const GAINS_RAIN: usize = 0;
 const GAINS_SEA: usize = 2;
@@ -236,7 +279,14 @@ pub(crate) struct State {
     pub(crate) interference_rejection: u8,
     pub(crate) noise_rejection: u8,
     pub(crate) sweep_timing: u16,
+    pub(crate) sampling_range: u8,
+    pub(crate) main_bang_suppression: u8,
     pub(crate) transmit: bool,
+    pub(crate) zoom: bool,
+    pub(crate) sea_auto: bool,
+    pub(crate) tune_auto: bool,
+    /// Hundredths of a volt.
+    pub(crate) manual_tune: u16,
 }
 
 pub(crate) fn parse_state(data: &[u8]) -> Option<State> {
@@ -264,7 +314,13 @@ pub(crate) fn parse_state(data: &[u8]) -> Option<State> {
         interference_rejection: b[RDANT_INTERFERENCE],
         noise_rejection: b[RDANT_NOISE],
         sweep_timing: u16_at(RDANT_SWEEP_TIMING),
+        sampling_range: b[RDANT_SAMPLING_RANGE],
+        main_bang_suppression: b[RDANT_MAIN_BANG],
         transmit: b[RDANT_TRANSMIT] != 0,
+        zoom: b[RDANT_ZOOM] != 0,
+        sea_auto: b[RDANT_SEA_AUTO] != 0,
+        tune_auto: b[RDANT_TUNE_MANUAL] == 0,
+        manual_tune: u16_at(RDANT_MANUAL_TUNE),
     })
 }
 
@@ -309,6 +365,11 @@ pub(crate) fn parse_reply(data: &[u8]) -> Option<(&str, &str)> {
 /// next state report.
 pub(crate) fn acked_range(args: &str) -> Option<u8> {
     args.strip_prefix("$TXRNG,")?.parse().ok()
+}
+
+/// Whether the radar zooms, from an echoed `$SETZM`.
+pub(crate) fn acked_zoom(args: &str) -> Option<bool> {
+    args.strip_prefix("$SETZM,").map(|zoom| zoom != "0")
 }
 
 const DEVICE_PREFIX: &[u8] = b"$ONWA,DEV,RD,SPU,";
@@ -358,7 +419,18 @@ mod tests {
         assert_eq!(state.interference_rejection, 3);
         assert_eq!(state.noise_rejection, 0);
         assert_eq!(state.sweep_timing, 35);
+        assert_eq!(state.sampling_range, 1);
+        assert_eq!(state.main_bang_suppression, 0);
         assert!(state.transmit);
+        assert!(!state.zoom);
+        assert!(!state.sea_auto);
+        assert!(state.tune_auto);
+        assert_eq!(state.manual_tune, 1215);
+
+        // A KRA-1009 set this byte, and no other, on `$SETZM,1*`
+        let mut zoomed = rdant();
+        zoomed[RDANT_PREFIX.len() + RDANT_ZOOM] = 1;
+        assert!(parse_state(&zoomed).unwrap().zoom);
     }
 
     #[test]
@@ -394,6 +466,8 @@ mod tests {
         assert_eq!(gain_command(100.), b"$RXGAI,0*\r\n");
         assert_eq!(sea_command(1.), b"$ACSEA,1013**\r\n");
         assert_eq!(rain_command(10.), b"$ACRAI,921**\r\n");
+        assert_eq!(sea_auto_command(true), b"$ACAUT,ON*\r\n");
+        assert_eq!(sea_auto_command(false), b"$ACAUT,OFF*\r\n");
     }
 
     #[test]
@@ -406,12 +480,20 @@ mod tests {
 
     #[test]
     fn range_index_is_the_nearest_menu_range() {
-        assert_eq!(range_index_for(NM / 8), 0);
-        assert_eq!(range_index_for(1400), 3);
-        assert_eq!(range_index_for(NM * 36), 14);
-        assert_eq!(range_index_for(NM * 100), 14);
+        let usual = RANGES_ALWAYS_OFFERED;
+        assert_eq!(range_index_for(NM / 8, usual), 0);
+        assert_eq!(range_index_for(1400, usual), 3);
+        assert_eq!(range_index_for(NM * 36, usual), 14);
+        assert_eq!(
+            range_index_for(NM * 100, usual),
+            14,
+            "a KRA-1009 ends at 36"
+        );
+        assert_eq!(range_index_for(NM * 100, RANGES.len()), 17);
         assert_eq!(range_meters(3), Some(1389));
-        assert_eq!(range_meters(15), None);
+        assert_eq!(range_meters(15), Some(NM * 48));
+        assert_eq!(range_meters(17), Some(NM * 72));
+        assert_eq!(range_meters(18), None);
     }
 
     /// The chartplotter sent `$DEAZN,450,1358*` for a 45°–180.8° sector.
@@ -425,13 +507,14 @@ mod tests {
     fn spoke_angle_and_samples() {
         let mut p = vec![0x1e, 0x04, 0xb4, 0x70];
         p.extend_from_slice(&[7; WIRE_SAMPLES]);
-        let spoke = parse_spoke(&p).unwrap();
+        let spoke = parse_spoke(&p, false).unwrap();
         assert_eq!(spoke.angle, 1054);
         assert_eq!(spoke.samples.len(), 320, "the selected range only");
+        assert_eq!(parse_spoke(&p, true).unwrap().samples.len(), 640);
 
         p[1] = 0x0e; // angle 3614 is past a full turn
-        assert!(parse_spoke(&p).is_none());
-        assert!(parse_spoke(&p[..100]).is_none());
+        assert!(parse_spoke(&p, false).is_none());
+        assert!(parse_spoke(&p[..100], false).is_none());
     }
 
     #[test]
@@ -447,6 +530,9 @@ mod tests {
         assert_eq!(parse_reply(b"#AACK\0"), None);
         assert_eq!(acked_range("$TXRNG,11"), Some(11));
         assert_eq!(acked_range("$ESLVL,1"), None);
+        assert_eq!(acked_zoom("$SETZM,1"), Some(true));
+        assert_eq!(acked_zoom("$SETZM,0"), Some(false));
+        assert_eq!(acked_zoom("$ESLVL,1"), None);
     }
 
     #[test]
