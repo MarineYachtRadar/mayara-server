@@ -24,15 +24,16 @@ pub(crate) fn new(
     build(radar_id, sk_client_tx, args, model, false)
 }
 
-/// The controls of the second range of a dual range HD radar: only what a
-/// range has of its own. What the radar has once, such as its bearing
-/// alignment and interference rejection, is set on the first range.
+/// The controls of the second range of a dual range radar, an HD radar or
+/// a Cyclone: only what a range has of its own. What the radar has once, such
+/// as its bearing alignment, is set on the first range.
 pub(crate) fn new_range_b(
     radar_id: String,
     sk_client_tx: tokio::sync::broadcast::Sender<SignalKDelta>,
     args: &Cli,
+    model: BaseModel,
 ) -> SharedControls {
-    build(radar_id, sk_client_tx, args, BaseModel::RD, true)
+    build(radar_id, sk_client_tx, args, model, true)
 }
 
 fn build(
@@ -63,6 +64,10 @@ fn build(
             .wire_offset(-1.)
             .wire_units(Units::Degrees)
             .build(&mut controls);
+    }
+    // An HD radar has one interference rejection; a Cyclone, the only
+    // Quantum with a second range, one for each range.
+    if !is_range_b || model == BaseModel::Quantum {
         new_list(
             ControlId::InterferenceRejection,
             interference_rejection_levels(model),
@@ -76,31 +81,38 @@ fn build(
 
     match model {
         BaseModel::Quantum => {
-            new_list(
-                ControlId::Mode,
-                &["Harbor", "Coastal", "Offshore", "Weather"],
-            )
-            .build(&mut controls);
+            if is_range_b {
+                let labels = super::protocol::CYCLONE_PRESETS.map(|(label, _)| label);
+                new_list(ControlId::Mode, &labels).build(&mut controls);
+            } else {
+                new_list(
+                    ControlId::Mode,
+                    &["Harbor", "Coastal", "Offshore", "Weather"],
+                )
+                .build(&mut controls);
+            }
             new_list(ControlId::TargetExpansion, &["Off", "On"]).build(&mut controls);
             new_auto(ControlId::ColorGain, 0., 100., HAS_AUTO_NOT_ADJUSTABLE).build(&mut controls);
             new_list(ControlId::MainBangSuppression, &["Off", "On"]).build(&mut controls);
-            new_sector(ControlId::NoTransmitSector1, 0., 359.)
-                .wire_scale_step(0.1)
-                .has_enabled()
-                .wire_units(Units::Degrees)
-                .build(&mut controls);
-            new_sector(ControlId::NoTransmitSector2, 0., 359.)
-                .wire_scale_step(0.1)
-                .has_enabled()
-                .wire_units(Units::Degrees)
-                .build(&mut controls);
+            if !is_range_b {
+                new_sector(ControlId::NoTransmitSector1, 0., 359.)
+                    .wire_scale_step(0.1)
+                    .has_enabled()
+                    .wire_units(Units::Degrees)
+                    .build(&mut controls);
+                new_sector(ControlId::NoTransmitSector2, 0., 359.)
+                    .wire_scale_step(0.1)
+                    .has_enabled()
+                    .wire_units(Units::Degrees)
+                    .build(&mut controls);
+                // An RD has no factory reset; LightHouse offers it on a Quantum only
+                new_button(ControlId::RestoreDefaults).build(&mut controls);
+            }
             new_numeric(ControlId::SeaClutterCurve, 1., 2.).build(&mut controls);
             let labels = super::protocol::QUANTUM_RESOLUTIONS.map(|(label, _)| label);
             new_list(ControlId::ImageResolution, &labels)
                 .applied_by_mayara()
                 .build(&mut controls);
-            // An RD has no factory reset; LightHouse offers it on a Quantum only
-            new_button(ControlId::RestoreDefaults).build(&mut controls);
         }
         BaseModel::RD => {
             if !is_range_b {

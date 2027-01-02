@@ -293,7 +293,8 @@ struct RaymarineLocator {
     dual_range: Arc<DualRangeRadars>,
 }
 
-/// The HD radars that said they have a second range, by hardware id.
+/// The HD radars and Cyclones that said they have a second range, by
+/// hardware id.
 ///
 /// A radar is found by its beacon, and a beacon does not tell. The radar's
 /// receiver learns it from the features report while it holds the radar back,
@@ -308,7 +309,7 @@ impl DualRangeRadars {
         self.0.lock().unwrap().insert(hardware_id.to_string());
     }
 
-    fn contains(&self, hardware_id: &str) -> bool {
+    pub(crate) fn contains(&self, hardware_id: &str) -> bool {
         self.0.lock().unwrap().contains(hardware_id)
     }
 }
@@ -520,7 +521,7 @@ impl RaymarineLocator {
                     // Range A of a radar that has said it has two ranges.
                     // That it has is remembered for this run, and from one
                     // run to the next by the settings saved for its range A.
-                    let dual = (model == BaseModel::RD).then_some("A").filter(|a| {
+                    let dual = Some("A").filter(|a| {
                         self.dual_range.contains(&hardware_id)
                             || radars.has_saved_settings(&crate::radar::radar_key_of(
                                 Brand::Raymarine,
@@ -1997,6 +1998,19 @@ mod tests {
             .expect("0x4c identity beacon must register its link_id");
         assert_eq!(state.model_name.as_deref(), Some("QuantumRadar"));
         assert_eq!(state.model, BaseModel::Quantum);
+
+        // Found as a radar with one range, until its receiver has learnt
+        // from the features report that it is a Cyclone with two. The next
+        // beacon then finds range A.
+        assert_eq!(info.dual, None);
+        let key = info.key();
+        locator.dual_range.note("cb823937");
+        let (info, _) = locator
+            .process_beacon_36_report(&BEACON_36, &SRC, &SRC, radars)
+            .unwrap()
+            .expect("radar should be created");
+        assert_eq!(info.dual.as_deref(), Some("A"));
+        assert_eq!(info.key(), format!("{key}A"));
     }
 
     #[test]

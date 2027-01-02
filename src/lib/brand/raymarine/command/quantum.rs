@@ -73,8 +73,33 @@ pub async fn restore_defaults(command: &mut Command) -> Result<(), RadarError> {
 /// its own; the value follows it. Axiom v4.09.167 libSystemFunctions fills it
 /// with `CLNetQuantumRadarSource::ConvertToQuantumChannel`@0x1cc4274. Range A
 /// is the only one of a Quantum, which is why every such command has always
-/// carried a 0 here.
+/// carried a 0 here, and the long range of a Cyclone in dual range; range B
+/// is the short range that dual range adds.
 pub(super) const CHANNEL_A: u8 = 0;
+pub(super) const CHANNEL_B: u8 = 1;
+
+/// `DualRangeEnable_t` (0x280102), the id and a u32 that switches dual range
+/// on or off: Axiom v4.09.167 libSystemFunctions `CLNetQuantumRadarSource::
+/// SetDualRange`@0x1cc5694, which sends it to a Cyclone only. It also knows a
+/// 2, for a dual range whose two ranges are drawn as one picture; what a
+/// radar sends then is unknown, and mayara never asks for it. No capture
+/// shows this message sent.
+const DUAL_RANGE: [u8; 2] = [0x02, 0x01];
+
+pub(super) fn dual_range_frame(on: bool) -> [u8; 8] {
+    let mut frame = [0; 8];
+    frame[..2].copy_from_slice(&DUAL_RANGE);
+    frame[2..4].copy_from_slice(&QUANTUM_COMMAND_FAMILY);
+    frame[4] = on as u8;
+    frame
+}
+
+/// Whether `frame` switches dual range on or off, if it is that message.
+fn dual_range_of_frame(frame: &[u8]) -> Option<bool> {
+    [true, false]
+        .into_iter()
+        .find(|&on| frame == dual_range_frame(on))
+}
 
 fn channel_command(cmd: &mut Vec<u8>, lead: &[u8], channel: u8, value: u8) {
     two_byte_command(cmd, lead, channel as u16 | (value as u16) << 8);
@@ -142,7 +167,10 @@ pub async fn set_control(
     // waking it — never when we are putting it to sleep. Harmless when
     // the radar is already awake.
     if cv.id == ControlId::Power
-        && Power::from_value(&cv.as_value()?).unwrap_or(Power::Standby) != Power::Off
+        && power_request_wakes(
+            command.channel,
+            Power::from_value(&cv.as_value()?).unwrap_or(Power::Standby),
+        )
     {
         super::super::send_wake_burst(
             &command.info.nic_addr,
@@ -153,13 +181,30 @@ pub async fn set_control(
     for cmd in frames {
         log::info!("{}: Send command {:02X?}", command.info.key(), cmd);
         command.send(&cmd).await?;
+        if let Some(on) = dual_range_of_frame(&cmd) {
+            command.sent_dual_range = Some(on);
+        }
     }
 
     Ok(())
 }
 
+/// Whether a power request is one to wake a sleeping radar for. Stopping
+/// range B only takes the radar out of dual range, and leaves a radar that
+/// sleeps asleep.
+fn power_request_wakes(channel: u8, power: Power) -> bool {
+    match channel {
+        CHANNEL_B => power == Power::Transmit,
+        _ => power != Power::Off,
+    }
+}
+
 /// The datagrams that set `cv` on a Quantum or a Cyclone, in the order they
 /// must be sent.
+///
+/// The radar has one transmitter for both ranges, so a power request for
+/// range B is one for dual range: on, and the radar transmitting, or off,
+/// which leaves range A as it is.
 fn control_frames(
     ranges: &Ranges,
     cyclone: bool,
@@ -183,6 +228,13 @@ fn control_frames(
     match cv.id {
         ControlId::Power => {
             let power = Power::from_value(&cv.as_value()?).unwrap_or(Power::Standby);
+            if channel == CHANNEL_B {
+                let transmit = power == Power::Transmit;
+                frames.push(dual_range_frame(transmit).to_vec());
+                if !transmit {
+                    return Ok(frames);
+                }
+            }
             let code = power_mode_code(power);
             two_byte_command(&mut cmd, &[0x10, 0x00], code as u16);
         }
@@ -311,8 +363,8 @@ fn control_frames(
 #[cfg(test)]
 mod tests {
     use super::{
-        CHANNEL_A, QuantumCommand, QuantumSectorCommand, channel_command, power_mode_code,
-        restore_defaults_frame, two_byte_command,
+        CHANNEL_A, CHANNEL_B, QuantumCommand, QuantumSectorCommand, channel_command,
+        dual_range_frame, power_mode_code, restore_defaults_frame, two_byte_command,
     };
     use clap::Parser;
     use serde_json::json;
@@ -430,5 +482,90 @@ mod tests {
             frames(false, CHANNEL_A, auto),
             [[0x05, 0x03, 0x28, 0x00, 0x00, 0x01, 0x00, 0x00]]
         );
+    }
+
+    /// Dual range is switched with a message of its own, which carries no
+    /// range. No capture shows one; the bytes are what an Axiom would send.
+    #[test]
+    fn dual_range_is_switched_with_its_own_message() {
+        assert_eq!(
+            dual_range_frame(true),
+            [0x02, 0x01, 0x28, 0x00, 0x01, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(
+            dual_range_frame(false),
+            [0x02, 0x01, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00]
+        );
+    }
+
+    /// A radar is woken for a power request that wants it on. Stopping
+    /// range B is not one: it only ends dual range.
+    #[test]
+    fn stopping_range_b_does_not_wake_the_radar() {
+        use super::power_request_wakes;
+
+        assert!(power_request_wakes(CHANNEL_A, Power::Transmit));
+        assert!(power_request_wakes(CHANNEL_A, Power::Standby));
+        assert!(!power_request_wakes(CHANNEL_A, Power::Off));
+        assert!(power_request_wakes(CHANNEL_B, Power::Transmit));
+        assert!(!power_request_wakes(CHANNEL_B, Power::Standby));
+        assert!(!power_request_wakes(CHANNEL_B, Power::Off));
+    }
+
+    /// Transmit on range B switches dual range on and makes the radar
+    /// transmit; standby or off on it switches dual range off and leaves the
+    /// radar, and with it range A, as it is. On range A power is what it
+    /// always was.
+    #[test]
+    fn power_on_range_b_is_dual_range() {
+        let power = |power: Power| ControlValue::new(ControlId::Power, json!(power as i32));
+        const TRANSMIT: [u8; 8] = [0x10, 0x00, 0x28, 0x00, 0x01, 0x00, 0x00, 0x00];
+
+        assert_eq!(
+            frames(true, CHANNEL_B, power(Power::Transmit)),
+            [dual_range_frame(true), TRANSMIT]
+        );
+        for stop in [Power::Standby, Power::Off] {
+            assert_eq!(
+                frames(true, CHANNEL_B, power(stop)),
+                [dual_range_frame(false)]
+            );
+        }
+        assert_eq!(frames(true, CHANNEL_A, power(Power::Transmit)), [TRANSMIT]);
+        assert_eq!(
+            frames(true, CHANNEL_A, power(Power::Off)),
+            [[0x10, 0x00, 0x28, 0x00, 0x03, 0x00, 0x00, 0x00]]
+        );
+    }
+
+    /// What a range has of its own is sent with the number of the range
+    /// behind the message id, and is otherwise the same for both.
+    #[test]
+    fn each_range_is_commanded_by_its_number() {
+        let mut gain = ControlValue::new(ControlId::Gain, json!(40));
+        gain.auto = Some(false);
+        let mut rain = ControlValue::new(ControlId::Rain, json!(30));
+        rain.enabled = Some(true);
+        for cv in [
+            ControlValue::new(ControlId::Range, json!(0)),
+            gain,
+            ControlValue::new(ControlId::ColorGain, json!(50)),
+            ControlValue::new(ControlId::Sea, json!(20)),
+            rain,
+            ControlValue::new(ControlId::TargetExpansion, json!(1)),
+            ControlValue::new(ControlId::Mode, json!(1)),
+            ControlValue::new(ControlId::InterferenceRejection, json!(2)),
+            ControlValue::new(ControlId::MainBangSuppression, json!(1)),
+            ControlValue::new(ControlId::SeaClutterCurve, json!(2)),
+        ] {
+            let id = cv.id;
+            let a = frames(true, CHANNEL_A, cv.clone());
+            let b = frames(true, CHANNEL_B, cv);
+            assert_eq!(a.len(), b.len(), "{id:?}");
+            for (a, b) in a.iter().zip(&b) {
+                assert_eq!((a[4], b[4]), (CHANNEL_A, CHANNEL_B), "{id:?}");
+                assert_eq!((&a[..4], &a[5..]), (&b[..4], &b[5..]), "{id:?}");
+            }
+        }
     }
 }

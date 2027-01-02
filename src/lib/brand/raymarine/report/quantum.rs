@@ -12,7 +12,7 @@ use crate::radar::spoke::GenericSpoke;
 use crate::radar::{CommonRadar, Power, SpokeBearing};
 use crate::util::{decode_exact, decode_head};
 
-use super::{RaymarineReportReceiver, ReceiverState};
+use super::{RangeBSettings, RaymarineReportReceiver, ReceiverState};
 
 const QUANTUM_RADAR_RANGES: usize = 20;
 
@@ -24,7 +24,8 @@ struct FrameHeader {
     _something_1: u16,      // 0x0101
     scan_len: u16,          // 0x002b
     num_spokes: u16,        // 0x00fa
-    _something_3: u16,      // 0x0008
+    _sample_bits: u8,       // 0x08
+    channel: u8,            // which range the spoke is of, see `frame_is_of_range_b`
     returns_per_range: u16, // number of radar returns per range from the status
     azimuth: u16,
     data_len: u16, // length of the rest of the data
@@ -75,16 +76,38 @@ pub(crate) fn process_frame(receiver: &mut RaymarineReportReceiver, data: &[u8])
         );
         return;
     }
-    let Some(range) = spoke_range(receiver.range_meters, returns_per_line, returns_per_range)
-    else {
+    // The range the spoke is of, and how far that is set to reach. Neither
+    // range has one until a status report has told it, and a spoke from
+    // before that would go out with no distance.
+    let (common, range_meters) = if frame_is_of_range_b(header.channel) {
+        match &mut receiver.range_b {
+            Some(range_b) if range_b.range_meters > 0 => {
+                (&mut range_b.common, range_b.range_meters)
+            }
+            _ => {
+                log::trace!(
+                    "{}: spoke of a second range there is none of; dropped",
+                    receiver.common.key
+                );
+                return;
+            }
+        }
+    } else if receiver.range_meters > 0 {
+        (&mut receiver.common, receiver.range_meters)
+    } else {
+        log::trace!(
+            "{}: spoke before the range is known; dropped",
+            receiver.common.key
+        );
+        return;
+    };
+    let Some(range) = spoke_range(range_meters, returns_per_line, returns_per_range) else {
         log::warn!(
             "{}: Quantum frame without a range scale",
             receiver.common.key
         );
         return;
     };
-
-    receiver.common.new_spoke_message();
 
     let next_offset = FRAME_HEADER_LENGTH;
 
@@ -111,20 +134,31 @@ pub(crate) fn process_frame(receiver: &mut RaymarineReportReceiver, data: &[u8])
     } else {
         LookupDoppler::Normal
     } as usize;
-
-    receiver.common.add_spoke(
-        range,
-        azimuth,
-        None,
-        process_spoke(
-            returns_per_line as usize,
-            spoke,
-            doppler_row,
-            &receiver.wire_to_legend,
-        ),
+    let spoke = process_spoke(
+        returns_per_line as usize,
+        spoke,
+        doppler_row,
+        &receiver.wire_to_legend,
     );
 
-    receiver.common.send_spoke_message();
+    common.new_spoke_message();
+    common.add_spoke(range, azimuth, None, spoke);
+    common.send_spoke_message();
+}
+
+/// Whether a spoke is of range B, the short range of a Cyclone in dual
+/// range, from the channel in its frame header.
+///
+/// A radar in dual range sends the spokes of both ranges in one stream. Zero
+/// is what a Quantum sends, in every capture there is. The rest is from
+/// Axiom v4.09.167 and no capture shows it: `CRadarSpokes::AddQuantumSpoke`
+/// @0x1e55e84 in libSystemFunctions reads the byte and, in dual range, flags
+/// a spoke with a zero as 2 and any other as 1, which its radar application
+/// draws in the long and the short range picture as it does the spokes of an
+/// HD radar (`PPIRenderer::_updateExpectedRangeIndex`). It is the number the
+/// commands give the range (`ConvertToQuantumChannel`@0x1cc4274).
+fn frame_is_of_range_b(channel: u8) -> bool {
+    channel != 0
 }
 
 /// The distance the spoke's last sample stands for, `None` for a frame that
@@ -194,7 +228,7 @@ struct ControlsPerMode {
 /// What a status report says of one range: the only one of a Quantum, and
 /// each of the two a Cyclone reports.
 #[derive(Debug, Copy, Clone)]
-struct RangeSettings {
+pub(super) struct RangeSettings {
     range_index: u8,
     /// The mode as the radar numbers it.
     wire_mode: u8,
@@ -221,7 +255,18 @@ struct Status {
     sectors: [Sector; 2],
     ranges: [u32; QUANTUM_RADAR_RANGES],
     range_a: RangeSettings,
+    /// The second range of a Cyclone, which holds values in single range
+    /// too.
+    range_b: Option<RangeSettings>,
+    /// Not zero while the radar runs two ranges.
+    dual_range: u8,
 }
+
+/// The dual range an Axiom calls "combine short/long range", as a Cyclone
+/// reports it: `CRadarProxy::_setCycloneDualRangeMode`@0x1e501f4. What a
+/// radar sends in it is unknown. Mayara never asks for it and treats one a
+/// plotter asked for as dual range.
+const DUAL_RANGE_COMBINED: u8 = 2;
 
 #[derive(DekuRead, Debug, Copy, Clone)]
 #[deku(endian = "little")]
@@ -278,6 +323,8 @@ impl From<&StatusReport> for Status {
                 mbs_enabled: r.mbs_enabled,
                 interference_rejection: None,
             },
+            range_b: None,
+            dual_range: 0,
         }
     }
 }
@@ -377,11 +424,11 @@ struct CycloneStatusReport {
     _id: u32,                            // @0 0x281002
     status: u8,                          // @4 as a Quantum's
     _something_1: [u8; 8], // @5 transmit frequency @9, parking offset @10, antenna size @12
-    _dual_range: u8,       // @13 not zero while the radar runs two ranges
+    dual_range: u8,        // @13 see `DUAL_RANGE_COMBINED`
     bearing_offset: i16,   // @14
     _something_2: [u8; 4], // @16 rotation speed, guard zone and bird sensitivity
     range_a: CycloneRange, // @20
-    _range_b: CycloneRange, // @72
+    range_b: CycloneRange, // @72
     _guard_zones: [u8; 32], // @124
     blank_start_1: u16,    // @156
     blank_end_1: u16,      // @158
@@ -410,6 +457,8 @@ impl From<&CycloneStatusReport> for Status {
             ],
             ranges: r.ranges,
             range_a: (&r.range_a).into(),
+            range_b: Some((&r.range_b).into()),
+            dual_range: r.dual_range,
         }
     }
 }
@@ -523,7 +572,7 @@ pub(super) fn process_cyclone_status_report(receiver: &mut RaymarineReportReceiv
 /// the range in meters.
 /// `pending_curve` is a sea clutter curve that was asked for and is still to
 /// be sent; it is shown instead of the one the radar reports.
-fn apply_range_settings(
+pub(super) fn apply_range_settings(
     common: &mut CommonRadar,
     settings: &RangeSettings,
     pending_curve: Option<f64>,
@@ -616,6 +665,13 @@ fn apply_status(receiver: &mut RaymarineReportReceiver, report: &Status) {
             }
         } else {
             settle_capabilities(receiver);
+            // A Cyclone that has a second range is forgotten here and found
+            // again by its next beacon, as range A: that decides the key it
+            // is known by. One already found so has nothing to do.
+            if receiver.common.info.dual.is_none() && receiver.has_two_ranges() {
+                receiver.find_anew_with_two_ranges();
+                return;
+            }
         }
     }
 
@@ -639,6 +695,7 @@ fn apply_status(receiver: &mut RaymarineReportReceiver, report: &Status) {
         &report.range_a,
         receiver.pending_sea_clutter_curve,
     );
+    super::settle(&mut receiver.asked_range_meters, receiver.range_meters);
     receiver.state = ReceiverState::StatusRequestReceived;
 
     if let Some(interference_rejection) = report.interference_rejection {
@@ -650,6 +707,25 @@ fn apply_status(receiver: &mut RaymarineReportReceiver, report: &Status) {
     receiver
         .common
         .set_value(&ControlId::BearingAlignment, report.bearing_offset as f64);
+
+    if report.dual_range == DUAL_RANGE_COMBINED && !receiver.dual_range {
+        log::info!(
+            "{}: a plotter combines the two ranges of the radar in one picture",
+            receiver.common.key
+        );
+    }
+    receiver.note_dual_range(report.dual_range != 0);
+    // What mayara asked for a moment ago, if this report is from before
+    let dual_range = receiver.dual_range;
+    // Kept for a range B that this very report lets be added
+    receiver.range_b_report = report
+        .range_b
+        .map(|settings_b| (RangeBSettings::Quantum(settings_b), status));
+    if let Some(range_b) = &mut receiver.range_b
+        && let Some((settings_b, status)) = &receiver.range_b_report
+    {
+        super::apply_range_b_report(range_b, settings_b, *status, dual_range);
+    }
 
     for (id, (start, end, enabled)) in [ControlId::NoTransmitSector1, ControlId::NoTransmitSector2]
         .iter()
@@ -1024,22 +1100,28 @@ pub(super) fn process_self_test_results(receiver: &mut RaymarineReportReceiver, 
 mod tests {
     use super::{
         CYCLONE_STATUS_REPORT_LENGTH, CycloneRange, CycloneStatusReport, FRAME_HEADER_LENGTH,
-        FrameHeader, RangeSettings, SELF_TEST_ITEM_COUNT, SELF_TEST_LAYOUT, STATUS_REPORT_LENGTH,
-        SelfTestKind, Status, StatusReport, TargetStatus, decode_target, item_is_failing,
-        process_cyclone_status_report, process_info_report, process_spoke, spoke_range,
-        status_to_power,
+        FrameHeader, SELF_TEST_ITEM_COUNT, SELF_TEST_LAYOUT, STATUS_REPORT_LENGTH, SelfTestKind,
+        Status, StatusReport, TargetStatus, decode_target, frame_is_of_range_b, item_is_failing,
+        process_cyclone_status_report, process_frame, process_info_report, process_spoke,
+        spoke_range, status_to_power,
     };
     use crate::brand::raymarine::BaseModel;
     use crate::brand::raymarine::protocol::{
-        CYCLONE_PRESETS, FEATURE_CYCLONE, FEATURE_DUAL_RANGE_SCANNER, FEATURE_QUANTUM,
-        MSG_CYCLONE_STATUS, MSG_QUANTUM_TARGET_STATUS, QUANTUM_TARGET_STATUS_LENGTH,
-        cyclone_preset_of_mode, mode_of_cyclone_preset,
+        CYCLONE_PRESETS, FEATURE_CYCLONE, FEATURE_DUAL_RANGE_SCANNER,
+        FEATURE_NO_DUAL_RANGE_RESTRICTIONS, FEATURE_QUANTUM, MSG_CYCLONE_STATUS,
+        MSG_QUANTUM_TARGET_STATUS, QUANTUM_TARGET_STATUS_LENGTH, cyclone_preset_of_mode,
+        mode_of_cyclone_preset,
     };
-    use crate::brand::raymarine::report::RaymarineReportReceiver;
-    use crate::brand::raymarine::report::tests::{info_report, test_receiver_of};
+    use crate::brand::raymarine::report::tests::{
+        STANDBY_POWER, TRANSMIT_POWER, ask_range as ask, commanded, commands_sent, info_report,
+        range_a_index, test_receiver_of,
+    };
+    use crate::brand::raymarine::report::{RaymarineReportReceiver, add_range_b};
+    use crate::protos::RadarMessage::RadarMessage;
     use crate::radar::settings::ControlId;
     use crate::radar::{BYTE_LOOKUP_LENGTH, CommonRadar, Power};
     use crate::util::{decode_exact, decode_head};
+    use protobuf::Message;
 
     /// Both structs are read at a length stated as a constant, so the
     /// declaration and the constant are two statements of the same fact and
@@ -1074,8 +1156,10 @@ mod tests {
     // layout an Axiom reads, so these tests hold the code to that reading and
     // say nothing of what a Cyclone sends.
 
-    /// The feature word of a Cyclone with a second range, and no more.
-    const CYCLONE_FEATURES: u32 = FEATURE_QUANTUM | FEATURE_CYCLONE | FEATURE_DUAL_RANGE_SCANNER;
+    /// The feature word of a Cyclone with a single range, and of one with a
+    /// second range that it keeps within the first.
+    const CYCLONE_FEATURES: u32 = FEATURE_QUANTUM | FEATURE_CYCLONE;
+    const DUAL_RANGE_CYCLONE_FEATURES: u32 = CYCLONE_FEATURES | FEATURE_DUAL_RANGE_SCANNER;
 
     fn features_report(features: u32) -> Vec<u8> {
         [0x0028_0007u32.to_le_bytes(), features.to_le_bytes()].concat()
@@ -1155,13 +1239,63 @@ mod tests {
             .collect()
     }
 
-    /// A Cyclone that has told what it is and sent a status report.
-    fn cyclone(dual_range: u8) -> RaymarineReportReceiver {
+    /// A Cyclone with these features, located as the one radar it is or as
+    /// range A of two, that has told what it is and sent a status report.
+    fn located_cyclone(
+        dual: Option<&str>,
+        features: u32,
+        dual_range: u8,
+    ) -> RaymarineReportReceiver {
         let mut receiver = test_receiver_of(BaseModel::Quantum, false);
-        receiver.process_features(&features_report(CYCLONE_FEATURES));
+        receiver.common.info.dual = dual.map(String::from);
+        receiver.common.info.hardware_id = Some("d6800002".to_string());
+        receiver.process_features(&features_report(features));
         process_info_report(&mut receiver, &info_report("E70620"));
         process_cyclone_status_report(&mut receiver, &cyclone_status_report(dual_range));
         receiver
+    }
+
+    /// A Cyclone with a single range.
+    fn cyclone(dual_range: u8) -> RaymarineReportReceiver {
+        located_cyclone(None, CYCLONE_FEATURES, dual_range)
+    }
+
+    /// A Cyclone with these features and both its ranges.
+    fn dual_range_cyclone(features: u32, dual_range: u8) -> RaymarineReportReceiver {
+        let mut receiver = located_cyclone(Some("A"), features, dual_range);
+        assert!(add_range_b(&mut receiver));
+        receiver
+    }
+
+    /// A frame with one spoke at this azimuth, of the range this channel
+    /// numbers.
+    fn frame(spokes_per_revolution: u16, azimuth: u16, channel: u8) -> Vec<u8> {
+        const SAMPLES: [u8; 16] = [0x40; 16];
+        let mut frame = 0x0028_0003u32.to_le_bytes().to_vec();
+        for word in [
+            0,
+            0x0101,
+            SAMPLES.len() as u16,
+            spokes_per_revolution,
+            8 | (channel as u16) << 8,
+            SAMPLES.len() as u16,
+            azimuth,
+            SAMPLES.len() as u16,
+        ] {
+            frame.extend(word.to_le_bytes());
+        }
+        frame.extend(SAMPLES);
+        frame
+    }
+
+    /// The (angle, range) of every spoke a radar has broadcast.
+    fn broadcast(rx: &mut tokio::sync::broadcast::Receiver<bytes::Bytes>) -> Vec<(u32, u32)> {
+        let mut spokes = Vec::new();
+        while let Ok(bytes) = rx.try_recv() {
+            let message = RadarMessage::parse_from_bytes(&bytes).unwrap();
+            spokes.extend(message.spokes.iter().map(|s| (s.angle, s.range)));
+        }
+        spokes
     }
 
     #[test]
@@ -1179,13 +1313,14 @@ mod tests {
     #[test]
     fn the_status_report_of_a_cyclone_is_read() {
         let report: CycloneStatusReport = decode_exact(&cyclone_status_report(1)).unwrap();
-        assert_eq!((report.status, report._dual_range), (1, 1));
+        assert_eq!(report.status, 1);
 
         let status = Status::from(&report);
         assert_eq!(status.bearing_offset, 25);
         assert_eq!(status.interference_rejection, None);
         assert_eq!(status.sectors, [(100, 200, 1), (0, 0, 0)]);
         assert_eq!(status.ranges, RANGES);
+        assert_eq!(status.dual_range, 1);
 
         let a = status.range_a;
         let (mode, controls) = a.mode.unwrap();
@@ -1218,7 +1353,7 @@ mod tests {
             (Some(3), 1, 1, 1)
         );
 
-        let b = RangeSettings::from(&report._range_b);
+        let b = status.range_b.unwrap();
         let (mode, controls) = b.mode.unwrap();
         assert_eq!((b.range_index, mode), (2, 1));
         assert_eq!((controls.gain_auto, controls.gain), (1, 50));
@@ -1282,6 +1417,767 @@ mod tests {
         assert!(receiver.cyclone);
         assert!(!receiver.common.info.ranges.is_empty());
         assert_eq!(modes(&receiver.common), ["Harbor", "Offshore", "Bird"]);
+    }
+
+    // ----- Cyclone dual range -----
+
+    /// Only a Cyclone that says so has a second range. Neither Quantum there
+    /// is a capture of does, and a Quantum that is no Cyclone is not taken
+    /// at its word: a plotter would send it nothing for it.
+    #[test]
+    fn only_a_cyclone_has_a_second_range() {
+        for (features, two_ranges) in [
+            (DUAL_RANGE_CYCLONE_FEATURES, true),
+            (CYCLONE_FEATURES, false),
+            (0x004a_7900, false), // Q24D
+            (0x0000_1900, false), // Q24C
+            (FEATURE_QUANTUM | FEATURE_DUAL_RANGE_SCANNER, false),
+        ] {
+            let mut receiver = test_receiver_of(BaseModel::Quantum, false);
+            assert!(!receiver.has_two_ranges(), "before it said anything");
+            receiver.process_features(&features_report(features));
+            assert_eq!(receiver.has_two_ranges(), two_ranges, "{features:#010x}");
+        }
+    }
+
+    /// A Cyclone with a second range is not shown as found: it is forgotten
+    /// and left for its next beacon to find as range A.
+    #[tokio::test]
+    async fn a_cyclone_with_two_ranges_is_held_back_and_found_anew() {
+        let receiver = located_cyclone(None, DUAL_RANGE_CYCLONE_FEATURES, 0);
+
+        assert!(receiver.found_anew);
+        assert!(receiver.common.info.ranges.is_empty(), "never shown");
+        assert!(receiver.dual_range_radars.contains("d6800002"));
+
+        let mut receiver = located_cyclone(None, DUAL_RANGE_CYCLONE_FEATURES, 0);
+        assert!(!add_range_b(&mut receiver));
+    }
+
+    /// One with a single range is shown as the one radar it is, and so are
+    /// the Quantums.
+    #[tokio::test]
+    async fn a_cyclone_with_a_single_range_gets_no_range_b() {
+        let mut receiver = cyclone(0);
+
+        assert!(!receiver.found_anew);
+        assert!(!receiver.common.info.ranges.is_empty());
+        assert!(!add_range_b(&mut receiver));
+        assert!(receiver.range_b.is_none());
+    }
+
+    /// Range A of a Cyclone gets a range B once it has its ranges, with the
+    /// controls a range has of its own.
+    #[tokio::test]
+    async fn range_a_of_a_dual_range_cyclone_gets_a_range_b() {
+        let mut receiver = located_cyclone(Some("A"), DUAL_RANGE_CYCLONE_FEATURES, 0);
+        assert!(!receiver.found_anew);
+        assert!(add_range_b(&mut receiver));
+        assert!(!add_range_b(&mut receiver), "and only once");
+
+        let a = &receiver.common.info;
+        let b = &receiver.range_b.as_ref().unwrap().common;
+        assert_eq!(
+            (a.dual.as_deref(), b.info.dual.as_deref()),
+            (Some("A"), Some("B"))
+        );
+        assert!(a.dual_range && b.info.dual_range);
+        assert!(b.info.key().ends_with('B'), "{}", b.info.key());
+        assert_eq!(b.info.ranges.len(), a.ranges.len());
+        assert_eq!(modes(b), ["Harbor", "Offshore", "Bird"]);
+        for id in [
+            ControlId::Range,
+            ControlId::Gain,
+            ControlId::ColorGain,
+            ControlId::Sea,
+            ControlId::Rain,
+            ControlId::InterferenceRejection,
+            ControlId::TargetExpansion,
+            ControlId::SeaClutterCurve,
+            ControlId::MainBangSuppression,
+        ] {
+            assert!(b.info.controls.contains_key(&id), "{id:?} is per range");
+        }
+        for id in [
+            ControlId::BearingAlignment,
+            ControlId::NoTransmitSector1,
+            ControlId::NoTransmitSector2,
+            ControlId::RestoreDefaults,
+            ControlId::Doppler,
+        ] {
+            assert!(!b.info.controls.contains_key(&id), "{id:?} is the radar's");
+        }
+    }
+
+    /// Each range reads its own block of the status report. Range B
+    /// transmits only while the radar does so with two ranges, whether a
+    /// plotter draws them apart or as one.
+    #[tokio::test]
+    async fn each_range_of_a_cyclone_reads_its_own_block_of_the_status_report() {
+        for (dual_range, power_b) in [
+            (0, Power::Standby),
+            (1, Power::Transmit),
+            (2, Power::Transmit),
+        ] {
+            let receiver = dual_range_cyclone(DUAL_RANGE_CYCLONE_FEATURES, dual_range);
+            let a = &receiver.common;
+            let range_b = receiver.range_b.as_ref().unwrap();
+            let b = &range_b.common;
+
+            assert_eq!(receiver.dual_range, dual_range != 0);
+            assert_eq!(
+                value(a, ControlId::Power),
+                Some(Power::Transmit as i32 as f64)
+            );
+            assert_eq!(value(b, ControlId::Power), Some(power_b as i32 as f64));
+
+            assert_eq!(receiver.range_meters, (6000. * 1.852) as u32);
+            assert_eq!(range_b.range_meters, (125. * 1.852) as u32);
+            assert_eq!(value(b, ControlId::Range), Some(231.));
+            assert_eq!(
+                (value(a, ControlId::Mode), value(b, ControlId::Mode)),
+                (Some(0.), Some(1.))
+            );
+            assert_eq!(
+                (value(a, ControlId::Gain), value(b, ControlId::Gain)),
+                (Some(65.), Some(50.))
+            );
+            assert_eq!(
+                (value(a, ControlId::Sea), value(b, ControlId::Sea)),
+                (Some(30.), Some(10.))
+            );
+            assert_eq!(
+                (
+                    value(a, ControlId::InterferenceRejection),
+                    value(b, ControlId::InterferenceRejection)
+                ),
+                (Some(3.), Some(1.))
+            );
+            assert_eq!(
+                (
+                    value(a, ControlId::TargetExpansion),
+                    value(b, ControlId::TargetExpansion)
+                ),
+                (Some(1.), Some(0.))
+            );
+        }
+    }
+
+    /// In dual range the spokes of both ranges come in one stream, here one
+    /// of each in turn. Each goes to its own range, at that range's distance.
+    #[tokio::test]
+    async fn spokes_of_a_cyclone_go_to_the_range_their_channel_numbers() {
+        assert!(!frame_is_of_range_b(0));
+        assert!(frame_is_of_range_b(1));
+
+        let mut receiver = dual_range_cyclone(DUAL_RANGE_CYCLONE_FEATURES, 1);
+        let spokes = receiver.common.info.spokes_per_revolution;
+        let mut rx_a = receiver.common.info.message_tx.subscribe();
+        let range_b = receiver.range_b.as_ref().unwrap();
+        let mut rx_b = range_b.common.info.message_tx.subscribe();
+
+        for azimuth in 0..spokes {
+            process_frame(&mut receiver, &frame(spokes, azimuth, (azimuth % 2) as u8));
+        }
+
+        let (a, b) = (broadcast(&mut rx_a), broadcast(&mut rx_b));
+        assert!(
+            a.len() > 100 && b.len() > 100,
+            "{} and {}",
+            a.len(),
+            b.len()
+        );
+        assert!(a.iter().all(|&(_, range)| range == 11112), "long range");
+        assert!(b.iter().all(|&(_, range)| range == 231), "short range");
+    }
+
+    /// A radar with a single range numbers every spoke 0, and gets them all.
+    /// A spoke of a second range it is not known to have is not drawn in the
+    /// picture of the first.
+    #[tokio::test]
+    async fn a_single_range_takes_the_spokes_numbered_for_it_alone() {
+        let mut receiver = cyclone(0);
+        let spokes = receiver.common.info.spokes_per_revolution;
+        let mut rx = receiver.common.info.message_tx.subscribe();
+
+        for azimuth in 0..spokes {
+            process_frame(
+                &mut receiver,
+                &frame(spokes, azimuth, (azimuth % 4 == 3) as u8),
+            );
+        }
+
+        let a = broadcast(&mut rx);
+        assert!(a.len() > 100, "{}", a.len());
+        assert!(a.iter().all(|(angle, _)| angle % 4 != 3));
+    }
+
+    async fn range_b_request_is_refused(receiver: &RaymarineReportReceiver, index: usize) -> bool {
+        use crate::radar::settings::{ControlUpdate, ControlValue};
+
+        let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel(1);
+        let request = ControlUpdate {
+            reply_tx,
+            control_value: ControlValue::new(ControlId::Range, serde_json::json!(index)),
+        };
+        let refused = receiver.refuse_range_request(true, &request).await;
+        assert_eq!(
+            reply_rx.try_recv().is_ok(),
+            refused,
+            "the client is told of a refusal"
+        );
+        refused
+    }
+
+    /// A Cyclone that does not say its ranges are unrestricted keeps range B
+    /// within range A while it runs both: range B may reach range A, which
+    /// is at the thirteenth range here, and not pass it.
+    #[tokio::test]
+    async fn only_a_cyclone_with_range_restrictions_keeps_range_b_within_range_a() {
+        let single = dual_range_cyclone(DUAL_RANGE_CYCLONE_FEATURES, 0);
+        assert!(
+            !range_b_request_is_refused(&single, 19).await,
+            "single range: range B is not running"
+        );
+
+        let restricted = dual_range_cyclone(DUAL_RANGE_CYCLONE_FEATURES, 1);
+        assert!(range_b_request_is_refused(&restricted, 19).await);
+        assert!(range_b_request_is_refused(&restricted, 13).await);
+        assert!(!range_b_request_is_refused(&restricted, 12).await);
+        assert!(!range_b_request_is_refused(&restricted, 3).await);
+
+        let unrestricted = dual_range_cyclone(
+            DUAL_RANGE_CYCLONE_FEATURES | FEATURE_NO_DUAL_RANGE_RESTRICTIONS,
+            1,
+        );
+        assert!(!range_b_request_is_refused(&unrestricted, 19).await);
+    }
+
+    // ----- Dual range of a Cyclone, as mayara commands it -----
+    //
+    // A Cyclone's two ranges are run by the same receiver as an HD radar's,
+    // with the Cyclone's own status report and commands, and are held to
+    // the same rules. These mirror the tests of the HD radars.
+
+    const DUAL_RANGE_ON: [u8; 8] = [0x02, 0x01, 0x28, 0x00, 1, 0, 0, 0];
+    const DUAL_RANGE_OFF: [u8; 8] = [0x02, 0x01, 0x28, 0x00, 0, 0, 0, 0];
+    const TRANSMIT: [u8; 8] = [0x10, 0x00, 0x28, 0x00, 1, 0, 0, 0];
+    const STANDBY: [u8; 8] = [0x10, 0x00, 0x28, 0x00, 0, 0, 0, 0];
+
+    /// Where the status report has the index of range B's range.
+    const RANGE_B_AT: usize = 72;
+
+    /// The command that sets range B to the range with this index.
+    fn range_b_command(index: usize) -> Vec<u8> {
+        vec![0x01, 0x01, 0x28, 0x00, 1, index as u8, 0, 0]
+    }
+
+    /// A Cyclone with both ranges, with or without restrictions on them, in
+    /// a single range and commanded over a socket the test can read.
+    async fn commanded_cyclone(restricted: bool) -> (RaymarineReportReceiver, std::net::UdpSocket) {
+        let unrestricted = if restricted {
+            0
+        } else {
+            FEATURE_NO_DUAL_RANGE_RESTRICTIONS
+        };
+        let mut receiver = dual_range_cyclone(DUAL_RANGE_CYCLONE_FEATURES | unrestricted, 0);
+        let radar = commanded(&mut receiver).await;
+        (receiver, radar)
+    }
+
+    async fn report(receiver: &mut RaymarineReportReceiver, dual_range: u8) {
+        receiver
+            .process_report(&cyclone_status_report(dual_range))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_cyclone_range_b_start_that_failed_halfway_is_still_ours_to_end() {
+        let (mut receiver, radar) = commanded_cyclone(false).await;
+        let range_b = receiver.range_b.as_mut().unwrap();
+        range_b.command_sender.as_mut().unwrap().fails_after = Some(1);
+
+        assert!(ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+        assert_eq!(commands_sent(&radar), [DUAL_RANGE_ON.to_vec()]);
+
+        assert!(!ask(&mut receiver, false, ControlId::Power, STANDBY_POWER).await);
+        assert_eq!(
+            commands_sent(&radar),
+            [STANDBY.to_vec(), DUAL_RANGE_OFF.to_vec()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cyclone_range_b_started_again_at_once_is_ours_to_end() {
+        let (mut receiver, radar) = commanded_cyclone(false).await;
+        assert!(!ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+        report(&mut receiver, 1).await;
+        commands_sent(&radar);
+
+        assert!(!ask(&mut receiver, true, ControlId::Power, STANDBY_POWER).await);
+        assert!(!ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+        assert!(!ask(&mut receiver, false, ControlId::Power, STANDBY_POWER).await);
+
+        assert_eq!(
+            commands_sent(&radar),
+            [
+                DUAL_RANGE_OFF.to_vec(),
+                DUAL_RANGE_ON.to_vec(),
+                TRANSMIT.to_vec(),
+                STANDBY.to_vec(),
+                DUAL_RANGE_OFF.to_vec()
+            ]
+        );
+    }
+
+    /// A report from before the radar took the command says a single range
+    /// still. Range B is shown transmitting and stays ours to end; a radar
+    /// that keeps saying a single range is believed in the end.
+    #[tokio::test]
+    async fn an_old_report_does_not_undo_what_a_cyclone_was_asked() {
+        let (mut receiver, radar) = commanded_cyclone(false).await;
+        assert!(!ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+        report(&mut receiver, 0).await;
+        assert!(receiver.dual_range, "asked for dual range just now");
+        let range_b = receiver.range_b.as_ref().unwrap();
+        assert_eq!(
+            range_b.common.info.controls.get_status(),
+            Some(Power::Transmit)
+        );
+        commands_sent(&radar);
+        assert!(!ask(&mut receiver, false, ControlId::Power, STANDBY_POWER).await);
+        assert_eq!(
+            commands_sent(&radar),
+            [STANDBY.to_vec(), DUAL_RANGE_OFF.to_vec()]
+        );
+
+        let (mut receiver, radar) = commanded_cyclone(false).await;
+        assert!(!ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+        for _ in 0..4 {
+            report(&mut receiver, 0).await;
+        }
+        assert!(!receiver.dual_range);
+        commands_sent(&radar);
+        assert!(!ask(&mut receiver, false, ControlId::Power, STANDBY_POWER).await);
+        assert_eq!(commands_sent(&radar), [STANDBY.to_vec()]);
+    }
+
+    /// The order of the two ranges is checked against what the Cyclone was
+    /// asked, not only against what it last reported, and a report from
+    /// before the command does not undo that.
+    #[tokio::test]
+    async fn a_second_range_request_of_a_cyclone_is_checked_against_the_first() {
+        let (mut receiver, radar) = commanded_cyclone(true).await;
+        report(&mut receiver, 1).await;
+        let a = range_a_index(&receiver);
+        assert_eq!(a, 12);
+
+        assert!(!ask(&mut receiver, true, ControlId::Range, a - 1).await);
+        assert_eq!(commands_sent(&radar), [range_b_command(a - 1)]);
+        assert!(
+            ask(&mut receiver, false, ControlId::Range, a - 2).await,
+            "below the range that range B was just asked for"
+        );
+        assert!(commands_sent(&radar).is_empty());
+
+        report(&mut receiver, 1).await;
+        assert!(ask(&mut receiver, false, ControlId::Range, a - 2).await);
+
+        let mut taken = cyclone_status_report(1);
+        taken[RANGE_B_AT] = (a - 1) as u8;
+        for _ in 0..4 {
+            receiver.process_report(&taken).await.unwrap();
+        }
+        let range_b = receiver.range_b.as_ref().unwrap();
+        assert_eq!(range_b.asked_range_meters, None, "the radar's word now");
+        assert!(ask(&mut receiver, false, ControlId::Range, a - 2).await);
+    }
+
+    /// A command can be lost. A Cyclone that keeps reporting the range it
+    /// had has the last word, for either range.
+    #[tokio::test]
+    async fn a_range_a_cyclone_never_took_is_given_up() {
+        let (mut receiver, radar) = commanded_cyclone(true).await;
+        report(&mut receiver, 1).await;
+        let a = range_a_index(&receiver);
+        assert!(!ask(&mut receiver, true, ControlId::Range, a - 1).await);
+        assert!(!ask(&mut receiver, false, ControlId::Range, a).await);
+        assert!(receiver.asked_range_meters.is_some());
+        commands_sent(&radar);
+
+        for _ in 0..4 {
+            report(&mut receiver, 1).await;
+        }
+        assert_eq!(receiver.asked_range_meters, None);
+        assert_eq!(receiver.range_b.as_ref().unwrap().asked_range_meters, None);
+        assert!(!ask(&mut receiver, false, ControlId::Range, a - 2).await);
+    }
+
+    /// The two ranges are kept in order from the moment dual range is asked
+    /// for; also when the transmit command that follows did not go out.
+    #[tokio::test]
+    async fn the_ranges_of_a_cyclone_are_kept_in_order_as_soon_as_range_b_is_started() {
+        for transmit_fails in [false, true] {
+            let (mut receiver, radar) = commanded_cyclone(true).await;
+            let longest = receiver.common.info.ranges.len() - 1;
+            let range_b = receiver.range_b.as_mut().unwrap();
+            range_b.command_sender.as_mut().unwrap().fails_after = transmit_fails.then_some(1);
+            assert_eq!(
+                ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await,
+                transmit_fails
+            );
+            commands_sent(&radar);
+
+            assert!(ask(&mut receiver, true, ControlId::Range, longest).await);
+            assert!(commands_sent(&radar).is_empty());
+        }
+    }
+
+    /// Range B is brought within range A when it starts, also when its
+    /// longer range was asked for a moment ago; and is not started when
+    /// that cannot be done.
+    #[tokio::test]
+    async fn starting_range_b_of_a_cyclone_brings_it_within_range_a() {
+        let (mut receiver, radar) = commanded_cyclone(true).await;
+        let a = range_a_index(&receiver);
+        let longest = receiver.common.info.ranges.len() - 1;
+        assert!(!ask(&mut receiver, true, ControlId::Range, longest).await);
+        commands_sent(&radar);
+        assert!(!ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+        assert_eq!(
+            commands_sent(&radar),
+            [
+                range_b_command(a),
+                DUAL_RANGE_ON.to_vec(),
+                TRANSMIT.to_vec()
+            ]
+        );
+
+        let (mut receiver, radar) = commanded_cyclone(true).await;
+        assert!(!ask(&mut receiver, true, ControlId::Range, longest).await);
+        commands_sent(&radar);
+        let range_b = receiver.range_b.as_mut().unwrap();
+        range_b.command_sender.as_mut().unwrap().fails_after = Some(0);
+        assert!(ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+        assert!(commands_sent(&radar).is_empty());
+        assert!(!receiver.dual_range);
+    }
+
+    /// The command that ends our dual range when range A stops can fail to
+    /// go out. It is sent on a later status report, once; not when a client
+    /// has started range B again in between.
+    #[tokio::test]
+    async fn a_dual_range_of_a_cyclone_that_could_not_be_ended_is_ended_later() {
+        let (mut receiver, radar) = commanded_cyclone(false).await;
+        assert!(!ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+        report(&mut receiver, 1).await;
+        commands_sent(&radar);
+
+        receiver.command_sender.as_mut().unwrap().fails_after = Some(1);
+        assert!(!ask(&mut receiver, false, ControlId::Power, STANDBY_POWER).await);
+        assert_eq!(commands_sent(&radar), [STANDBY.to_vec()]);
+        report(&mut receiver, 1).await;
+        assert!(commands_sent(&radar).is_empty(), "still failing");
+
+        receiver.command_sender.as_mut().unwrap().fails_after = None;
+        report(&mut receiver, 1).await;
+        assert_eq!(commands_sent(&radar), [DUAL_RANGE_OFF.to_vec()]);
+        report(&mut receiver, 1).await;
+        assert!(commands_sent(&radar).is_empty(), "sent once");
+
+        let (mut receiver, radar) = commanded_cyclone(false).await;
+        assert!(!ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+        report(&mut receiver, 1).await;
+        receiver.command_sender.as_mut().unwrap().fails_after = Some(1);
+        assert!(!ask(&mut receiver, false, ControlId::Power, STANDBY_POWER).await);
+        receiver.command_sender.as_mut().unwrap().fails_after = None;
+        assert!(!ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+        commands_sent(&radar);
+        report(&mut receiver, 1).await;
+        assert!(commands_sent(&radar).is_empty());
+    }
+
+    /// The ranges saved for a Cyclone are known before it has said a word.
+    /// Range B waits for the status report, and has its range and state
+    /// from that very report.
+    #[tokio::test]
+    async fn range_b_of_a_cyclone_waits_for_a_status_report_and_reads_it() {
+        let saved = cyclone(0).common.info.ranges.clone();
+        let mut receiver = test_receiver_of(BaseModel::Quantum, false);
+        receiver.common.info.dual = Some("A".to_string());
+        receiver.common.info.hardware_id = Some("d6800002".to_string());
+        receiver.set_ranges(saved);
+        receiver.process_features(&features_report(DUAL_RANGE_CYCLONE_FEATURES));
+        process_info_report(&mut receiver, &info_report("E70620"));
+        assert!(!add_range_b(&mut receiver));
+
+        process_cyclone_status_report(&mut receiver, &cyclone_status_report(1));
+        assert!(add_range_b(&mut receiver));
+        let range_b = receiver.range_b.as_ref().unwrap();
+        assert_eq!(range_b.range_meters, (125. * 1.852) as u32);
+        assert_eq!(
+            range_b.common.info.controls.get_status(),
+            Some(Power::Transmit)
+        );
+    }
+
+    /// A range whose distance is not known takes no spokes: they would be
+    /// drawn at none.
+    #[tokio::test]
+    async fn a_range_of_a_cyclone_takes_no_spokes_until_its_range_is_known() {
+        let mut receiver = dual_range_cyclone(DUAL_RANGE_CYCLONE_FEATURES, 1);
+        let spokes = receiver.common.info.spokes_per_revolution;
+        let mut rx_a = receiver.common.info.message_tx.subscribe();
+        let range_b = receiver.range_b.as_mut().unwrap();
+        let mut rx_b = range_b.common.info.message_tx.subscribe();
+        range_b.range_meters = 0;
+        receiver.range_meters = 0;
+
+        for azimuth in 0..spokes {
+            for channel in [0, 1] {
+                process_frame(&mut receiver, &frame(spokes, azimuth, channel));
+            }
+        }
+        assert!(broadcast(&mut rx_a).is_empty());
+        assert!(broadcast(&mut rx_b).is_empty());
+
+        process_cyclone_status_report(&mut receiver, &cyclone_status_report(1));
+        for azimuth in 0..spokes {
+            for channel in [0, 1] {
+                process_frame(&mut receiver, &frame(spokes, azimuth, channel));
+            }
+        }
+        assert!(!broadcast(&mut rx_a).is_empty());
+        assert!(!broadcast(&mut rx_b).is_empty());
+    }
+
+    /// `--transmit` has every radar in standby asked to transmit. Range B
+    /// stands by whenever the Cyclone runs a single range, and asking it to
+    /// transmit would switch the radar to dual range, which nobody asked.
+    #[tokio::test]
+    async fn range_b_of_a_cyclone_is_not_started_by_the_transmit_option() {
+        let mut receiver = dual_range_cyclone(DUAL_RANGE_CYCLONE_FEATURES, 0);
+        let radars = receiver.radars.clone();
+        radars.add(receiver.common.info.clone()).unwrap();
+        let range_b = receiver.range_b.as_mut().unwrap();
+        assert!(range_b.common.info.shares_transmitter);
+        assert_eq!(
+            range_b.common.info.controls.get_status(),
+            Some(Power::Standby)
+        );
+
+        radars.request_transmit_all();
+        assert!(range_b.common.control_update_rx.try_recv().is_err());
+    }
+
+    /// A report with the id of a Cyclone's status report and another length
+    /// is not one: it does not end the wait for the features report.
+    #[tokio::test]
+    async fn a_malformed_cyclone_status_report_does_not_end_the_wait_for_features() {
+        let mut receiver = test_receiver_of(BaseModel::Quantum, false);
+        receiver.common.info.hardware_id = Some("d6800002".to_string());
+        process_info_report(&mut receiver, &info_report("E70620"));
+        let malformed = &cyclone_status_report(0)[..CYCLONE_STATUS_REPORT_LENGTH - 4];
+        for _ in 0..6 {
+            receiver.process_report(malformed).await.unwrap();
+        }
+        assert!(!receiver.capabilities_settled);
+
+        receiver.process_features(&features_report(DUAL_RANGE_CYCLONE_FEATURES));
+        report(&mut receiver, 0).await;
+        assert!(receiver.found_anew);
+    }
+
+    /// A sea clutter curve asked of a Cyclone in standby is held, like a
+    /// Quantum's, and sent once the Cyclone reports that it transmits.
+    #[tokio::test]
+    async fn a_sea_clutter_curve_held_for_a_cyclone_is_sent_when_it_transmits() {
+        let (mut receiver, radar) = commanded_cyclone(false).await;
+        receiver.pending_sea_clutter_curve = Some(2.);
+        report(&mut receiver, 0).await;
+        assert_eq!(receiver.pending_sea_clutter_curve, None);
+        assert_eq!(
+            commands_sent(&radar),
+            [vec![0x12, 0x03, 0x28, 0x00, 0, 1, 0, 0]]
+        );
+    }
+
+    /// A status report of a Cyclone in standby.
+    fn standby_report() -> [u8; CYCLONE_STATUS_REPORT_LENGTH] {
+        let mut report = cyclone_status_report(0);
+        report[4] = 0;
+        report
+    }
+
+    /// Range B's sea clutter curve is held like range A's when the Cyclone
+    /// does not transmit: shown as asked, whatever the radar reports, and
+    /// sent again over range B's own channel once the radar transmits.
+    #[tokio::test]
+    async fn a_sea_clutter_curve_of_range_b_asked_in_standby_is_held() {
+        let (mut receiver, radar) = commanded_cyclone(false).await;
+        receiver.process_report(&standby_report()).await.unwrap();
+        const CURVE_B: [u8; 8] = [0x12, 0x03, 0x28, 0x00, 1, 1, 0, 0];
+
+        assert!(!ask(&mut receiver, true, ControlId::SeaClutterCurve, 2).await);
+        assert_eq!(commands_sent(&radar), [CURVE_B.to_vec()]);
+        receiver.process_report(&standby_report()).await.unwrap();
+        let range_b = receiver.range_b.as_ref().unwrap();
+        assert_eq!(range_b.pending_sea_clutter_curve, Some(2.));
+        assert_eq!(value(&range_b.common, ControlId::SeaClutterCurve), Some(2.));
+        assert!(commands_sent(&radar).is_empty());
+
+        report(&mut receiver, 0).await;
+        assert_eq!(commands_sent(&radar), [CURVE_B.to_vec()]);
+        let range_b = receiver.range_b.as_ref().unwrap();
+        assert_eq!(range_b.pending_sea_clutter_curve, None);
+    }
+
+    /// One asked while the Cyclone transmits is not held, and one that
+    /// could not be sent is not sent later.
+    #[tokio::test]
+    async fn a_sea_clutter_curve_of_range_b_is_held_in_standby_only() {
+        let (mut receiver, _radar) = commanded_cyclone(false).await;
+        assert!(!ask(&mut receiver, true, ControlId::SeaClutterCurve, 2).await);
+        let range_b = receiver.range_b.as_ref().unwrap();
+        assert_eq!(range_b.pending_sea_clutter_curve, None);
+
+        receiver.process_report(&standby_report()).await.unwrap();
+        let range_b = receiver.range_b.as_mut().unwrap();
+        range_b.command_sender.as_mut().unwrap().fails_after = Some(0);
+        assert!(ask(&mut receiver, true, ControlId::SeaClutterCurve, 2).await);
+        let range_b = receiver.range_b.as_ref().unwrap();
+        assert_eq!(range_b.pending_sea_clutter_curve, None);
+    }
+
+    /// A Cyclone that is waking ignores the transmit command. One that
+    /// starts range B is sent again once the radar stands by, as one for
+    /// range A is.
+    #[tokio::test]
+    async fn a_range_b_started_while_the_cyclone_wakes_is_sent_transmit_again() {
+        let (mut receiver, radar) = commanded_cyclone(false).await;
+        receiver
+            .common
+            .set_value(&ControlId::Power, Power::Off as i32 as f64);
+
+        assert!(!ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+        assert_eq!(
+            commands_sent(&radar),
+            [DUAL_RANGE_ON.to_vec(), TRANSMIT.to_vec()]
+        );
+        assert!(receiver.pending_transmit);
+
+        receiver.process_report(&standby_report()).await.unwrap();
+        assert_eq!(commands_sent(&radar), [TRANSMIT.to_vec()]);
+        assert!(!receiver.pending_transmit);
+    }
+
+    /// A start of range B that the client was told failed is not made good
+    /// later, when the radar has woken.
+    #[tokio::test]
+    async fn a_failed_start_of_range_b_is_not_sent_again() {
+        let (mut receiver, radar) = commanded_cyclone(false).await;
+        receiver
+            .common
+            .set_value(&ControlId::Power, Power::Off as i32 as f64);
+        let range_b = receiver.range_b.as_mut().unwrap();
+        range_b.command_sender.as_mut().unwrap().fails_after = Some(0);
+
+        assert!(ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+        assert!(!receiver.pending_transmit);
+        receiver.process_report(&standby_report()).await.unwrap();
+        assert!(commands_sent(&radar).is_empty());
+    }
+
+    /// A client that stops range B again before the radar has woken takes
+    /// the start back. A transmit asked of range A is not range B's to take
+    /// back.
+    #[tokio::test]
+    async fn stopping_range_b_takes_back_its_start_and_not_that_of_range_a() {
+        let (mut receiver, radar) = commanded_cyclone(false).await;
+        receiver
+            .common
+            .set_value(&ControlId::Power, Power::Off as i32 as f64);
+        assert!(!ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+        assert!(receiver.pending_transmit);
+        assert!(!ask(&mut receiver, true, ControlId::Power, STANDBY_POWER).await);
+        assert!(!receiver.pending_transmit);
+        commands_sent(&radar);
+        receiver.process_report(&standby_report()).await.unwrap();
+        assert!(commands_sent(&radar).is_empty());
+
+        // Range A asked first, range B started and stopped after it
+        let (mut receiver, radar) = commanded_cyclone(false).await;
+        receiver
+            .common
+            .set_value(&ControlId::Power, Power::Off as i32 as f64);
+        assert!(!ask(&mut receiver, false, ControlId::Power, TRANSMIT_POWER).await);
+        assert!(!ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+        assert!(!ask(&mut receiver, true, ControlId::Power, STANDBY_POWER).await);
+        assert!(receiver.pending_transmit, "range A was asked to transmit");
+        commands_sent(&radar);
+        receiver.process_report(&standby_report()).await.unwrap();
+        assert_eq!(commands_sent(&radar), [TRANSMIT.to_vec()]);
+    }
+
+    /// A stop of range B that could not be sent takes nothing back: the
+    /// client was told it failed, and the start it accepted still stands.
+    #[tokio::test]
+    async fn a_failed_stop_of_range_b_leaves_its_start_to_be_sent_again() {
+        let (mut receiver, radar) = commanded_cyclone(false).await;
+        receiver
+            .common
+            .set_value(&ControlId::Power, Power::Off as i32 as f64);
+        assert!(!ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+        let range_b = receiver.range_b.as_mut().unwrap();
+        range_b.command_sender.as_mut().unwrap().fails_after = Some(0);
+        assert!(ask(&mut receiver, true, ControlId::Power, STANDBY_POWER).await);
+        assert!(receiver.pending_transmit);
+        commands_sent(&radar);
+        receiver.process_report(&standby_report()).await.unwrap();
+        assert_eq!(commands_sent(&radar), [TRANSMIT.to_vec()]);
+    }
+
+    /// A factory reset drops the sea clutter curve held for range B too,
+    /// once the radar was sent it; one that failed leaves it held.
+    #[tokio::test]
+    async fn a_factory_reset_drops_the_held_curve_of_range_b_when_it_is_sent() {
+        let (mut receiver, _radar) = commanded_cyclone(false).await;
+        receiver.process_report(&standby_report()).await.unwrap();
+        assert!(!ask(&mut receiver, true, ControlId::SeaClutterCurve, 2).await);
+        let held = |receiver: &RaymarineReportReceiver| {
+            receiver.range_b.as_ref().unwrap().pending_sea_clutter_curve
+        };
+
+        receiver.command_sender.as_mut().unwrap().fails_after = Some(0);
+        assert!(ask(&mut receiver, false, ControlId::RestoreDefaults, 1).await);
+        assert_eq!(held(&receiver), Some(2.));
+
+        receiver.command_sender.as_mut().unwrap().fails_after = None;
+        assert!(!ask(&mut receiver, false, ControlId::RestoreDefaults, 1).await);
+        assert_eq!(held(&receiver), None);
+    }
+
+    /// A curve that was held stays held when one asked after it could not
+    /// be sent: the client was told the first went well.
+    #[tokio::test]
+    async fn a_held_sea_clutter_curve_outlives_a_failed_one() {
+        let (mut receiver, radar) = commanded_cyclone(false).await;
+        receiver.process_report(&standby_report()).await.unwrap();
+        assert!(!ask(&mut receiver, true, ControlId::SeaClutterCurve, 2).await);
+        let range_b = receiver.range_b.as_mut().unwrap();
+        range_b.command_sender.as_mut().unwrap().fails_after = Some(0);
+        assert!(ask(&mut receiver, true, ControlId::SeaClutterCurve, 3).await);
+        let range_b = receiver.range_b.as_mut().unwrap();
+        assert_eq!(range_b.pending_sea_clutter_curve, Some(2.));
+        range_b.command_sender.as_mut().unwrap().fails_after = None;
+        commands_sent(&radar);
+
+        report(&mut receiver, 0).await;
+        assert_eq!(
+            commands_sent(&radar),
+            [vec![0x12, 0x03, 0x28, 0x00, 1, 1, 0, 0]]
+        );
     }
 
     /// A Quantum keeps the modes it has.

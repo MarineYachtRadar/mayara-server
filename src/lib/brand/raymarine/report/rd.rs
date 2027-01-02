@@ -1,16 +1,14 @@
 use deku::DekuRead;
 
-use crate::Brand;
-use crate::brand::raymarine::command::Command;
 use crate::brand::raymarine::report::wire_to_legend;
 use crate::brand::raymarine::{RaymarineModel, hd_to_pixel_values, settings};
 use crate::radar::range::{Range, Ranges};
 use crate::radar::settings::ControlId;
 use crate::radar::spoke::GenericSpoke;
-use crate::radar::{CommonRadar, Power, RadarInfo};
+use crate::radar::{CommonRadar, Power};
 use crate::util::decode_head;
 
-use super::{RangeB, RaymarineReportReceiver, ReceiverState};
+use super::{RangeBSettings, RaymarineReportReceiver, ReceiverState};
 
 #[derive(DekuRead, Debug, Clone, Copy)]
 #[deku(endian = "little")]
@@ -577,19 +575,9 @@ impl Settings {
     }
 }
 
-/// Range B has no transmitter of its own: it transmits while the radar does
-/// so in dual range, and is otherwise in the state the radar is in.
-fn range_b_power(radar: Power, dual_range: bool) -> Power {
-    if radar == Power::Transmit && !dual_range {
-        Power::Standby
-    } else {
-        radar
-    }
-}
-
 /// Take what one range has of its own from the status report. Returns the
 /// range it is set to, in meters.
-fn apply_range_settings(common: &mut CommonRadar, settings: &Settings) -> u32 {
+pub(super) fn apply_range_settings(common: &mut CommonRadar, settings: &Settings) -> u32 {
     let range_meters = common.info.ranges.get_distance(settings.range_id as usize);
     log::debug!("{}: range_meters={}", common.key, range_meters);
     common.set_value(&ControlId::Range, range_meters as f64);
@@ -754,128 +742,12 @@ pub(super) fn process_status_report(receiver: &mut RaymarineReportReceiver, data
     receiver.range_b_report = hd
         .then(|| Settings::of_hd_range(data, HD_RANGE_B_OFFSET))
         .flatten()
-        .map(|settings_b| (settings_b, status));
+        .map(|settings_b| (RangeBSettings::Rd(settings_b), status));
     if let Some(range_b) = &mut receiver.range_b
         && let Some((settings_b, status)) = &receiver.range_b_report
     {
-        apply_range_b_report(range_b, settings_b, *status, dual_range);
+        super::apply_range_b_report(range_b, settings_b, *status, dual_range);
     }
-}
-
-/// Take what the status report tells of range B.
-fn apply_range_b_report(range_b: &mut RangeB, settings: &Settings, radar: Power, dual_range: bool) {
-    range_b.range_meters = apply_range_settings(&mut range_b.common, settings);
-    super::settle(&mut range_b.asked_range_meters, range_b.range_meters);
-    let power = range_b_power(radar, dual_range);
-    range_b
-        .common
-        .set_value(&ControlId::Power, power as i32 as f64);
-}
-
-/// Add range B of a dual range radar, once everything its controls are
-/// built from is known: the model and the ranges, which the beacon that
-/// found range A does not tell. That is also when range A gets its ranges
-/// and is shown, so the two appear together. Returns whether it was added
-/// just now.
-pub(super) fn add_range_b(receiver: &mut RaymarineReportReceiver) -> bool {
-    // The ranges can be the ones saved for the radar, known before it has
-    // said a word. Range B waits for the status report all the same: that
-    // tells where both ranges are, which a request for range B is judged by.
-    if receiver.range_b.is_some()
-        || receiver.common.info.dual.as_deref() != Some("A")
-        || receiver.common.info.ranges.is_empty()
-        || receiver.range_b_report.is_none()
-    {
-        return false;
-    }
-    let Some(model) = receiver.model.clone().filter(|model| model.hd) else {
-        return false;
-    };
-
-    let a = &receiver.common.info;
-    // No serial number here: the key of range A was made before the radar
-    // told its own, and that of range B must differ in the "B" alone.
-    let mut info = RadarInfo::new(
-        &receiver.radars,
-        &receiver.args,
-        Brand::Raymarine,
-        None,
-        a.hardware_id.as_deref(),
-        Some("B"),
-        hd_to_pixel_values(model.hd),
-        a.spokes_per_revolution as usize,
-        model.max_spoke_len,
-        a.addr,
-        a.nic_addr,
-        a.spoke_data_addr,
-        a.report_addr,
-        a.send_command_addr,
-        |id, tx| settings::new_range_b(id, tx, &receiver.args),
-        false,
-        false,
-    );
-    info.legacy_addr = a.legacy_addr;
-    info.serial_no = a.serial_no.clone();
-    info.dual_range = true;
-    info.shares_transmitter = true;
-    info.controls
-        .set_string(&ControlId::UserName, info.key())
-        .unwrap();
-    // A range B left behind by a receiver that is gone serves nobody.
-    receiver.radars.remove(&info.key());
-    let identity = info.clone();
-    settings::update_when_model_known(&mut info.controls, &model, &identity);
-    info.set_ranges(a.ranges.clone());
-
-    let Some(info) = receiver.radars.add(info) else {
-        return false;
-    };
-    log::info!(
-        "{}: dual range radar, range B is {}",
-        receiver.common.key,
-        info.key()
-    );
-
-    let command_sender = receiver.command_sender.is_some().then(|| {
-        let mut sender = Command::new_range_b(info.clone(), receiver.unicast_mode);
-        if let Some(socket) = &receiver.unicast_socket {
-            sender.set_shared_socket(socket.clone());
-        }
-        sender
-    });
-    let key = info.key();
-    let control_update_rx = info.control_update_subscribe();
-    let mut common = CommonRadar::new(
-        &receiver.args,
-        key,
-        info,
-        receiver.radars.clone(),
-        control_update_rx,
-        receiver.common.replay,
-        receiver.radars.get_arpa_tx(),
-    );
-    common.set_spoke_batch_threshold(common.info.spokes_per_revolution.div_ceil(32) as usize);
-    for level in HD_LEVELS {
-        common.map_wire_range(&level, HD_LEVEL_MIN, HD_LEVEL_MAX);
-    }
-    common.update();
-    let mut range_b = RangeB {
-        common,
-        command_sender,
-        range_meters: 0,
-        asked_range_meters: None,
-    };
-    // The status report that gave range A its ranges tells of range B too.
-    // Without it range B would have no range until the next one, and a
-    // request for it in between would be judged without.
-    if let Some((settings_b, status)) = &receiver.range_b_report {
-        apply_range_b_report(&mut range_b, settings_b, *status, receiver.dual_range);
-    }
-    receiver.range_b = Some(range_b);
-
-    receiver.common.info.dual_range = true;
-    receiver.common.update();
-    true
 }
 
 #[derive(DekuRead, Debug, Clone, Copy)]
@@ -1093,6 +965,13 @@ const HD_LEVELS: [ControlId; 4] = [
     ControlId::Rain,
     ControlId::Ftc,
 ];
+/// Scale the levels of range B of an HD radar as those of range A are.
+pub(super) fn map_levels(common: &mut CommonRadar) {
+    for level in HD_LEVELS {
+        common.map_wire_range(&level, HD_LEVEL_MIN, HD_LEVEL_MAX);
+    }
+}
+
 const HD_LEVEL_MIN: u8 = 0;
 const HD_LEVEL_MAX: u8 = 100;
 
@@ -1183,21 +1062,21 @@ pub(super) fn process_hd_info_report(receiver: &mut RaymarineReportReceiver, dat
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, UdpSocket};
+    use std::net::UdpSocket;
 
     use super::{
         FIXED_REPORT_LENGTH, FRAME_HEADER_LENGTH, FixedReport, FrameHeader, HD_RANGE_A_OFFSET,
         HD_RANGE_B_OFFSET, HD_STATUS_OFFSET, HD_STATUS_REPORT_LENGTH, HdRangeStatus, HdStatus,
         SPOKE_DATA_LENGTH, SPOKE_HEADER_1_LENGTH, SPOKE_HEADER_2_LENGTH, STATUS_REPORT_LENGTH,
-        Settings, SpokeHeader1, SpokeHeader2, SpokeHeader3, SpokeRange, StatusReport, add_range_b,
-        hd_info_string, model_from_info_field, model_from_serial, process_spoke, range_b_power,
-        spoke_range,
+        Settings, SpokeHeader1, SpokeHeader2, SpokeHeader3, SpokeRange, StatusReport,
+        hd_info_string, model_from_info_field, model_from_serial, process_spoke, spoke_range,
     };
     use crate::brand::raymarine::BaseModel;
-    use crate::brand::raymarine::report::RaymarineReportReceiver;
     use crate::brand::raymarine::report::tests::{
+        STANDBY_POWER, TRANSMIT_POWER, ask_range as ask, commanded, commands_sent, range_a_index,
         rd_features_report, rd418hd_identity_report, test_receiver_of,
     };
+    use crate::brand::raymarine::report::{RaymarineReportReceiver, add_range_b, range_b_power};
     use crate::protos::RadarMessage::RadarMessage;
     use crate::radar::Power;
     use crate::radar::settings::ControlId;
@@ -1931,71 +1810,6 @@ mod tests {
             .unwrap();
         let radar = commanded(&mut receiver).await;
         (receiver, radar)
-    }
-
-    /// Have both ranges commanded over a socket the test can read.
-    async fn commanded(receiver: &mut RaymarineReportReceiver) -> UdpSocket {
-        use crate::brand::raymarine::command::Command;
-
-        let radar = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        radar
-            .set_read_timeout(Some(std::time::Duration::from_millis(100)))
-            .unwrap();
-        let commands = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap();
-        commands.connect(radar.local_addr().unwrap()).await.unwrap();
-        let commands = std::sync::Arc::new(commands);
-
-        let mut sender = Command::new(receiver.common.info.clone(), BaseModel::RD, true);
-        sender.set_hd();
-        sender.set_shared_socket(commands.clone());
-        receiver.command_sender = Some(sender);
-        let range_b = receiver.range_b.as_mut().unwrap();
-        let mut sender = Command::new_range_b(range_b.common.info.clone(), true);
-        sender.set_shared_socket(commands);
-        range_b.command_sender = Some(sender);
-        radar
-    }
-
-    /// Every command the radar was sent since this was last asked.
-    fn commands_sent(radar: &UdpSocket) -> Vec<Vec<u8>> {
-        let mut buf = [0u8; 64];
-        std::iter::from_fn(|| radar.recv(&mut buf).ok().map(|len| buf[..len].to_vec())).collect()
-    }
-
-    /// Ask one of the two ranges for something. Returns whether the client
-    /// was told of an error.
-    async fn ask(
-        receiver: &mut RaymarineReportReceiver,
-        range_b: bool,
-        id: ControlId,
-        value: usize,
-    ) -> bool {
-        use crate::radar::settings::{ControlUpdate, ControlValue};
-
-        let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel(1);
-        let request = ControlUpdate {
-            reply_tx,
-            control_value: ControlValue::new(id, serde_json::json!(value)),
-        };
-        if range_b {
-            receiver.process_range_b_request(request).await;
-        } else {
-            receiver.process_range_a_request(request).await;
-        }
-        reply_rx.try_recv().is_ok_and(|reply| reply.error.is_some())
-    }
-
-    const TRANSMIT_POWER: usize = Power::Transmit as usize;
-    const STANDBY_POWER: usize = Power::Standby as usize;
-
-    /// The index of the range that range A is reported to be set to.
-    fn range_a_index(receiver: &RaymarineReportReceiver) -> usize {
-        let ranges = &receiver.common.info.ranges;
-        (0..ranges.len())
-            .find(|&i| ranges.get_distance(i) as u32 == receiver.range_meters)
-            .unwrap()
     }
 
     /// Starting range B is two commands. When the second fails, the first

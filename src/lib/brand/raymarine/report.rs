@@ -6,9 +6,10 @@ use tokio::net::UdpSocket;
 use tokio::time::{Instant, sleep, sleep_until};
 use tokio_graceful_shutdown::SubsystemHandle;
 
+use crate::Brand;
 use crate::Cli;
 use crate::brand::CommandSender;
-use crate::brand::raymarine::RaymarineModel;
+use crate::brand::raymarine::{RaymarineModel, hd_to_pixel_values};
 use crate::network;
 use crate::radar::range::Ranges;
 use crate::radar::settings::{ControlError, ControlId, ControlUpdate, ControlValue};
@@ -244,19 +245,51 @@ impl FeatureFlags {
     }
 }
 
-/// The second range of an HD radar in dual range: the short range, which
-/// the radar numbers 0. It shares the radar's one stream of reports and
+/// The second range of an HD radar or a Cyclone in dual range: the short
+/// range. It shares the radar's one stream of reports and
 /// spokes with the first, which is why it lives in the first one's receiver.
 ///
 /// Built from what the plotters' software does (research/raymarine/
 /// dual-range.md). No capture shows a radar in dual range and none has been
-/// run in it by mayara.
+/// run in it by mayara; of a Cyclone there is no capture at all.
 pub(super) struct RangeB {
     pub(super) common: CommonRadar,
     pub(super) command_sender: Option<Command>,
     pub(super) range_meters: u32,
     /// The range that was asked for and the radar has not reported yet.
     pub(super) asked_range_meters: Option<Asked<u32>>,
+    /// The sea clutter curve asked for while the radar did not transmit; see
+    /// `RaymarineReportReceiver::pending_sea_clutter_curve`.
+    pub(super) pending_sea_clutter_curve: Option<f64>,
+}
+
+/// What a status report tells of range B, in the form of the radar family
+/// that sent it.
+#[derive(Clone, Copy, Debug)]
+enum RangeBSettings {
+    Rd(rd::Settings),
+    Quantum(quantum::RangeSettings),
+}
+
+/// Take what the status report tells of range B.
+fn apply_range_b_report(
+    range_b: &mut RangeB,
+    settings: &RangeBSettings,
+    radar: Power,
+    dual_range: bool,
+) {
+    range_b.range_meters = match settings {
+        RangeBSettings::Rd(settings) => rd::apply_range_settings(&mut range_b.common, settings),
+        RangeBSettings::Quantum(settings) => {
+            let pending = range_b.pending_sea_clutter_curve;
+            quantum::apply_range_settings(&mut range_b.common, settings, pending)
+        }
+    };
+    settle(&mut range_b.asked_range_meters, range_b.range_meters);
+    let power = range_b_power(radar, dual_range);
+    range_b
+        .common
+        .set_value(&ControlId::Power, power as i32 as f64);
 }
 
 pub(crate) struct RaymarineReportReceiver {
@@ -264,15 +297,15 @@ pub(crate) struct RaymarineReportReceiver {
     args: Cli,
     radars: SharedRadars,
     pub(super) range_b: Option<RangeB>,
-    /// What the last status report of an HD radar told of range B, and the
-    /// state the radar was in.
-    range_b_report: Option<(rd::Settings, Power)>,
-    dual_range_radars: Arc<DualRangeRadars>,
+    /// What the last status report told of range B, and the state the radar
+    /// was in.
+    range_b_report: Option<(RangeBSettings, Power)>,
+    pub(super) dual_range_radars: Arc<DualRangeRadars>,
     /// The radar was forgotten, to be found again with two ranges, and this
     /// receiver has nothing left to do.
     pub(super) found_anew: bool,
     /// Whether the radar reports that it runs two ranges.
-    dual_range: bool,
+    pub(super) dual_range: bool,
     /// Whether mayara switched the radar to dual range, and so has to switch
     /// it back when range A stops. A plotter's dual range is left alone,
     /// unless a client stops range B itself.
@@ -338,6 +371,9 @@ pub(crate) struct RaymarineReportReceiver {
     /// clear this — so off->transmit is a single user action. Cleared if the
     /// user asks for Standby/Off in the meantime.
     pub(super) pending_transmit: bool,
+    /// Whether that transmit is one that starts range B, which a client
+    /// that stops range B again takes back.
+    pending_transmit_of_range_b: bool,
 
     /// The sea clutter curve asked for while the radar was not transmitting. A
     /// Quantum ignores that command in standby, where it does take the others,
@@ -346,7 +382,7 @@ pub(crate) struct RaymarineReportReceiver {
     pub(super) pending_sea_clutter_curve: Option<f64>,
 
     // For data (spokes)
-    range_meters: u32,
+    pub(super) range_meters: u32,
     wire_to_legend: WireToLegendTable,
     // Tracks the radar's current Doppler state, fed by `process_doppler_report`.
     // Selects the row in `wire_to_legend`: when off, byte 0xFE/0xFF stay raw;
@@ -461,6 +497,7 @@ impl RaymarineReportReceiver {
             self_test_fault: false,
             self_test_results: None,
             pending_transmit: false,
+            pending_transmit_of_range_b: false,
             pending_sea_clutter_curve: None,
             range_meters: 0,
             wire_to_legend,
@@ -605,7 +642,7 @@ impl RaymarineReportReceiver {
                             if self.found_anew {
                                 return Err(RadarError::Shutdown);
                             }
-                            if rd::add_range_b(self)
+                            if add_range_b(self)
                                 && let Some(range_b) = &self.range_b
                             {
                                 range_b.common.info.start_outputs(&self.radars, subsys);
@@ -631,6 +668,16 @@ impl RaymarineReportReceiver {
                 }
             }
         }
+    }
+
+    /// Whether the radar said it has a second range. A Quantum sets the bit
+    /// for it only as a Cyclone: Axiom v4.09.167 libSystemFunctions
+    /// `CLNetQuantumRadarSource::SetDualRange`@0x1cc5694 sends nothing to one
+    /// that is not.
+    pub(super) fn has_two_ranges(&self) -> bool {
+        self.features_seen
+            && self.features.is_dual_range_scanner()
+            && (self.base_model == BaseModel::RD || self.features.is_cyclone())
     }
 
     /// Whether the short range may not pass the long one right now. Until
@@ -744,10 +791,25 @@ impl RaymarineReportReceiver {
             }
             range_b.asked_range_meters = Some(Asked::new(range_a));
         }
+        // A Cyclone that does not transmit ignores a sea clutter curve, for
+        // either range: it is held as range A's is.
+        let id = request.control_value.id;
+        let held_before = range_b.pending_sea_clutter_curve;
+        if id == ControlId::SeaClutterCurve {
+            let held = sea_clutter_curve_is_held(&self.common.info.controls);
+            range_b.pending_sea_clutter_curve =
+                request.control_value.as_f64().ok().filter(|_| held);
+        }
         let outcome = range_b
             .common
             .process_control_update(request, &mut range_b.command_sender)
             .await;
+        let done = matches!(outcome, Ok(CommandOutcome::Done));
+        // The client was told that it failed, so it must not happen later;
+        // what it asked before, and was told went well, still must.
+        if id == ControlId::SeaClutterCurve && !done {
+            range_b.pending_sea_clutter_curve = held_before;
+        }
         // Even of a request that failed, the dual range command may have
         // gone out: it is the first of the two that start range B.
         let sent = range_b
@@ -761,6 +823,30 @@ impl RaymarineReportReceiver {
         }
         if let Some(on) = sent {
             self.note_dual_range_request(on);
+        }
+        // A radar that is waking ignores the transmit command that starts
+        // range B as it does one for range A, and is sent it again once it
+        // stands by. Not for a start the client was told failed, and not
+        // after the client has stopped range B again.
+        // A transmit that range A is waiting for stays range A's: stopping
+        // range B does not take that back. Nor does a stop that failed.
+        match power {
+            Some(Power::Transmit) if done => {
+                let reported = self.common.info.controls.get_status();
+                if !self.pending_transmit
+                    && transmit_should_defer(Power::Transmit, reported) == Some(true)
+                {
+                    self.pending_transmit = true;
+                    self.pending_transmit_of_range_b = true;
+                }
+            }
+            Some(Power::Transmit) | None => {}
+            Some(_) => {
+                if done && self.pending_transmit_of_range_b {
+                    self.pending_transmit = false;
+                    self.pending_transmit_of_range_b = false;
+                }
+            }
         }
     }
 
@@ -834,6 +920,7 @@ impl RaymarineReportReceiver {
         if let Some(pending) = transmit_should_defer(power, self.common.info.controls.get_status())
         {
             self.pending_transmit = pending;
+            self.pending_transmit_of_range_b = false;
         }
     }
 
@@ -849,6 +936,7 @@ impl RaymarineReportReceiver {
             return;
         }
         self.pending_transmit = false;
+        self.pending_transmit_of_range_b = false;
         if let Some(ref mut cs) = self.command_sender {
             log::info!(
                 "{}: radar reached standby, re-applying transmit",
@@ -873,6 +961,13 @@ impl RaymarineReportReceiver {
         if id == ControlId::SeaClutterCurve && !matches!(outcome, Ok(CommandOutcome::Done)) {
             self.pending_sea_clutter_curve = None;
         }
+        // A factory reset that the radar was sent resets both ranges
+        if id == ControlId::RestoreDefaults
+            && matches!(outcome, Ok(CommandOutcome::Done))
+            && let Some(range_b) = &mut self.range_b
+        {
+            range_b.pending_sea_clutter_curve = None;
+        }
         outcome
     }
 
@@ -883,8 +978,7 @@ impl RaymarineReportReceiver {
         let controls = &self.common.info.controls;
         match cv.id {
             ControlId::SeaClutterCurve => {
-                let held =
-                    controls.command_reachable() && controls.get_status() != Some(Power::Transmit);
+                let held = sea_clutter_curve_is_held(controls);
                 self.pending_sea_clutter_curve = cv.as_f64().ok().filter(|_| held);
             }
             ControlId::RestoreDefaults => self.pending_sea_clutter_curve = None,
@@ -899,18 +993,13 @@ impl RaymarineReportReceiver {
         if self.common.info.controls.get_status() != Some(Power::Transmit) {
             return;
         }
-        let Some(curve) = self.pending_sea_clutter_curve.take() else {
-            return;
-        };
-        if let Some(ref mut cs) = self.command_sender {
-            log::info!(
-                "{}: radar transmits, applying sea clutter curve {curve}",
-                self.common.key
-            );
-            let cv = ControlValue::new(ControlId::SeaClutterCurve, curve.into());
-            if let Err(e) = cs.set_control(&cv, &self.common.info.controls).await {
-                log::warn!("{}: sea clutter curve not sent: {e}", self.common.key);
-            }
+        if let Some(curve) = self.pending_sea_clutter_curve.take() {
+            send_held_sea_clutter_curve(&self.common, &mut self.command_sender, curve).await;
+        }
+        if let Some(range_b) = &mut self.range_b
+            && let Some(curve) = range_b.pending_sea_clutter_curve.take()
+        {
+            send_held_sea_clutter_curve(&range_b.common, &mut range_b.command_sender, curve).await;
         }
     }
 
@@ -1052,6 +1141,8 @@ impl RaymarineReportReceiver {
             MSG_CYCLONE_STATUS => {
                 quantum::process_cyclone_status_report(self, data);
                 self.maybe_reapply_transmit().await;
+                self.maybe_apply_sea_clutter_curve().await;
+                self.end_owed_dual_range().await;
             }
             0x280003 => {
                 quantum::process_frame(self, data);
@@ -1164,6 +1255,14 @@ impl RaymarineReportReceiver {
             if features.is_cyclone() {
                 self.note_cyclone();
             }
+            if self.capabilities_settled && self.has_two_ranges() && self.common.info.dual.is_none()
+            {
+                log::warn!(
+                    "{}: features report arrived after the radar was shown; it has a \
+                     second range, which is offered only once mayara is restarted",
+                    self.common.key,
+                );
+            }
         }
     }
 
@@ -1177,6 +1276,13 @@ impl RaymarineReportReceiver {
         log::info!("{}: radar is a Cyclone", self.common.key);
         self.cyclone = true;
         if let Some(sender) = &mut self.command_sender {
+            sender.set_cyclone();
+        }
+        if let Some(sender) = self
+            .range_b
+            .as_mut()
+            .and_then(|range_b| range_b.command_sender.as_mut())
+        {
             sender.set_cyclone();
         }
         if self.capabilities_settled {
@@ -1252,7 +1358,8 @@ impl RaymarineReportReceiver {
     ///
     /// An HD radar is held back the same way for its 0x010007: whether it
     /// has a second range decides the key it is known by, which cannot change
-    /// once it is shown. The other RD radars never wait, as their features
+    /// once it is shown. That goes for a Cyclone too, which is a Quantum
+    /// here and so waits anyway. The other RD radars never wait, as their features
     /// report only adds a control. Nor does a radar that simply stays quiet:
     /// no radar may become undiscoverable over a report we only assume it
     /// sends, which is the failure both #701 and #713 were about.
@@ -1291,6 +1398,157 @@ impl RaymarineReportReceiver {
         }
         self.common.set_ranges(ranges);
     }
+}
+
+/// Whether a sea clutter curve asked for now has to wait: the radar can be
+/// commanded and does not transmit, and so would ignore it.
+fn sea_clutter_curve_is_held(controls: &crate::radar::settings::SharedControls) -> bool {
+    controls.command_reachable() && controls.get_status() != Some(Power::Transmit)
+}
+
+/// Send the sea clutter curve that was held for one of the ranges.
+async fn send_held_sea_clutter_curve(
+    common: &CommonRadar,
+    command_sender: &mut Option<Command>,
+    curve: f64,
+) {
+    if let Some(sender) = command_sender {
+        log::info!(
+            "{}: radar transmits, applying sea clutter curve {curve}",
+            common.key
+        );
+        let cv = ControlValue::new(ControlId::SeaClutterCurve, curve.into());
+        if let Err(e) = sender.set_control(&cv, &common.info.controls).await {
+            log::warn!("{}: sea clutter curve not sent: {e}", common.key);
+        }
+    }
+}
+
+/// Range B has no transmitter of its own: it transmits while the radar does
+/// so in dual range, and is otherwise in the state the radar is in.
+fn range_b_power(radar: Power, dual_range: bool) -> Power {
+    if radar == Power::Transmit && !dual_range {
+        Power::Standby
+    } else {
+        radar
+    }
+}
+
+/// Add range B of a dual range radar, once everything its controls are
+/// built from is known: the model and the ranges, which the beacon that
+/// found range A does not tell. That is also when range A gets its ranges
+/// and is shown, so the two appear together. Returns whether it was added
+/// just now.
+pub(super) fn add_range_b(receiver: &mut RaymarineReportReceiver) -> bool {
+    // The ranges can be the ones saved for the radar, known before it has
+    // said a word. Range B waits for the status report all the same: that
+    // tells where both ranges are, which a request for range B is judged by.
+    if receiver.range_b.is_some()
+        || receiver.common.info.dual.as_deref() != Some("A")
+        || receiver.common.info.ranges.is_empty()
+        || receiver.range_b_report.is_none()
+    {
+        return false;
+    }
+    // An HD radar, or a Cyclone: the radars this is built for.
+    let base_model = receiver.base_model;
+    let has_two_ranges = |model: &RaymarineModel| match base_model {
+        BaseModel::RD => model.hd,
+        BaseModel::Quantum => receiver.cyclone,
+    };
+    let Some(model) = receiver.model.clone().filter(has_two_ranges) else {
+        return false;
+    };
+
+    let a = &receiver.common.info;
+    // No serial number here: the key of range A was made before the radar
+    // told its own, and that of range B must differ in the "B" alone.
+    let mut info = RadarInfo::new(
+        &receiver.radars,
+        &receiver.args,
+        Brand::Raymarine,
+        None,
+        a.hardware_id.as_deref(),
+        Some("B"),
+        hd_to_pixel_values(model.hd),
+        a.spokes_per_revolution as usize,
+        model.max_spoke_len,
+        a.addr,
+        a.nic_addr,
+        a.spoke_data_addr,
+        a.report_addr,
+        a.send_command_addr,
+        |id, tx| settings::new_range_b(id, tx, &receiver.args, base_model),
+        // Both ranges come from one transmitter, with the same echoes
+        a.doppler,
+        false,
+    );
+    if base_model == BaseModel::Quantum {
+        info.set_picture(super::protocol::QUANTUM_PICTURE);
+    }
+    info.legacy_addr = a.legacy_addr;
+    info.serial_no = a.serial_no.clone();
+    info.dual_range = true;
+    info.shares_transmitter = true;
+    info.controls
+        .set_string(&ControlId::UserName, info.key())
+        .unwrap();
+    // A range B left behind by a receiver that is gone serves nobody.
+    receiver.radars.remove(&info.key());
+    let identity = info.clone();
+    settings::update_when_model_known(&mut info.controls, &model, &identity);
+    info.set_ranges(a.ranges.clone());
+
+    let Some(info) = receiver.radars.add(info) else {
+        return false;
+    };
+    log::info!(
+        "{}: dual range radar, range B is {}",
+        receiver.common.key,
+        info.key()
+    );
+
+    let command_sender = receiver.command_sender.is_some().then(|| {
+        let mut sender = Command::new_range_b(info.clone(), base_model, receiver.unicast_mode);
+        if let Some(socket) = &receiver.unicast_socket {
+            sender.set_shared_socket(socket.clone());
+        }
+        sender
+    });
+    let key = info.key();
+    let control_update_rx = info.control_update_subscribe();
+    let mut common = CommonRadar::new(
+        &receiver.args,
+        key,
+        info,
+        receiver.radars.clone(),
+        control_update_rx,
+        receiver.common.replay,
+        receiver.radars.get_arpa_tx(),
+    );
+    common.set_spoke_batch_threshold(common.info.spokes_per_revolution.div_ceil(32) as usize);
+    if base_model == BaseModel::RD {
+        rd::map_levels(&mut common);
+    }
+    common.update();
+    let mut range_b = RangeB {
+        common,
+        command_sender,
+        range_meters: 0,
+        asked_range_meters: None,
+        pending_sea_clutter_curve: None,
+    };
+    // The status report that gave range A its ranges tells of range B too.
+    // Without it range B would have no range until the next one, and a
+    // request for it in between would be judged without.
+    if let Some((settings_b, status)) = &receiver.range_b_report {
+        apply_range_b_report(&mut range_b, settings_b, *status, receiver.dual_range);
+    }
+    receiver.range_b = Some(range_b);
+
+    receiver.common.info.dual_range = true;
+    receiver.common.update();
+    true
 }
 
 /// A control request for range B, once there is one.
@@ -1539,6 +1797,80 @@ mod tests {
     /// constructor from creating a command sender, and so from opening sockets.
     fn test_receiver(doppler: bool) -> super::RaymarineReportReceiver {
         test_receiver_of(crate::brand::raymarine::BaseModel::Quantum, doppler)
+    }
+
+    /// Have both ranges of a dual range radar commanded over a socket the
+    /// test can read.
+    pub(super) async fn commanded(
+        receiver: &mut super::RaymarineReportReceiver,
+    ) -> std::net::UdpSocket {
+        use crate::brand::raymarine::BaseModel;
+        use crate::brand::raymarine::command::Command;
+        use std::net::Ipv4Addr;
+
+        let radar = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        radar
+            .set_read_timeout(Some(std::time::Duration::from_millis(100)))
+            .unwrap();
+        let commands = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        commands.connect(radar.local_addr().unwrap()).await.unwrap();
+        let commands = std::sync::Arc::new(commands);
+
+        let model = receiver.base_model;
+        let mut sender = Command::new(receiver.common.info.clone(), model, true);
+        match model {
+            BaseModel::RD => sender.set_hd(),
+            BaseModel::Quantum => sender.set_cyclone(),
+        }
+        sender.set_shared_socket(commands.clone());
+        receiver.command_sender = Some(sender);
+        let range_b = receiver.range_b.as_mut().unwrap();
+        let mut sender = Command::new_range_b(range_b.common.info.clone(), model, true);
+        sender.set_shared_socket(commands);
+        range_b.command_sender = Some(sender);
+        radar
+    }
+
+    /// Every command the radar was sent since this was last asked.
+    pub(super) fn commands_sent(radar: &std::net::UdpSocket) -> Vec<Vec<u8>> {
+        let mut buf = [0u8; 64];
+        std::iter::from_fn(|| radar.recv(&mut buf).ok().map(|len| buf[..len].to_vec())).collect()
+    }
+
+    /// Ask one of the two ranges for something. Returns whether the client
+    /// was told of an error.
+    pub(super) async fn ask_range(
+        receiver: &mut super::RaymarineReportReceiver,
+        range_b: bool,
+        id: ControlId,
+        value: usize,
+    ) -> bool {
+        use crate::radar::settings::{ControlUpdate, ControlValue};
+
+        let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel(1);
+        let request = ControlUpdate {
+            reply_tx,
+            control_value: ControlValue::new(id, serde_json::json!(value)),
+        };
+        if range_b {
+            receiver.process_range_b_request(request).await;
+        } else {
+            receiver.process_range_a_request(request).await;
+        }
+        reply_rx.try_recv().is_ok_and(|reply| reply.error.is_some())
+    }
+
+    pub(super) const TRANSMIT_POWER: usize = Power::Transmit as usize;
+    pub(super) const STANDBY_POWER: usize = Power::Standby as usize;
+
+    /// The index of the range that range A is reported to be set to.
+    pub(super) fn range_a_index(receiver: &super::RaymarineReportReceiver) -> usize {
+        let ranges = &receiver.common.info.ranges;
+        (0..ranges.len())
+            .find(|&i| ranges.get_distance(i) as u32 == receiver.range_meters)
+            .unwrap()
     }
 
     pub(super) fn test_receiver_of(

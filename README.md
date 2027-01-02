@@ -42,7 +42,7 @@ Implemented but awaiting real-hardware validation:
 - [**Garmin**](docs/garmin-setup.md) — HD, xHD, xHD2, xHD3
 - [**Furuno**](docs/furuno-setup.md) — DRS2D, DRS4DL, DRS6A X-Class, FAR-15x3, FAR-3000
 - [**Koden**](docs/koden-setup.md) — RADARpc series: MDS-50R, MDS-52R, MDS-61R, MDS-62R, MDS-63R, MDS-1R/8R, MDS-9R, MDS-10R, through an MDS-5R, MDS-6R or MDS-11R control box
-- [**Raymarine**](docs/raymarine-setup.md) — Open Array HD/SHD, Magnum, Cyclone; dual range on the HD radomes and open arrays
+- [**Raymarine**](docs/raymarine-setup.md) — Open Array HD/SHD, Magnum, Cyclone; dual range on the HD radomes, the open arrays and the Cyclone
 
 If your radar is not on the fully supported list, contact us to help with testing!
 

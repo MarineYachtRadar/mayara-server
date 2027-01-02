@@ -59,18 +59,30 @@ impl Command {
         }
     }
 
-    /// The sender for the second range of a dual range HD radar.
-    pub(crate) fn new_range_b(info: RadarInfo, unicast: bool) -> Self {
-        Command {
-            hd: true,
-            channel: rd::CHANNEL_B,
-            ..Command::new(info, BaseModel::RD, unicast)
+    /// The sender for the second range of a dual range radar: an HD radar,
+    /// or a Cyclone.
+    pub(crate) fn new_range_b(info: RadarInfo, model: BaseModel, unicast: bool) -> Self {
+        let sender = Command::new(info, model, unicast);
+        match model {
+            BaseModel::RD => Command {
+                hd: true,
+                channel: rd::CHANNEL_B,
+                ..sender
+            },
+            BaseModel::Quantum => Command {
+                cyclone: true,
+                channel: quantum::CHANNEL_B,
+                ..sender
+            },
         }
     }
 
-    /// Switch an HD radar between one range and two.
+    /// Switch the radar between one range and two.
     pub(crate) async fn set_dual_range(&mut self, on: bool) -> Result<(), RadarError> {
-        let frame = rd::dual_range_frame(on);
+        let frame = match self.model {
+            BaseModel::RD => rd::dual_range_frame(on),
+            BaseModel::Quantum => quantum::dual_range_frame(on),
+        };
         log::info!("{}: Send command {:02X?}", self.key, frame);
         self.send(&frame).await
     }
