@@ -57,6 +57,7 @@ pub(crate) struct KodenReportReceiver {
 impl KodenReportReceiver {
     pub(crate) fn new(args: &Cli, radars: SharedRadars, info: RadarInfo) -> Self {
         let key = info.key();
+        let sector_alignment = wire_alignment(&info.controls);
         let command_sender = if args.is_replay() {
             None
         } else {
@@ -80,8 +81,6 @@ impl KodenReportReceiver {
         // batch instead of firing per spoke.
         let target = common.info.spokes_per_revolution.div_ceil(32) as usize;
         common.set_spoke_batch_threshold(target);
-
-        let sector_alignment = wire_alignment(&common.info.controls);
 
         KodenReportReceiver {
             common,
@@ -635,6 +634,9 @@ impl KodenReportReceiver {
             return;
         }
         self.sector_alignment = alignment;
+        if let Some(ref mut command) = self.command_sender {
+            command.sector_alignment = alignment;
+        }
         let controls = &self.common.info.controls;
         let enabled = controls
             .get(&ControlId::NoTransmitSector1)
@@ -983,6 +985,49 @@ mod tests {
         controls.set_mayara_bearing_alignment(0.);
         receiver.process_datagram(&STATUS, &radar);
         assert_eq!(shown(), (90., 135., Some(false)));
+    }
+
+    /// The sector goes out with the alignment it is shown with, so a change
+    /// while one is being sent cannot leave the two apart.
+    #[tokio::test]
+    async fn a_sector_is_sent_with_the_alignment_it_is_shown_with() {
+        use crate::brand::CommandSender;
+        use crate::radar::settings::ControlValue;
+
+        let args = Cli::parse_from(["mayara-server"]);
+        let info = crate::radar::ui_strings::radar_info(crate::Brand::Koden, &args, |id, tx| {
+            super::super::settings::new(id, tx, &args)
+        });
+        let mut receiver = KodenReportReceiver::new(&args, SharedRadars::new(), info);
+        let controls = receiver.common.info.controls.clone();
+        let radar = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mayara = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let command = receiver.command_sender.as_mut().unwrap();
+        command.set_socket(Arc::new(mayara));
+        command.set_destination(radar.local_addr().unwrap());
+        let mut sector = ControlValue::new(ControlId::NoTransmitSector1, 90.into());
+        sector.end_value = Some(180.);
+        sector.enabled = Some(true);
+
+        controls.set_mayara_bearing_alignment(45.);
+        command.set_control(&sector, &controls).await.unwrap();
+
+        // Sent and shown for an alignment of 0, as the receiver knew it
+        let mut packet = [0; 7];
+        radar.recv(&mut packet).await.unwrap();
+        assert_eq!(
+            packet,
+            [CONTROL_PREFIX, CMD_BLANKING_SECTOR, 1, 0, 2, 0, PACKET_END]
+        );
+
+        // Then the one shown turns with the picture, and the next is sent so
+        receiver.turn_sector_with_alignment();
+        let shown = controls.get(&ControlId::NoTransmitSector1).unwrap();
+        assert_eq!(shown.value.unwrap().to_degrees().round(), 135.);
+        let command = receiver.command_sender.as_mut().unwrap();
+        command.set_control(&sector, &controls).await.unwrap();
+        radar.recv(&mut packet).await.unwrap();
+        assert_eq!(packet[2..6], [0, 0x80, 1, 0x80]);
     }
 
     /// A geometry Mayara never asks for is no image: one spoke a turn
