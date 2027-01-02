@@ -778,9 +778,13 @@ fn apply_range_b_report(range_b: &mut RangeB, settings: &Settings, radar: Power,
 /// and is shown, so the two appear together. Returns whether it was added
 /// just now.
 pub(super) fn add_range_b(receiver: &mut RaymarineReportReceiver) -> bool {
+    // The ranges can be the ones saved for the radar, known before it has
+    // said a word. Range B waits for the status report all the same: that
+    // tells where both ranges are, which a request for range B is judged by.
     if receiver.range_b.is_some()
         || receiver.common.info.dual.as_deref() != Some("A")
         || receiver.common.info.ranges.is_empty()
+        || receiver.range_b_report.is_none()
     {
         return false;
     }
@@ -2276,6 +2280,69 @@ mod tests {
                 TRANSMIT.to_vec()
             ]
         );
+    }
+
+    /// The command that ends our dual range when range A stops can fail to
+    /// go out. It is sent on a later status report, once.
+    #[tokio::test]
+    async fn a_dual_range_that_could_not_be_ended_is_ended_later() {
+        let (mut receiver, radar) = commanded_dual_range(false).await;
+        assert!(!ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+        receiver.process_report(&status_report(true)).await.unwrap();
+        commands_sent(&radar);
+
+        receiver.command_sender.as_mut().unwrap().fails_after = Some(1);
+        assert!(!ask(&mut receiver, false, ControlId::Power, STANDBY_POWER).await);
+        assert_eq!(commands_sent(&radar), [STANDBY.to_vec()]);
+        receiver.process_report(&status_report(true)).await.unwrap();
+        assert!(commands_sent(&radar).is_empty(), "still failing");
+
+        receiver.command_sender.as_mut().unwrap().fails_after = None;
+        receiver.process_report(&status_report(true)).await.unwrap();
+        assert_eq!(commands_sent(&radar), [DUAL_RANGE_OFF.to_vec()]);
+        receiver.process_report(&status_report(true)).await.unwrap();
+        assert!(commands_sent(&radar).is_empty(), "sent once");
+    }
+
+    /// A client that starts range B again wants the dual range after all,
+    /// and a dual range that is ours is not ended just for being ours.
+    #[tokio::test]
+    async fn a_dual_range_that_could_not_be_ended_stays_when_range_b_is_started_again() {
+        let (mut receiver, radar) = commanded_dual_range(false).await;
+        assert!(!ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+        receiver.process_report(&status_report(true)).await.unwrap();
+        assert!(commands_sent(&radar).len() == 2, "ours, and nothing owed");
+
+        receiver.command_sender.as_mut().unwrap().fails_after = Some(1);
+        assert!(!ask(&mut receiver, false, ControlId::Power, STANDBY_POWER).await);
+        receiver.command_sender.as_mut().unwrap().fails_after = None;
+        assert!(!ask(&mut receiver, true, ControlId::Power, TRANSMIT_POWER).await);
+        commands_sent(&radar);
+
+        receiver.process_report(&status_report(true)).await.unwrap();
+        assert!(commands_sent(&radar).is_empty());
+    }
+
+    /// The ranges saved for a radar are known before it has said a word.
+    /// Range B is not added on those alone: where the two ranges are set is
+    /// in the status report, and a request for range B is judged by that.
+    #[tokio::test]
+    async fn range_b_waits_for_a_status_report() {
+        let saved = rd418hd().await.common.info.ranges.clone();
+        let mut receiver = located_hd(Some("A")).await;
+        receiver.set_ranges(saved);
+        assert!(!add_range_b(&mut receiver));
+
+        receiver
+            .process_report(&rd_features_report(RD418HD_FEATURES))
+            .await
+            .unwrap();
+        receiver
+            .process_report(&status_report(false))
+            .await
+            .unwrap();
+        assert!(add_range_b(&mut receiver));
+        assert_eq!(receiver.range_b.as_ref().unwrap().range_meters, 231);
     }
 
     /// When range B cannot be brought within range A, it is not started:

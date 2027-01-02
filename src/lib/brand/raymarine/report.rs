@@ -278,6 +278,11 @@ pub(crate) struct RaymarineReportReceiver {
     /// The dual range, on or off, that mayara asked for and the radar has
     /// not reported yet. `dual_range` is what was asked until then.
     asked_dual_range: Option<Asked<bool>>,
+    /// Whether the command that ends our dual range, with range A, could
+    /// not be sent. It is tried again on every status report until it goes
+    /// out, a client starts range B again, or the radar reports a single
+    /// range by itself.
+    single_range_owed: bool,
     /// The range that was asked for range A and the radar has not reported
     /// yet. The order of the two ranges is checked against what was asked,
     /// so that a second request cannot pass on an old report.
@@ -425,6 +430,7 @@ impl RaymarineReportReceiver {
             found_anew: false,
             range_b_report: None,
             asked_dual_range: None,
+            single_range_owed: false,
             asked_range_meters: None,
             dual_range: false,
             dual_range_is_ours: false,
@@ -764,6 +770,7 @@ impl RaymarineReportReceiver {
             dual_range_is_ours_after_request(self.dual_range_is_ours, self.dual_range, on);
         self.dual_range = on;
         self.asked_dual_range = Some(Asked::new(on));
+        self.single_range_owed = false;
     }
 
     /// Put the radar back in single range if mayara took it out.
@@ -776,7 +783,19 @@ impl RaymarineReportReceiver {
         };
         match sender.set_dual_range(false).await {
             Ok(()) => self.note_dual_range_request(false),
-            Err(e) => log::warn!("{}: single range request failed: {}", self.common.key, e),
+            Err(e) => {
+                log::warn!("{}: single range request failed: {}", self.common.key, e);
+                self.single_range_owed = true;
+            }
+        }
+    }
+
+    /// Send the command that ends our dual range, if it could not be sent
+    /// when range A stopped. Not for a dual range that is merely ours: that
+    /// one runs until range A or range B is stopped.
+    async fn end_owed_dual_range(&mut self) {
+        if self.single_range_owed {
+            self.end_our_dual_range().await;
         }
     }
 
@@ -789,6 +808,9 @@ impl RaymarineReportReceiver {
         let dual_range = settle(&mut self.asked_dual_range, reported);
         if self.dual_range && !dual_range {
             self.dual_range_is_ours = false;
+        }
+        if !dual_range {
+            self.single_range_owed = false;
         }
         self.dual_range = dual_range;
     }
@@ -987,6 +1009,7 @@ impl RaymarineReportReceiver {
             // RD (magnetron) messages
             0x010001 | 0x018801 => {
                 rd::process_status_report(self, data);
+                self.end_owed_dual_range().await;
             }
             0x010002 => {
                 rd::process_fixed_report(self, data);
